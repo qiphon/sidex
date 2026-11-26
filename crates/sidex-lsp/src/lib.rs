@@ -56,7 +56,9 @@ pub mod registry;
 pub mod rename_engine;
 pub mod selection_range;
 pub mod signature_help;
+pub mod stdio_process;
 pub mod transport;
+pub mod tsrs;
 pub mod type_hierarchy;
 pub mod workspace_edit;
 

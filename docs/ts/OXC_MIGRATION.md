@@ -1,0 +1,97 @@
+# Oxc / TSRS native TypeScript backend
+
+Implementation milestone: initial native TS/JS language service integration.
+This is an opt-in preview; it does not replace the default legacy backend or
+claim complete VS Code extension parity.
+
+## Run the preview
+
+The native executable tested with this implementation is
+[`tsrs 7.1.0-beta.tsrs5`](https://github.com/oxc-project/tsrs), using the
+TypeScript reference commit reported by `tsrs --version` as
+`3e9236361fa9`. Use its platform-native binary and keep its TypeScript standard
+library files alongside it. The executable can be installed from the upstream
+release or the pinned platform npm package during development; the engine
+itself does not need Node.js.
+
+Build the SideX WASM extension (the Rust source tree is discovered by the
+development scanner):
+
+```sh
+rustup target add wasm32-wasip2
+cargo build --manifest-path extensions-rust/Cargo.toml --release \
+  --target wasm32-wasip2 -p typescript-language-extension
+npm ci
+npm run setup
+SIDEX_TS_BACKEND=tsrs SIDEX_TSRS_BINARY=/absolute/path/to/tsrs npm run tauri dev
+```
+
+On Windows, set the two environment variables in the launch shell and use the
+absolute path to the platform executable. `SIDEX_TSRS_BINARY` must point to
+an actual executable file. If not set, the backend searches PATH for `tsrs`.
+No language-server binary is downloaded automatically at runtime.
+
+Remove `SIDEX_TS_BACKEND=tsrs` to return to the existing tsserver/Node route.
+The native preview suppresses the bundled Node TypeScript language extension
+when the native WASM component is discovered. Other third-party extensions
+retain their existing behavior. The command `sidex.typescript.restart` stops
+the native language server; subsequent requests recreate it and replay open
+documents.
+
+## Implementation
+
+- `crates/sidex-lsp/src/stdio_process.rs`: reusable stdio JSON-RPC transport
+  with dedicated pipe workers, bounded response waiting, exact request IDs,
+  timeout cancellation and child process cleanup.
+- `crates/sidex-lsp/src/tsrs.rs`: TSRS LSP session, server capability checks,
+  text snapshots, monotonically increasing document versions, open/change/close.
+- `extensions-rust/typescript-language-extension/src/tsrs.rs`: SDK result
+  conversion for TSRS hover, completion, locations, edits, symbols, signatures,
+  diagnostics and additional provider types. Unsupported protocol operations
+  are not disguised as successful edits.
+- `extensions-rust/typescript-language-extension/src/syntax.rs`: version-pinned
+  Oxc parser and semantic analysis (0.100.0), local outline and syntax diagnostics,
+  UTF-8 byte span to UTF-16 editor position conversion. Arena memory is used
+  only within an analysis invocation.
+- Rust platform and Workbench: native provider routing, document synchronization
+  for existing and newly opened models, version checks, serialized model updates,
+  native diagnostic markers, and Node-independent bootstrap in preview mode.
+
+## Validation
+
+```sh
+cargo test -p sidex-lsp --locked
+SIDEX_TSRS_BINARY=/absolute/path/to/tsrs cargo test -p sidex-lsp --locked -- --include-ignored
+cargo test --manifest-path extensions-rust/Cargo.toml -p typescript-language-extension
+cargo build --manifest-path extensions-rust/Cargo.toml --release \
+  --target wasm32-wasip2 -p typescript-language-extension
+```
+
+The real language-server tests cover initialization, hover after unsaved
+changes, cross-file definition/references/rename, completion and type
+diagnostics. Unit tests cover Unicode, CRLF, malformed framing, exact response
+IDs, timed-out requests, syntax analysis and rename ranges.
+
+## Remaining work
+
+- End-to-end desktop smoke tests, including Linux/Windows/macOS and a packaged
+  application without Node; the current native integration requires the
+  executable and WASM component to be supplied separately.
+- Full workspace/project-reference and multi-root coverage; currently the
+  initial LSP session uses the first workspace root.
+- Full completion item edits/auto-imports, snippets and completion resolve:
+  the current WIT completion record cannot encode all these operations.
+- Oxlint and Oxfmt integration, project configuration, additional code actions,
+  semantic tokens and other features still required for complete parity.
+- Extract the other WASM language servers onto the new transport, move
+  long-running provider calls outside the global WASM runtime lock, and
+  implement an editor-to-server cancellation channel. The transport itself
+  has request timeouts; the Workbench discards canceled or stale results.
+- Pin dependencies in the separate extension workspace lockfile, automate
+  native binary/resource bundling, and only switch the default after
+  qualification. The Release workflow currently checks out a different
+  branch; changes to that workflow are intentionally not included.
+
+Upstream references: [TSRS LSP](https://github.com/oxc-project/tsrs/blob/main/docs/LSP.md),
+[TSRS compatibility](https://github.com/oxc-project/tsrs/blob/main/docs/COMPATIBILITY.md),
+[Oxc parser](https://oxc.rs/docs/guide/usage/parser.html).

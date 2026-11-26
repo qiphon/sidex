@@ -1,0 +1,175 @@
+//! Native TypeScript language service (Oxc TSRS) using the standard LSP.
+
+use crate::stdio_process::StdioProcess;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+pub struct TsrsSession {
+    client: StdioProcess,
+    documents: HashMap<String, (String, String, u32)>,
+}
+
+impl TsrsSession {
+    pub fn start(binary: &str, root_uri: &str) -> Result<Self, String> {
+        let client = StdioProcess::start("tsrs", binary, &["--lsp", "-stdio"], root_uri)?;
+        if let Some(encoding) = client
+            .capabilities()
+            .get("positionEncoding")
+            .and_then(Value::as_str)
+        {
+            if encoding != "utf-16" {
+                return Err(format!("unsupported TSRS position encoding: {encoding}"));
+            }
+        }
+        Ok(Self {
+            client,
+            documents: HashMap::new(),
+        })
+    }
+
+    pub fn sync(&mut self, uri: &str, language: &str, text: &str) -> Result<(), String> {
+        if let Some((old_language, old_text, version)) = self.documents.get(uri) {
+            if old_language == language && old_text == text {
+                return Ok(());
+            }
+            if old_language != language {
+                self.close(uri)?;
+            } else {
+                let version = version.checked_add(1).ok_or("document version overflow")?;
+                self.client.notify("textDocument/didChange", json!({"textDocument":{"uri":uri,"version":version},"contentChanges":[{"text":text}]}))?;
+                self.documents
+                    .insert(uri.into(), (language.into(), text.into(), version));
+                return Ok(());
+            }
+        }
+        self.client.notify(
+            "textDocument/didOpen",
+            json!({"textDocument":{"uri":uri,"languageId":language,"version":1,"text":text}}),
+        )?;
+        self.documents
+            .insert(uri.into(), (language.into(), text.into(), 1));
+        Ok(())
+    }
+
+    pub fn close(&mut self, uri: &str) -> Result<(), String> {
+        if self.documents.remove(uri).is_some() {
+            self.client
+                .notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}))?;
+        }
+        Ok(())
+    }
+
+    pub fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let capability = match method {
+            "textDocument/completion" => "completionProvider",
+            "textDocument/hover" => "hoverProvider",
+            "textDocument/definition" => "definitionProvider",
+            "textDocument/references" => "referencesProvider",
+            "textDocument/rename" => "renameProvider",
+            "textDocument/documentSymbol" => "documentSymbolProvider",
+            "textDocument/signatureHelp" => "signatureHelpProvider",
+            "textDocument/typeDefinition" => "typeDefinitionProvider",
+            "textDocument/implementation" => "implementationProvider",
+            "textDocument/declaration" => "declarationProvider",
+            "textDocument/documentHighlight" => "documentHighlightProvider",
+            "textDocument/formatting" => "documentFormattingProvider",
+            "textDocument/rangeFormatting" => "documentRangeFormattingProvider",
+            "textDocument/foldingRange" => "foldingRangeProvider",
+            "textDocument/diagnostic" => "diagnosticProvider",
+            "textDocument/inlayHint" => "inlayHintProvider",
+            "textDocument/codeAction" => "codeActionProvider",
+            _ => return Err(format!("unsupported TSRS request: {method}")),
+        };
+        if !self
+            .client
+            .capabilities()
+            .get(capability)
+            .is_some_and(|v| v == true || v.is_object())
+        {
+            return Err(format!("TSRS does not advertise {capability}"));
+        }
+        self.client.request(method, params)
+    }
+}
+
+pub fn is_typescript_language(language: &str) -> bool {
+    matches!(
+        language,
+        "typescript" | "typescriptreact" | "javascript" | "javascriptreact"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the pinned native TSRS executable via SIDEX_TSRS_BINARY"]
+    fn real_tsrs_cross_file_language_features() {
+        let binary = std::env::var("SIDEX_TSRS_BINARY").expect("set SIDEX_TSRS_BINARY");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tsrs");
+        let root = format!(
+            "file:///{}",
+            path.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        let a = format!("{root}/a.ts");
+        let b = format!("{root}/b.ts");
+        let mut service = TsrsSession::start(&binary, &root).unwrap();
+        service
+            .sync(
+                &a,
+                "typescript",
+                &std::fs::read_to_string(path.join("a.ts")).unwrap(),
+            )
+            .unwrap();
+        service
+            .sync(
+                &b,
+                "typescript",
+                &std::fs::read_to_string(path.join("b.ts")).unwrap(),
+            )
+            .unwrap();
+        let params = json!({"textDocument":{"uri":b},"position":{"line":1,"character":16}});
+        let definition = service
+            .request("textDocument/definition", params.clone())
+            .unwrap();
+        assert!(definition.to_string().contains("a.ts"), "{definition}");
+        let mut references = params.clone();
+        references["context"] = json!({"includeDeclaration":true});
+        let result = service
+            .request("textDocument/references", references)
+            .unwrap();
+        assert!(
+            result.to_string().contains("a.ts") && result.to_string().contains("b.ts"),
+            "{result}"
+        );
+        let mut rename = params.clone();
+        rename["newName"] = json!("newAnswer");
+        let edits = service.request("textDocument/rename", rename).unwrap();
+        assert!(edits.to_string().contains("newAnswer"), "{edits}");
+        service
+            .sync(
+                &b,
+                "typescript",
+                "import { answer } from './a';\nconst result = ans",
+            )
+            .unwrap();
+        let completions = service
+            .request(
+                "textDocument/completion",
+                json!({"textDocument":{"uri":b},"position":{"line":1,"character":18}}),
+            )
+            .unwrap();
+        assert!(completions.to_string().contains("answer"), "{completions}");
+        service
+            .sync(&b, "typescript", "const value: string = 123;")
+            .unwrap();
+        let diagnostics = service
+            .request("textDocument/diagnostic", json!({"textDocument":{"uri":b}}))
+            .unwrap();
+        assert!(diagnostics.to_string().contains("2322"), "{diagnostics}");
+        service.close(&b).unwrap();
+    }
+}

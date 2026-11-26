@@ -511,6 +511,7 @@ struct WasmHostState {
     output_channels: HashMap<String, Vec<String>>,
     tsserver: Option<TsServerProcess>,
     tsserver_open_files: std::collections::HashSet<String>,
+    tsrs: Option<sidex_lsp::tsrs::TsrsSession>,
     lsp_servers: HashMap<String, LspServerProcess>,
     lsp_open_files: HashMap<String, std::collections::HashSet<String>>,
     lsp_spawn_failures: HashMap<String, (u32, std::time::Instant)>,
@@ -576,6 +577,7 @@ struct TestRun {
 struct DocumentData {
     text: String,
     language_id: String,
+    version: u32,
 }
 
 fn uri_to_path(uri: &str) -> &str {
@@ -630,6 +632,7 @@ impl WasmHostState {
             output_channels: HashMap::new(),
             tsserver: None,
             tsserver_open_files: std::collections::HashSet::new(),
+            tsrs: None,
             lsp_servers: HashMap::new(),
             lsp_open_files: HashMap::new(),
             lsp_spawn_failures: HashMap::new(),
@@ -820,6 +823,20 @@ impl wit_bindings::sidex::extension::host_api::Host for WasmHostState {
         if id == "__sidex.tsserver" {
             return self.execute_tsserver_command(&args);
         }
+        if id == "__sidex.tsBackend" {
+            // Keep the legacy backend as the default until the native desktop
+            // and platform matrix are validated.
+            return Ok(if std::env::var("SIDEX_TS_BACKEND").as_deref() == Ok("tsrs") { "tsrs" } else { "tsserver" }.into());
+        }
+        if id == "__sidex.tsrs" {
+            return self.execute_tsrs_command(&args);
+        }
+        if id == "__sidex.restartTsServer" {
+            self.tsrs = None;
+            self.tsserver = None;
+            self.tsserver_open_files.clear();
+            return Ok("restarted".into());
+        }
         if id == "__sidex.lsp" {
             return self.execute_lsp_command(&args);
         }
@@ -936,6 +953,7 @@ impl wit_bindings::sidex::extension::host_api::Host for WasmHostState {
             DocumentData {
                 text: content,
                 language_id,
+                version: 0,
             },
         );
         Ok(uri)
@@ -1712,6 +1730,55 @@ impl wit_bindings::sidex::extension::common_types::Host for WasmHostState {}
 // ---------------------------------------------------------------------------
 
 impl WasmHostState {
+    fn execute_tsrs_command(&mut self, payload: &str) -> Result<String, String> {
+        use sidex_lsp::tsrs::{is_typescript_language, TsrsSession};
+        let request: serde_json::Value = serde_json::from_str(payload).map_err(|e| e.to_string())?;
+        let method = request["method"].as_str().ok_or("TSRS: missing method")?;
+        let params = request["params"].clone();
+        let uri = params.pointer("/textDocument/uri").and_then(serde_json::Value::as_str)
+            .ok_or("TSRS: missing document URI")?;
+        let url = url::Url::parse(uri).map_err(|e| e.to_string())?;
+        let document_path = url.to_file_path().map_err(|()| "TSRS requires a file URI")?;
+        let document = self.documents.get(uri).ok_or("TSRS: document not synchronized")?;
+        if !is_typescript_language(&document.language_id) { return Err("TSRS: unsupported language".into()); }
+        if request["version"].as_u64().is_some_and(|v| v != 0 && document.version != 0 && v != u64::from(document.version)) {
+            return Err("TSRS: stale document version".into());
+        }
+        if self.tsrs.is_none() {
+            let binary = if let Some(path) = std::env::var_os("SIDEX_TSRS_BINARY") {
+                let path = std::path::PathBuf::from(path);
+                if !path.is_absolute() || !path.is_file() { return Err("SIDEX_TSRS_BINARY must name an absolute executable file".into()); }
+                path
+            } else {
+                which::which("tsrs").map_err(|_| "TSRS executable not found; set SIDEX_TSRS_BINARY")?
+            };
+            let root = self.workspace_folders.first().and_then(|folder| {
+                url::Url::parse(folder).ok().filter(|uri| uri.scheme() == "file")
+                    .or_else(|| url::Url::from_directory_path(folder).ok())
+            }).or_else(|| document_path.parent().and_then(|p| url::Url::from_directory_path(p).ok()))
+                .ok_or("TSRS: no workspace root")?;
+            let binary = binary.to_str().ok_or("TSRS executable path is not UTF-8")?;
+            self.tsrs = Some(TsrsSession::start(binary, root.as_str())?);
+            log::info!("[tsrs] native language server initialized");
+        }
+        let session = self.tsrs.as_mut().ok_or("TSRS: session not available")?;
+        for (uri, doc) in &self.documents {
+            if uri.starts_with("file:") && is_typescript_language(&doc.language_id) {
+                if let Err(error) = session.sync(uri, &doc.language_id, &doc.text) {
+                    self.tsrs = None;
+                    return Err(error);
+                }
+            }
+        }
+        let response = session.request(method, params);
+        if let Err(ref error) = response {
+            if error.contains("timed out") || error.contains("closed") || error.contains("exited") {
+                self.tsrs = None;
+            }
+        }
+        serde_json::to_string(&response?).map_err(|e| e.to_string())
+    }
+
     fn tsserver_mut(&mut self) -> Option<&mut TsServerProcess> {
         if self.tsserver.is_none() {
             self.tsserver = TsServerProcess::spawn(&self.workspace_folders);
@@ -2108,6 +2175,7 @@ impl WasmExtensionRuntime {
                     DocumentData {
                         text: doc.text.clone(),
                         language_id: doc.language_id.clone(),
+                        version: doc.version,
                     },
                 );
             }
@@ -2159,13 +2227,17 @@ impl WasmExtensionRuntime {
         guard.extensions.keys().cloned().collect()
     }
 
-    pub fn sync_document(&self, uri: &str, language_id: &str, text: &str) {
+    pub fn sync_document(&self, uri: &str, language_id: &str, text: &str, version: u32) {
         if let Ok(mut guard) = self.inner.lock() {
+            if version != 0 && guard.shared_documents.get(uri).is_some_and(|doc| doc.version > version) {
+                return;
+            }
             guard.shared_documents.insert(
                 uri.to_string(),
                 DocumentData {
                     text: text.to_string(),
                     language_id: language_id.to_string(),
+                    version,
                 },
             );
             let file = uri.strip_prefix("file://").unwrap_or(uri);
@@ -2176,6 +2248,7 @@ impl WasmExtensionRuntime {
                     DocumentData {
                         text: text.to_string(),
                         language_id: language_id.to_string(),
+                        version,
                     },
                 );
                 if state.tsserver_open_files.remove(file) {
@@ -2189,7 +2262,21 @@ impl WasmExtensionRuntime {
         if let Ok(mut guard) = self.inner.lock() {
             guard.shared_documents.remove(uri);
             for ext in guard.extensions.values_mut() {
-                ext.store.data_mut().documents.remove(uri);
+                let state = ext.store.data_mut();
+                state.documents.remove(uri);
+                state.diagnostics.remove(uri);
+                if let Some(session) = state.tsrs.as_mut() {
+                    if let Err(e) = session.close(uri) {
+                        log::warn!("[tsrs] close document failed: {e}");
+                        state.tsrs = None;
+                    }
+                }
+                let file = uri.strip_prefix("file://").unwrap_or(uri);
+                if state.tsserver_open_files.remove(file) {
+                    if let Some(server) = state.tsserver.as_mut() {
+                        server.send_notification("close", &serde_json::json!({"file":file}).to_string());
+                    }
+                }
             }
         }
     }
@@ -2198,7 +2285,11 @@ impl WasmExtensionRuntime {
         if let Ok(mut guard) = self.inner.lock() {
             guard.shared_workspace_folders = folders.to_vec();
             for ext in guard.extensions.values_mut() {
-                ext.store.data_mut().workspace_folders = folders.to_vec();
+                let state = ext.store.data_mut();
+                if state.workspace_folders != folders {
+                    state.tsrs = None;
+                }
+                state.workspace_folders = folders.to_vec();
             }
         }
     }
@@ -2499,9 +2590,10 @@ pub async fn wasm_sync_document(
     uri: String,
     language_id: String,
     text: String,
+    version: Option<u32>,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<(), String> {
-    state.sync_document(&uri, &language_id, &text);
+    state.sync_document(&uri, &language_id, &text, version.unwrap_or(0));
     Ok(())
 }
 
@@ -2654,6 +2746,58 @@ pub async fn wasm_provide_definition_all(
         }
     }
     Ok(all_locs)
+}
+
+/// Broadcast references request to all loaded WASM extensions.
+#[tauri::command]
+pub async fn wasm_provide_references_all(
+    uri: String,
+    language_id: String,
+    version: u32,
+    line: u32,
+    character: u32,
+    state: State<'_, Arc<WasmExtensionRuntime>>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let ctx = make_doc_ctx(&uri, &language_id, version);
+    let mut all = Vec::new();
+    for ext in guard.extensions.values_mut() {
+        match ext.bindings.sidex_extension_extension_api()
+            .call_provide_references(&mut ext.store, &ctx, make_position(line, character)) {
+            Ok(locations) => {
+                for location in &locations {
+                    let value = serialize_location(location);
+                    if !all.contains(&value) { all.push(value); }
+                }
+            }
+            Err(e) => log::warn!("WASM references error: {e}"),
+        }
+    }
+    Ok(all)
+}
+
+#[tauri::command]
+pub async fn wasm_typescript_diagnostics(
+    uri: String,
+    language_id: String,
+    version: u32,
+    state: State<'_, Arc<WasmExtensionRuntime>>,
+) -> Result<Vec<serde_json::Value>, String> {
+    if std::env::var("SIDEX_TS_BACKEND").as_deref() != Ok("tsrs") {
+        return Ok(vec![]);
+    }
+    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let ext = guard.extensions.get_mut("sidex.typescript-language").ok_or("TypeScript WASM extension is not loaded")?;
+    if !ext.store.data().documents.get(&uri).is_some_and(|d| d.version == version) {
+        return Err("TSRS: stale diagnostic document version".into());
+    }
+    let ctx = make_doc_ctx(&uri, &language_id, version);
+    ext.store.data_mut().diagnostics.remove(&uri);
+    ext.bindings.sidex_extension_extension_api().call_on_document_opened(&mut ext.store, &ctx).map_err(|e| e.to_string())?;
+    Ok(ext.store.data().diagnostics.get(&uri).into_iter().flatten().map(|d| serde_json::json!({
+        "range": serialize_range(&d.range), "message": d.message, "source": d.source, "code": d.code,
+        "severity": match d.severity { wit_types::DiagnosticSeverity::Error => 0, wit_types::DiagnosticSeverity::Warning => 1, wit_types::DiagnosticSeverity::Information => 2, wit_types::DiagnosticSeverity::Hint => 3 }
+    })).collect())
 }
 
 /// Broadcast document symbols request to all loaded WASM extensions.

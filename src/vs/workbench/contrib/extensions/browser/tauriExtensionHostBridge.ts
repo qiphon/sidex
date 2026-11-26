@@ -13,27 +13,8 @@ import { ILanguageFeaturesService } from '../../../../editor/common/services/lan
 import { ITextModel } from '../../../../editor/common/model.js';
 import { Position } from '../../../../editor/common/core/position.js';
 import { Range } from '../../../../editor/common/core/range.js';
-import { URI } from '../../../../base/common/uri.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { IWorkbenchContribution, WorkbenchPhase, registerWorkbenchContribution2 } from '../../../common/contributions.js';
-
-async function invokeWasmProvider<T>(command: string, uri: string, languageId: string, version: number, line: number, character: number): Promise<T | null> {
-	console.log('[invokeWasmProvider] command:', command, 'uri:', uri, 'lang:', languageId);
-	try {
-		const result = await invoke<T>(command, {
-			uri,
-			language_id: languageId,
-			version,
-			line,
-			character,
-		});
-		console.log('[invokeWasmProvider] result:', result);
-		return result;
-	} catch (e) {
-		console.error('[invokeWasmProvider] error:', e);
-		return null;
-	}
-}
 
 interface ExtHostMessage {
 	id?: number;
@@ -207,48 +188,6 @@ export class TauriExtensionHostBridge extends Disposable implements IWorkbenchCo
 						})),
 						range: result.range ? toMonacoRange(result.range) : undefined,
 					};
-				} catch { return null; }
-			}
-		}));
-
-		this._register(this._langFeatures.definitionProvider.register(selector, {
-			provideDefinition: async (model: ITextModel, position: Position, token: CancellationToken) => {
-				if (token.isCancellationRequested) { return null; }
-				try {
-					const result = await invokeWasmProvider<Array<any>>('wasm_provide_definition_all',
-						model.uri.toString(),
-						model.getLanguageId(),
-						model.getVersionId(),
-						position.lineNumber - 1,
-						position.column - 1
-					);
-					if (!result || !Array.isArray(result)) { return null; }
-					return result.filter((l: any) => l?.uri).map((l: any) => ({
-						originSelectionRange: undefined,
-						targetSelectionRange: undefined,
-						uri: URI.parse(l.uri),
-						range: toMonacoRange(l.range),
-					}));
-				} catch { return null; }
-			}
-		}));
-
-		this._register(this._langFeatures.referenceProvider.register(selector, {
-			provideReferences: async (model: ITextModel, position: Position, _context, token: CancellationToken) => {
-				if (token.isCancellationRequested) { return null; }
-				try {
-					const result = await invokeWasmProvider<Array<any>>('wasm_provide_references_all',
-						model.uri.toString(),
-						model.getLanguageId(),
-						model.getVersionId(),
-						position.lineNumber - 1,
-						position.column - 1
-					);
-					if (!result || !Array.isArray(result)) { return null; }
-					return result.filter((l: any) => l?.uri).map((l: any) => ({
-						uri: URI.parse(l.uri),
-						range: toMonacoRange(l.range),
-					}));
 				} catch { return null; }
 			}
 		}));

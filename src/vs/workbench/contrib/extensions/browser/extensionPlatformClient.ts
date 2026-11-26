@@ -43,6 +43,15 @@ export interface IExtensionPlatformBootstrap {
   sessionKind: string;
   extensions: IExtensionManifestSummary[];
   initDataJson: string;
+  typescriptBackend?: 'tsrs' | 'legacy';
+}
+
+export function wasmTypescriptDiagnostics(uri: string, languageId: string, version: number): Promise<any[]> {
+  return invoke<any[]>('wasm_typescript_diagnostics', { uri, languageId, version });
+}
+
+export function wasmNativeProvider<T>(command: string, params: Record<string, unknown>): Promise<T> {
+  return invoke<T>(command, params);
 }
 
 export interface IExtensionPlatformStatus {
@@ -227,8 +236,8 @@ export async function listWasmExtensions(): Promise<string[]> {
 // WASM document sync — keep WASM host state in sync with open editors
 // ---------------------------------------------------------------------------
 
-export async function wasmSyncDocument(uri: string, languageId: string, text: string): Promise<void> {
-  return invoke<void>('wasm_sync_document', { uri, languageId, text });
+export async function wasmSyncDocument(uri: string, languageId: string, text: string, version?: number): Promise<void> {
+  return invoke<void>('wasm_sync_document', { uri, languageId, text, version });
 }
 
 export async function wasmCloseDocument(uri: string): Promise<void> {
@@ -300,6 +309,12 @@ export async function wasmProvideDefinitionAll(
   uri: string, languageId: string, version: number, line: number, character: number,
 ): Promise<any> {
   return invoke<any>('wasm_provide_definition_all', { uri, languageId, version, line, character });
+}
+
+export async function wasmProvideReferencesAll(
+  uri: string, languageId: string, version: number, line: number, character: number,
+): Promise<any> {
+  return invoke<any>('wasm_provide_references_all', { uri, languageId, version, line, character });
 }
 
 export async function wasmProvideDocumentSymbolsAll(

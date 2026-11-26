@@ -653,9 +653,12 @@ pub fn scan_extensions(app: &AppHandle, paths: &[PathBuf]) -> Vec<ExtensionManif
 /// extensions talk to real language servers (tsserver, css-languageservice, etc.).
 /// Once the WASM extensions reach feature parity, re-enable suppression.
 pub fn build_extension_descriptions(manifests: &[ExtensionManifest]) -> Vec<ExtensionDescription> {
+    let native_typescript = std::env::var("SIDEX_TS_BACKEND").as_deref() == Ok("tsrs")
+        && manifests.iter().any(|m| m.id == "sidex.typescript-language" && m.kind == ExtensionKind::Wasm && m.wasm_binary.is_some());
     manifests
         .iter()
         .filter(|m| m.kind == ExtensionKind::Node && (m.main.is_some() || m.browser.is_some()))
+        .filter(|m| !native_typescript || !m.id.eq_ignore_ascii_case("vscode.typescript-language-features"))
         .map(|m| {
             let pkg_path = Path::new(&m.path).join("package.json");
             let package_json =
@@ -782,9 +785,18 @@ pub async fn extension_platform_bootstrap(
         .map(|p| p.to_string_lossy().to_string())
         .collect();
 
-    let port = supervisor.ensure_started(&app, &init_data_json, &search_paths)?;
-
-    let node = resolve_node_runtime(&app)?;
+    // WASM and native language services must not depend on a working Node host.
+    let native_ts = std::env::var("SIDEX_TS_BACKEND").as_deref() == Ok("tsrs");
+    let (port, node) = match resolve_node_runtime(&app).and_then(|node| {
+        supervisor.ensure_started(&app, &init_data_json, &search_paths).map(|port| (port, node))
+    }) {
+        Ok((port, node)) => (Some(port), Some(node)),
+        Err(error) if native_ts => {
+            log::warn!("[platform] Node host unavailable; continuing with WASM: {error}");
+            (None, None)
+        }
+        Err(error) => return Err(error),
+    };
 
     let wasm_manifests: Vec<ExtensionManifest> = manifests
         .iter()
@@ -828,8 +840,9 @@ pub async fn extension_platform_bootstrap(
         .collect();
 
     Ok(serde_json::json!({
-        "transport": { "kind": "websocket", "endpoint": format!("ws://127.0.0.1:{port}/") },
-        "runtime": { "path": node.path, "version": node.version, "source": "system", "bundled": false },
+        "transport": { "kind": if port.is_some() { "websocket" } else { "none" }, "endpoint": port.map(|port| format!("ws://127.0.0.1:{port}/")).unwrap_or_default() },
+        "runtime": { "path": node.as_ref().map(|n| n.path.clone()).unwrap_or_default(), "version": node.as_ref().and_then(|n| n.version.clone()), "source": if node.is_some() { "system" } else { "unavailable" }, "bundled": false },
+        "typescriptBackend": if native_ts { "tsrs" } else { "legacy" },
         "paths": {
             "serverScript": dunce::simplified(&resolve_server_script(&app)).to_string_lossy(),
             "builtinExtensionsDir": dunce::simplified(&resolve_builtin_extensions_dir(&app)).to_string_lossy(),

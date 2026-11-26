@@ -45,6 +45,7 @@ import type {
 import {
 	CompletionItemKind,
 	DocumentHighlightKind,
+	FoldingRangeKind,
 	SymbolKind,
 } from '../../../../editor/common/languages.js';
 import type { LanguageSelector } from '../../../../editor/common/languageSelector.js';
@@ -58,8 +59,11 @@ import {
 	wasmProvideCompletionAll,
 	wasmProvideHoverAll,
 	wasmProvideDefinitionAll,
+	wasmProvideReferencesAll,
 	wasmProvideDocumentSymbolsAll,
 	wasmProvideFormattingAll,
+	wasmTypescriptDiagnostics,
+	wasmNativeProvider,
 	type IExtensionPlatformBootstrap,
 	type IExtensionManifestSummary,
 } from './extensionPlatformClient.js';
@@ -114,6 +118,10 @@ function toVscRange(r: { start: { line: number; character: number }; end: { line
 
 function isSyncedModelScheme(scheme: string): boolean {
 	return scheme === 'file' || scheme === 'vscode-file';
+}
+
+function isTypeScriptModel(model: ITextModel): boolean {
+	return model.uri.scheme === 'file' && ['typescript', 'typescriptreact', 'javascript', 'javascriptreact'].includes(model.getLanguageId());
 }
 
 function sanitizeForExtHost(text: string): string {
@@ -222,7 +230,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		try {
 			const bootstrap = await bootstrapExtensionPlatform();
 			this._applyBootstrap(bootstrap);
-			this._connect(bootstrap.transport.endpoint);
+			if (bootstrap.transport.endpoint) {
+				this._connect(bootstrap.transport.endpoint);
+			}
 		} catch (error) {
 			this.logService.warn(`[ExtHost] platform bootstrap failed ${(error as Error)?.message ?? String(error)}`);
 		}
@@ -282,6 +292,13 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private _applyBootstrap(bootstrap: IExtensionPlatformBootstrap): void {
+		this._nativeTsEnabled = bootstrap.typescriptBackend === 'tsrs';
+		if (this._nativeTsEnabled) {
+			this._register(CommandsRegistry.registerCommand('sidex.typescript.restart', async () => {
+				await wasmNativeProvider('wasm_execute_command_all', { commandId: 'typescript.restartTsServer', args: '{}' });
+				for (const model of this.modelService.getModels()) { this._scheduleNativeDiagnostics(model); }
+			}));
+		}
 		this._bootstrapExtensions = bootstrap.extensions || [];
 
 		const wasmExtensions = this._bootstrapExtensions.filter(e => e.kind === 'wasm');
@@ -307,20 +324,63 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			.map(folder => folder.uri)
 			.filter(uri => uri.scheme === 'file')
 			.map(uri => uri.fsPath);
-		if (workspaceFolders.length > 0) {
-			wasmSyncWorkspaceFolders(workspaceFolders).catch(() => {});
-		}
+		wasmSyncWorkspaceFolders(workspaceFolders).catch(() => {});
 
 		this._syncDocumentsToWasm();
 		this._registerWasmProviders();
 	}
 
 	private _wasmDocSyncInitialized = false;
+	private _nativeTsEnabled = false;
+	private readonly _wasmSyncQueue = new Map<string, Promise<void>>();
+	private readonly _nativeDiagnosticTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+	private _queueWasmSync(uri: string, operation: () => Promise<void>): Promise<void> {
+		const pending = (this._wasmSyncQueue.get(uri) ?? Promise.resolve()).catch(() => {}).then(operation);
+		this._wasmSyncQueue.set(uri, pending);
+		const clear = () => {
+			if (this._wasmSyncQueue.get(uri) === pending) {
+				this._wasmSyncQueue.delete(uri);
+			}
+		};
+		pending.then(clear, clear);
+		return pending;
+	}
+
+	private _syncWasmModel(model: ITextModel): Promise<void> {
+		const uri = model.uri.toString();
+		const language = model.getLanguageId();
+		const version = model.getVersionId();
+		const text = isTypeScriptModel(model) ? model.getValue() : sanitizeForExtHost(model.getValue());
+		return this._queueWasmSync(uri, () => wasmSyncDocument(uri, language, text, version));
+	}
+
+	private _scheduleNativeDiagnostics(model: ITextModel): void {
+		if (!this._nativeTsEnabled || !isTypeScriptModel(model)) { return; }
+		const uri = model.uri.toString();
+		const existing = this._nativeDiagnosticTimers.get(uri);
+		if (existing !== undefined) { clearTimeout(existing); }
+		this._nativeDiagnosticTimers.set(uri, setTimeout(async () => {
+			this._nativeDiagnosticTimers.delete(uri);
+			if (model.isDisposed()) { return; }
+			const version = model.getVersionId();
+			try {
+				await this._syncWasmModel(model);
+				const results = await wasmTypescriptDiagnostics(uri, model.getLanguageId(), version);
+				if (!model.isDisposed() && model.getVersionId() === version) {
+					this._onDiagnosticsChanged(uri, results, 'sidex.typescript');
+				}
+			} catch (error) {
+				this.logService.debug(`[TSRS] diagnostics unavailable: ${String(error)}`);
+			}
+		}, 300));
+	}
 
 	private _syncDocumentsToWasm(): void {
 		for (const model of this.modelService.getModels()) {
 			if (isSyncedModelScheme(model.uri.scheme)) {
-				wasmSyncDocument(model.uri.toString(), model.getLanguageId(), sanitizeForExtHost(model.getValue())).catch(() => {});
+				this._syncWasmModel(model).catch(() => {});
+				this._scheduleNativeDiagnostics(model);
 			}
 		}
 
@@ -328,19 +388,30 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			return;
 		}
 		this._wasmDocSyncInitialized = true;
+		this._register(this.workspaceContextService.onDidChangeWorkspaceFolders(() => {
+			const folders = this.workspaceContextService.getWorkspace().folders
+				.map(folder => folder.uri).filter(uri => uri.scheme === 'file').map(uri => uri.fsPath);
+			wasmSyncWorkspaceFolders(folders).catch(() => {});
+		}));
 
 		this._register(this.modelService.onModelAdded(model => {
 			if (isSyncedModelScheme(model.uri.scheme)) {
-				wasmSyncDocument(model.uri.toString(), model.getLanguageId(), sanitizeForExtHost(model.getValue())).catch(() => {});
+				this._syncWasmModel(model).catch(() => {});
+				this._scheduleNativeDiagnostics(model);
 			}
 		}));
 		this._register(this.modelService.onModelRemoved(model => {
 			if (isSyncedModelScheme(model.uri.scheme)) {
-				wasmCloseDocument(model.uri.toString()).catch(() => {});
+				const uri = model.uri.toString();
+				const timer = this._nativeDiagnosticTimers.get(uri);
+				if (timer !== undefined) { clearTimeout(timer); }
+				this._nativeDiagnosticTimers.delete(uri);
+				this.markerService.changeOne('sidex.typescript', model.uri, []);
+				this._queueWasmSync(uri, () => wasmCloseDocument(uri)).catch(() => {});
 			}
 		}));
 
-		this._register(this.modelService.onModelAdded(model => {
+		const attachChangeListener = (model: ITextModel) => {
 			if (!isSyncedModelScheme(model.uri.scheme)) {
 				return;
 			}
@@ -350,16 +421,30 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			}
 			let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 			const disposable = model.onDidChangeContent(() => {
+				if (isTypeScriptModel(model)) {
+					this._syncWasmModel(model).catch(() => {});
+					this._scheduleNativeDiagnostics(model);
+					return;
+				}
 				if (debounceTimer !== undefined) {
 					clearTimeout(debounceTimer);
 				}
 				debounceTimer = setTimeout(() => {
 					debounceTimer = undefined;
-					wasmSyncDocument(model.uri.toString(), model.getLanguageId(), sanitizeForExtHost(model.getValue())).catch(() => {});
+					this._syncWasmModel(model).catch(() => {});
 				}, 300);
 			});
-			this._modelContentListeners.set(key, disposable);
-		}));
+			this._modelContentListeners.set(key, { dispose: () => {
+				disposable.dispose();
+				if (debounceTimer !== undefined) {
+					clearTimeout(debounceTimer);
+				}
+			} });
+		};
+		for (const model of this.modelService.getModels()) {
+			attachChangeListener(model);
+		}
+		this._register(this.modelService.onModelAdded(attachChangeListener));
 		this._register(this.modelService.onModelRemoved(model => {
 			const key = `wasm-change-${model.uri.toString()}`;
 			const listener = this._modelContentListeners.get(key);
@@ -371,6 +456,93 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private _wasmProviderRegistrations: IDisposable[] = [];
+
+	private async _nativeTsQuery<T>(command: string, model: ITextModel, token: _CancellationToken, params: Record<string, unknown> = {}): Promise<T | null> {
+		if (token.isCancellationRequested || !isTypeScriptModel(model)) { return null; }
+		const version = model.getVersionId();
+		try {
+			await this._syncWasmModel(model);
+			if (model.isDisposed() || version !== model.getVersionId() || token.isCancellationRequested) { return null; }
+			const result = await wasmNativeProvider<T>(command, { uri: model.uri.toString(), languageId: model.getLanguageId(), version, ...params });
+			return !model.isDisposed() && version === model.getVersionId() && !token.isCancellationRequested ? result : null;
+		} catch (error) {
+			this.logService.debug(`[TSRS] ${command}: ${String(error)}`);
+			return null;
+		}
+	}
+
+	private _registerNativeTsProviders(): void {
+		const selector: LanguageSelector = ['typescript', 'typescriptreact', 'javascript', 'javascriptreact'].map(language => ({ language, scheme: 'file' }));
+		const positionParams = (position: Position) => ({ line: position.lineNumber - 1, character: position.column - 1 });
+		const locations = async (command: string, model: ITextModel, position: Position, token: _CancellationToken) => {
+			const result = await this._nativeTsQuery<any[]>(command, model, token, positionParams(position));
+			return result?.map(location => this._convertLocation(location)) ?? [];
+		};
+		this._wasmProviderRegistrations.push(
+			this.languageFeatures.typeDefinitionProvider.register(selector, {
+				provideTypeDefinition: (model, position, token) => locations('wasm_provide_type_definition_all', model, position, token),
+			}),
+			this.languageFeatures.implementationProvider.register(selector, {
+				provideImplementation: (model, position, token) => locations('wasm_provide_implementation_all', model, position, token),
+			}),
+			this.languageFeatures.declarationProvider.register(selector, {
+				provideDeclaration: (model, position, token) => locations('wasm_provide_declaration_all', model, position, token),
+			}),
+			this.languageFeatures.renameProvider.register(selector, {
+				provideRenameEdits: async (model, position, newName, token) => {
+					const versions = new Map(this.modelService.getModels().map(m => [m.uri.toString(), m.getVersionId()]));
+					const result = await this._nativeTsQuery<any>('wasm_provide_rename_all', model, token, { ...positionParams(position), newName });
+					if (!result?.edits?.length) { return null; }
+					const edits: IWorkspaceTextEdit[] = [];
+					for (const entry of result.edits) {
+						const resource = URI.parse(entry.uri);
+						const versionId = versions.get(entry.uri);
+						const current = this.modelService.getModel(resource);
+						if (current && current.getVersionId() !== versionId) { return null; }
+						for (const edit of entry.edits) {
+							edits.push({ resource, versionId, textEdit: { range: toVscRange(edit.range), text: edit.newText } });
+						}
+					}
+					return { edits };
+				},
+			}),
+			this.languageFeatures.documentRangeFormattingEditProvider.register(selector, {
+				provideDocumentRangeFormattingEdits: async (model, range, options, token) => {
+					const result = await this._nativeTsQuery<any[]>('wasm_provide_range_formatting_all', model, token, {
+						startLine: range.startLineNumber - 1, startCharacter: range.startColumn - 1,
+						endLine: range.endLineNumber - 1, endCharacter: range.endColumn - 1,
+						tabSize: options.tabSize, insertSpaces: options.insertSpaces,
+					});
+					return result?.map(e => ({ range: toVscRange(e.range), text: e.newText })) ?? [];
+				},
+			}),
+			this.languageFeatures.documentHighlightProvider.register(selector, {
+				provideDocumentHighlights: async (model, position, token) => {
+					const result = await this._nativeTsQuery<any[]>('wasm_provide_document_highlights_all', model, token, positionParams(position));
+					return result?.map(h => ({ range: toVscRange(h.range), kind: Math.max(0, (h.kind ?? 1) - 1) })) ?? [];
+				},
+			}),
+			this.languageFeatures.foldingRangeProvider.register(selector, {
+				provideFoldingRanges: async (model, _context, token) => {
+					const result = await this._nativeTsQuery<any[]>('wasm_provide_folding_ranges_all', model, token);
+					return result?.map(r => ({ start: r.startLine + 1, end: r.endLine + 1,
+						kind: r.kind === 1 ? FoldingRangeKind.Comment : r.kind === 2 ? FoldingRangeKind.Imports : r.kind === 3 ? FoldingRangeKind.Region : undefined })) ?? [];
+				},
+			}),
+			this.languageFeatures.signatureHelpProvider.register(selector, {
+				signatureHelpTriggerCharacters: ['(', ','],
+				signatureHelpRetriggerCharacters: [','],
+				provideSignatureHelp: async (model, position, token) => {
+					const result = await this._nativeTsQuery<any>('wasm_provide_signature_help_all', model, token, positionParams(position));
+					if (!result?.signatures?.length) { return null; }
+					return { value: { signatures: result.signatures.map((s: any) => ({
+						label: s.label, documentation: s.documentation ? { value: s.documentation } : undefined,
+						parameters: s.parameters ?? [],
+					})), activeSignature: result.activeSignature ?? 0, activeParameter: result.activeParameter ?? 0 }, dispose: () => {} };
+				},
+			})
+		);
+	}
 
 	private _registerWasmProviders(): void {
 		this._wasmProviderRegistrations.forEach(d => d.dispose());
@@ -394,14 +566,16 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				_debugDisplayName: 'wasmExtHost',
 				provideCompletionItems: async (model, position, _context, _token) => {
 					try {
+						const version = model.getVersionId();
+						await this._syncWasmModel(model);
 						const result = await wasmProvideCompletionAll(
 							model.uri.toString(),
 							model.getLanguageId(),
-							model.getVersionId(),
+							version,
 							position.lineNumber - 1,
 							position.column - 1,
 						);
-						if (!result?.items?.length) {
+						if (_token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId() || !result?.items?.length) {
 							return null;
 						}
 
@@ -445,14 +619,16 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			this.languageFeatures.hoverProvider.register(wasmLanguages, {
 				provideHover: async (model, position, _token) => {
 					try {
+						const version = model.getVersionId();
+						await this._syncWasmModel(model);
 						const result = await wasmProvideHoverAll(
 							model.uri.toString(),
 							model.getLanguageId(),
-							model.getVersionId(),
+							version,
 							position.lineNumber - 1,
 							position.column - 1,
 						);
-						if (!result?.contents?.length) {
+						if (_token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId() || !result?.contents?.length) {
 							return null;
 						}
 						const contents = result.contents.map((c: any) => {
@@ -486,14 +662,16 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			this.languageFeatures.definitionProvider.register(wasmLanguages, {
 				provideDefinition: async (model, position, _token) => {
 					try {
+						const version = model.getVersionId();
+						await this._syncWasmModel(model);
 						const result = await wasmProvideDefinitionAll(
 							model.uri.toString(),
 							model.getLanguageId(),
-							model.getVersionId(),
+							version,
 							position.lineNumber - 1,
 							position.column - 1,
 						);
-						if (!Array.isArray(result) || !result.length) {
+						if (_token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId() || !Array.isArray(result) || !result.length) {
 							return null;
 						}
 						return result.map((l: any) => this._convertLocation(l));
@@ -505,15 +683,32 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		);
 
 		this._wasmProviderRegistrations.push(
+			this.languageFeatures.referenceProvider.register(wasmLanguages, {
+				provideReferences: async (model, position, _context, token) => {
+					if (token.isCancellationRequested) { return []; }
+					try {
+						const version = model.getVersionId();
+						await this._syncWasmModel(model);
+						const result = await wasmProvideReferencesAll(model.uri.toString(), model.getLanguageId(), version, position.lineNumber - 1, position.column - 1);
+						if (token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId() || !Array.isArray(result)) { return []; }
+						return result.map((location: any) => this._convertLocation(location));
+					} catch { return []; }
+				},
+			})
+		);
+
+		this._wasmProviderRegistrations.push(
 			this.languageFeatures.documentSymbolProvider.register(wasmLanguages, {
 				provideDocumentSymbols: async (model, _token) => {
 					try {
+						const version = model.getVersionId();
+						await this._syncWasmModel(model);
 						const result = await wasmProvideDocumentSymbolsAll(
 							model.uri.toString(),
 							model.getLanguageId(),
-							model.getVersionId(),
+							version,
 						);
-						if (!Array.isArray(result) || !result.length) {
+						if (_token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId() || !Array.isArray(result) || !result.length) {
 							return null;
 						}
 						return result.map((s: any) => this._convertDocumentSymbol(s));
@@ -528,14 +723,16 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			this.languageFeatures.documentFormattingEditProvider.register(wasmLanguages, {
 				provideDocumentFormattingEdits: async (model, options, _token) => {
 					try {
+						const version = model.getVersionId();
+						await this._syncWasmModel(model);
 						const result = await wasmProvideFormattingAll(
 							model.uri.toString(),
 							model.getLanguageId(),
-							model.getVersionId(),
+							version,
 							options.tabSize,
 							options.insertSpaces,
 						);
-						if (!Array.isArray(result) || !result.length) {
+						if (_token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId() || !Array.isArray(result) || !result.length) {
 							return null;
 						}
 						return result.map((e: any) => ({ range: toVscRange(e.range), text: e.newText }));
@@ -547,6 +744,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		);
 
 		this.logService.info(`[ExtHost] WASM providers registered for: ${(wasmLanguages as string[]).join(', ')}`);
+		if (this._nativeTsEnabled) {
+			this._registerNativeTsProviders();
+		}
 	}
 
 	private _connect(endpoint: string): void {
@@ -616,6 +816,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	override dispose(): void {
 		clearTimeout(this._reconnectTimer);
+		this._nativeDiagnosticTimers.forEach(timer => clearTimeout(timer));
+		this._nativeDiagnosticTimers.clear();
 		this._ws?.close();
 		this._ws = undefined;
 		this._connected = false;
@@ -2378,7 +2580,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	private static readonly _DIAG_OWNER = 'tauriExtHost';
 
-	private _onDiagnosticsChanged(uri: string, diagnostics: any[]): void {
+	private _onDiagnosticsChanged(uri: string, diagnostics: any[], owner = TauriExtensionHostContribution._DIAG_OWNER): void {
 		if (!uri) {
 			return;
 		}
@@ -2399,7 +2601,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				endColumn: (d.range?.end?.character ?? 0) + 1,
 			};
 		});
-		this.markerService.changeOne(TauriExtensionHostContribution._DIAG_OWNER, resource, markers);
+		this.markerService.changeOne(owner, resource, markers);
 	}
 
 

@@ -1,4 +1,7 @@
 use sidex_extension_sdk::prelude::*;
+use serde_json::json;
+mod tsrs;
+mod syntax;
 
 /// TypeScript/JavaScript language features.
 /// Acts as a thin Rust client that routes requests to tsserver (bundled binary).
@@ -64,6 +67,10 @@ impl SidexExtension for TypeScriptLanguageExtension {
         if !is_ts_js(&ctx.language_id) {
             return None;
         }
+        if let Some(result) = tsrs::request("textDocument/completion", &ctx, Some(&pos), json!({})) {
+            let text = host::get_document_text(&ctx.uri).unwrap_or_default();
+            return tsrs::completions(&result, &text, &pos);
+        }
         // tsserver returns null at declaration sites (e.g. typing a new function name),
         // so we fall back to scanning the document for matching words.
         if let Some(result) = tsserver_request("completions", &ctx, Some(pos), None)
@@ -78,6 +85,7 @@ impl SidexExtension for TypeScriptLanguageExtension {
         if !is_ts_js(&ctx.language_id) {
             return None;
         }
+        if let Some(result) = tsrs::request("textDocument/hover", &ctx, Some(&pos), json!({})) { return tsrs::hover(&result); }
         let result = tsserver_request("quickinfo", &ctx, Some(pos), None)?;
         parse_ts_quickinfo(&result)
     }
@@ -86,6 +94,7 @@ impl SidexExtension for TypeScriptLanguageExtension {
         if !is_ts_js(&ctx.language_id) {
             return vec![];
         }
+        if let Some(result) = tsrs::request("textDocument/definition", &ctx, Some(&pos), json!({})) { return tsrs::locations(&result); }
         tsserver_request("definition", &ctx, Some(pos), None)
             .and_then(|r| parse_ts_locations(&r))
             .unwrap_or_default()
@@ -95,6 +104,7 @@ impl SidexExtension for TypeScriptLanguageExtension {
         if !is_ts_js(&ctx.language_id) {
             return vec![];
         }
+        if let Some(result) = tsrs::request("textDocument/references", &ctx, Some(&pos), json!({"context":{"includeDeclaration":true}})) { return tsrs::locations(&result); }
         tsserver_request("references", &ctx, Some(pos), None)
             .and_then(|r| parse_ts_locations(&r))
             .unwrap_or_default()
@@ -104,8 +114,13 @@ impl SidexExtension for TypeScriptLanguageExtension {
         if !is_ts_js(&ctx.language_id) {
             return vec![];
         }
+        if let Some(result) = tsrs::request("textDocument/documentSymbol", &ctx, None, json!({})) {
+            if !result.is_null() { return tsrs::symbols(&result); }
+            return host::get_document_text(&ctx.uri).map(|text| syntax::analyze(&text, &ctx.language_id, &ctx.uri).1).unwrap_or_default();
+        }
         tsserver_request("navtree", &ctx, None, None)
             .and_then(|r| parse_ts_symbols(&r))
+            .or_else(|| host::get_document_text(&ctx.uri).map(|text| syntax::analyze(&text, &ctx.language_id, &ctx.uri).1))
             .unwrap_or_default()
     }
 
@@ -113,6 +128,7 @@ impl SidexExtension for TypeScriptLanguageExtension {
         if !is_ts_js(&ctx.language_id) {
             return None;
         }
+        if let Some(result) = tsrs::request("textDocument/signatureHelp", &ctx, Some(&pos), json!({})) { return tsrs::signature(&result); }
         let result = tsserver_request("signatureHelp", &ctx, Some(pos), None)?;
         parse_ts_signature(&result)
     }
@@ -125,6 +141,7 @@ impl SidexExtension for TypeScriptLanguageExtension {
         if !is_ts_js(&ctx.language_id) {
             return None;
         }
+        if let Some(result) = tsrs::request("textDocument/rename", &ctx, Some(&pos), json!({"newName":new_name})) { return tsrs::rename(&result); }
         let extra = format!(r#","newName":"{}""#, new_name.replace('"', "\\\""));
         let result = tsserver_request("rename", &ctx, Some(pos), Some(&extra))?;
         parse_ts_rename(&result)
@@ -133,11 +150,12 @@ impl SidexExtension for TypeScriptLanguageExtension {
     fn provide_code_actions(
         ctx: DocumentContext,
         range: Range,
-        _diags: Vec<Diagnostic>,
+        diags: Vec<Diagnostic>,
     ) -> Vec<CodeAction> {
         if !is_ts_js(&ctx.language_id) {
             return vec![];
         }
+        if let Some(result) = tsrs::request("textDocument/codeAction", &ctx, None, json!({"range":tsrs::range_json(&range),"context":{"diagnostics":diags.iter().map(tsrs::diagnostic_json).collect::<Vec<_>>()}})) { return tsrs::code_actions(&result); }
         let extra = format!(
             r#","startLine":{},"startOffset":{},"endLine":{},"endOffset":{}"#,
             range.start.line + 1,
@@ -154,6 +172,7 @@ impl SidexExtension for TypeScriptLanguageExtension {
         if !is_ts_js(&ctx.language_id) {
             return vec![];
         }
+        if let Some(result) = tsrs::request("textDocument/inlayHint", &ctx, None, json!({"range":tsrs::range_json(&range)})) { return tsrs::inlay_hints(&result); }
         let extra = format!(
             r#","startLine":{},"endLine":{}"#,
             range.start.line + 1,
@@ -172,6 +191,10 @@ impl SidexExtension for TypeScriptLanguageExtension {
                     language_id: lang_from_uri(&event.uri),
                     version: 0,
                 };
+                if let Some(result) = tsrs::request("textDocument/diagnostic", &ctx, None, json!({})) {
+                    if let Some(diags) = tsrs::diagnostics(&result) { host::publish_diagnostics(&event.uri, &diags); }
+                    continue;
+                }
                 if let Some(result) = tsserver_request("semanticDiagnosticsSync", &ctx, None, None)
                 {
                     if let Some(diags) = parse_ts_diagnostics(&result) {
@@ -185,10 +208,9 @@ impl SidexExtension for TypeScriptLanguageExtension {
     fn execute_command(command_id: String, args: String) -> Result<String, String> {
         match command_id.as_str() {
             "typescript.restartTsServer" => {
-                let _ = host::execute_command("__sidex.restartTsServer", &args);
-                Ok("restarted".to_string())
+                host::execute_command("__sidex.restartTsServer", &args)
             }
-            "typescript.organizeImports" => Ok(r#"{"action":"organizeImports"}"#.to_string()),
+            "typescript.organizeImports" => Err("Organize Imports requires a supported workspace edit provider".into()),
             _ => Err(format!("unknown: {command_id}")),
         }
     }
@@ -196,17 +218,21 @@ impl SidexExtension for TypeScriptLanguageExtension {
     fn get_semantic_tokens_legend() -> Option<SemanticTokensLegend> {
         None
     }
-    fn provide_type_definition(_: DocumentContext, _: Position) -> Vec<Location> {
-        vec![]
+    fn provide_type_definition(ctx: DocumentContext, pos: Position) -> Vec<Location> {
+        if !is_ts_js(&ctx.language_id) { return vec![]; }
+        tsrs::request("textDocument/typeDefinition", &ctx, Some(&pos), json!({})).map_or_else(Vec::new, |v|tsrs::locations(&v))
     }
-    fn provide_implementation(_: DocumentContext, _: Position) -> Vec<Location> {
-        vec![]
+    fn provide_implementation(ctx: DocumentContext, pos: Position) -> Vec<Location> {
+        if !is_ts_js(&ctx.language_id) { return vec![]; }
+        tsrs::request("textDocument/implementation", &ctx, Some(&pos), json!({})).map_or_else(Vec::new, |v|tsrs::locations(&v))
     }
-    fn provide_declaration(_: DocumentContext, _: Position) -> Vec<Location> {
-        vec![]
+    fn provide_declaration(ctx: DocumentContext, pos: Position) -> Vec<Location> {
+        if !is_ts_js(&ctx.language_id) { return vec![]; }
+        tsrs::request("textDocument/declaration", &ctx, Some(&pos), json!({})).map_or_else(Vec::new, |v|tsrs::locations(&v))
     }
-    fn provide_document_highlights(_: DocumentContext, _: Position) -> Vec<DocumentHighlight> {
-        vec![]
+    fn provide_document_highlights(ctx: DocumentContext, pos: Position) -> Vec<DocumentHighlight> {
+        if !is_ts_js(&ctx.language_id) { return vec![]; }
+        tsrs::request("textDocument/documentHighlight", &ctx, Some(&pos), json!({})).map_or_else(Vec::new, |v|tsrs::highlights(&v))
     }
     fn prepare_rename(_: DocumentContext, _: Position) -> Option<RenameLocation> {
         None
@@ -214,14 +240,17 @@ impl SidexExtension for TypeScriptLanguageExtension {
     fn provide_code_lenses(_: DocumentContext) -> Vec<CodeLens> {
         vec![]
     }
-    fn provide_formatting(_: DocumentContext, _: u32, _: bool) -> Vec<TextEdit> {
-        vec![]
+    fn provide_formatting(ctx: DocumentContext, tab_size: u32, insert_spaces: bool) -> Vec<TextEdit> {
+        if !is_ts_js(&ctx.language_id) { return vec![]; }
+        tsrs::request("textDocument/formatting", &ctx, None, json!({"options":{"tabSize":tab_size,"insertSpaces":insert_spaces}})).map_or_else(Vec::new, |v|tsrs::edits(&v))
     }
-    fn provide_range_formatting(_: DocumentContext, _: Range, _: u32, _: bool) -> Vec<TextEdit> {
-        vec![]
+    fn provide_range_formatting(ctx: DocumentContext, range: Range, tab_size: u32, insert_spaces: bool) -> Vec<TextEdit> {
+        if !is_ts_js(&ctx.language_id) { return vec![]; }
+        tsrs::request("textDocument/rangeFormatting", &ctx, None, json!({"range":tsrs::range_json(&range),"options":{"tabSize":tab_size,"insertSpaces":insert_spaces}})).map_or_else(Vec::new, |v|tsrs::edits(&v))
     }
-    fn provide_folding_ranges(_: DocumentContext) -> Vec<FoldingRange> {
-        vec![]
+    fn provide_folding_ranges(ctx: DocumentContext) -> Vec<FoldingRange> {
+        if !is_ts_js(&ctx.language_id) { return vec![]; }
+        tsrs::request("textDocument/foldingRange", &ctx, None, json!({})).map_or_else(Vec::new, |v|tsrs::folding(&v))
     }
     fn provide_document_links(_: DocumentContext) -> Vec<DocumentLink> {
         vec![]
@@ -263,7 +292,19 @@ impl SidexExtension for TypeScriptLanguageExtension {
     fn provide_type_hierarchy_subtypes(_: DocumentContext, _: Position) -> Vec<DocumentSymbol> { vec![] }
     fn provide_type_hierarchy_supertypes(_: DocumentContext, _: Position) -> Vec<DocumentSymbol> { vec![] }
     fn provide_linked_editing_ranges(_: DocumentContext, _: Position) -> Vec<Range> { vec![] }
-    fn on_document_opened(_: DocumentContext) {}
+    fn on_document_opened(ctx: DocumentContext) {
+        if !is_ts_js(&ctx.language_id) { return; }
+        if let Some(result) = tsrs::request("textDocument/diagnostic", &ctx, None, json!({})) {
+            if let Some(diagnostics) = tsrs::diagnostics(&result) {
+                host::publish_diagnostics(&ctx.uri, &diagnostics);
+                return;
+            }
+        }
+        if let Some(text) = host::get_document_text(&ctx.uri) {
+            let (diagnostics, _) = syntax::analyze(&text, &ctx.language_id, &ctx.uri);
+            host::publish_diagnostics(&ctx.uri, &diagnostics);
+        }
+    }
     fn on_document_closed(_: DocumentContext) {}
     fn on_document_changed(_: DocumentContext, _: Vec<TextEdit>) {}
     fn on_document_saved(_: DocumentContext, _: u32) {}
