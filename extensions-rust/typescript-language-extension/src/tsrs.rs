@@ -380,6 +380,120 @@ pub(super) fn diagnostic_json(d: &Diagnostic) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_range() -> Value {
+        json!({"start":{"line":2,"character":4},"end":{"line":2,"character":9}})
+    }
+
+    #[test]
+    fn hover_supports_plain_text_and_markdown_with_ranges() {
+        let result = hover(&json!({"contents":[{"kind":"markdown","value":"**number**"},"documentation"],"range":sample_range()})).unwrap();
+        assert_eq!(result.contents, vec!["**number**", "documentation"]);
+        assert_eq!(result.range.unwrap().end.character, 9);
+        assert!(hover(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn location_links_preserve_target_selection() {
+        let result = locations(
+            &json!([{"targetUri":"file:///target.ts","targetSelectionRange":sample_range()},{"uri":"file:///malformed.ts"}]),
+        );
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].uri, "file:///target.ts");
+        assert_eq!(result[0].range.start.line, 2);
+    }
+
+    #[test]
+    fn formatting_rejects_partial_malformed_edit_batches() {
+        let valid = json!({"range":sample_range(),"newText":"foo"});
+        assert_eq!(edits(&json!([valid.clone()]))[0].new_text, "foo");
+        assert!(edits(&json!([valid,{"range":sample_range()}])).is_empty());
+    }
+
+    #[test]
+    fn rename_preserves_edits_grouped_by_document() {
+        let result = rename(&json!({"documentChanges":[
+            {"textDocument":{"uri":"file:///a.ts","version":2},"edits":[{"range":sample_range(),"newText":"renamed"}]},
+            {"textDocument":{"uri":"file:///b.ts","version":1},"edits":[{"range":sample_range(),"newText":"renamed"}]}
+        ]})).unwrap();
+        assert_eq!(result.edits.len(), 2);
+        assert_eq!(result.edits[1].uri, "file:///b.ts");
+        assert_eq!(result.edits[0].edits[0].range.end.character, 9);
+    }
+
+    #[test]
+    fn document_symbols_flatten_children_without_losing_selection() {
+        let result = symbols(
+            &json!([{"name":"ClassA","kind":5,"range":sample_range(),"children":[
+                {"name":"method","kind":6,"range":sample_range(),"selectionRange":sample_range()}
+            ]}]),
+        );
+        assert_eq!(
+            result.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["ClassA", "method"]
+        );
+        assert_eq!(result[1].selection_range.start.character, 4);
+    }
+
+    #[test]
+    fn signature_keeps_active_parameter_and_documentation() {
+        let result = signature(&json!({"signatures":[{"label":"add(a: number, b: number): number","documentation":{"kind":"markdown","value":"Adds numbers"},"parameters":[{"label":"a: number"},{"label":"b: number"}]}],"activeSignature":0,"activeParameter":1})).unwrap();
+        assert_eq!(result.active_parameter, 1);
+        assert_eq!(result.signatures[0].parameters.len(), 2);
+        assert_eq!(
+            result.signatures[0].documentation.as_deref(),
+            Some("Adds numbers")
+        );
+    }
+
+    #[test]
+    fn diagnostic_report_preserves_source_code_and_severity() {
+        let result = diagnostics(&json!({"kind":"full","items":[
+            {"range":sample_range(),"message":"Type mismatch","severity":1,"source":"ts","code":2322},
+            {"range":sample_range(),"message":"Unused name","severity":2,"source":"ts","code":"unused"}
+        ]})).unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(diagnostic_json(&result[0])["code"], "2322");
+        assert_eq!(diagnostic_json(&result[1])["severity"], 2);
+        assert!(diagnostics(&json!({"kind":"full","items":[]}))
+            .unwrap()
+            .is_empty());
+        assert!(diagnostics(&json!({"kind":"unchanged"})).is_none());
+    }
+
+    #[test]
+    fn highlights_and_folding_keep_ranges_and_kind() {
+        let highlighted = highlights(&json!([{"range":sample_range(),"kind":3}]));
+        assert_eq!(highlighted[0].kind, 3);
+        let result = folding(
+            &json!([{"startLine":1,"endLine":4,"kind":"imports"},{"startLine":6,"endLine":8,"kind":"region"}]),
+        );
+        assert_eq!(result[0].kind, Some(2));
+        assert_eq!(result[1].end_line, 8);
+    }
+
+    #[test]
+    fn inlay_hints_join_label_parts() {
+        let result = inlay_hints(
+            &json!([{"position":{"line":1,"character":5},"label":[{"value":": "},{"value":"number"}],"kind":1,"paddingLeft":true}]),
+        );
+        assert_eq!(result[0].label, ": number");
+        assert!(result[0].padding_left);
+    }
+
+    #[test]
+    fn quick_fix_keeps_explicit_edits_and_drops_command_only_actions() {
+        let result = code_actions(&json!([
+            {"title":"Fix name","kind":"quickfix","isPreferred":true,"edit":{"changes":{"file:///a.ts":[{"range":sample_range(),"newText":"name"}]}}},
+            {"title":"Command-only","command":{"command":"typescript.apply"}}
+        ]));
+        assert_eq!(result.len(), 1);
+        assert!(result[0].is_preferred);
+        assert_eq!(
+            result[0].edit.as_ref().unwrap().edits[0].edits[0].new_text,
+            "name"
+        );
+    }
     #[test]
     fn completion_keeps_simple_replacement_and_rejects_unrepresentable_edits() {
         let value = json!({"items":[

@@ -103,6 +103,100 @@ pub fn is_typescript_language(language: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn native_session() -> (TsrsSession, String) {
+        let binary = std::env::var("SIDEX_TSRS_BINARY").expect("set SIDEX_TSRS_BINARY");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tsrs");
+        let root = format!(
+            "file:///{}",
+            path.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        (TsrsSession::start(&binary, &root).unwrap(), root)
+    }
+
+    // Void's smoke tests use editor cursor positions. This adapter uses a
+    // marker to construct the same UTF-16 position for the native LSP.
+    fn open_marked(service: &mut TsrsSession, uri: &str, source: &str) -> Value {
+        let (before, after) = source.split_once("/*caret*/").expect("cursor marker");
+        let line = before.bytes().filter(|b| *b == b'\n').count();
+        let character = before
+            .rsplit('\n')
+            .next()
+            .unwrap_or("")
+            .encode_utf16()
+            .count();
+        service
+            .sync(uri, "typescript", &format!("{before}{after}"))
+            .unwrap();
+        json!({"textDocument":{"uri":uri},"position":{"line":line,"character":character}})
+    }
+
+    #[test]
+    #[ignore = "requires pinned TSRS executable; run with SIDEX_TSRS_BINARY"]
+    fn real_tsrs_basic_variable_completion_and_signature_help() {
+        let (mut service, root) = native_session();
+        let uri = format!("{root}/a.ts");
+        let params = open_marked(&mut service, &uri, "const myValue = 1;\nmyV/*caret*/");
+        let completed = service.request("textDocument/completion", params).unwrap();
+        assert!(completed.to_string().contains("myValue"), "{completed}");
+        let params = open_marked(
+            &mut service,
+            &uri,
+            "function add(a: number, b: number) { return a+b; }\nadd(1, /*caret*/)",
+        );
+        let signature = service
+            .request("textDocument/signatureHelp", params)
+            .unwrap();
+        assert!(signature.to_string().contains("add"), "{signature}");
+        assert_eq!(signature["activeParameter"], 1);
+    }
+
+    #[test]
+    #[ignore = "requires pinned TSRS executable; run with SIDEX_TSRS_BINARY"]
+    fn real_tsrs_diagnostics_clear_after_unsaved_correction() {
+        let (mut service, root) = native_session();
+        let uri = format!("{root}/a.ts");
+        let params = json!({"textDocument":{"uri":uri}});
+        service
+            .sync(&uri, "typescript", "const value: string = 1;")
+            .unwrap();
+        let invalid = service
+            .request("textDocument/diagnostic", params.clone())
+            .unwrap();
+        assert!(invalid.to_string().contains("2322"), "{invalid}");
+        service
+            .sync(&uri, "typescript", "const value: string = 'ok';")
+            .unwrap();
+        let corrected = service.request("textDocument/diagnostic", params).unwrap();
+        assert!(!corrected.to_string().contains("2322"), "{corrected}");
+        service.close(&uri).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires pinned TSRS executable; run with SIDEX_TSRS_BINARY"]
+    fn real_tsrs_formatting_and_document_symbols() {
+        let (mut service, root) = native_session();
+        let uri = format!("{root}/a.ts");
+        service
+            .sync(&uri, "typescript", "function demo(){return 1;}")
+            .unwrap();
+        let edits = service
+            .request(
+                "textDocument/formatting",
+                json!({"textDocument":{"uri":uri},"options":{"tabSize":2,"insertSpaces":true}}),
+            )
+            .unwrap();
+        assert!(edits.as_array().is_some_and(|a| !a.is_empty()), "{edits}");
+        let symbols = service
+            .request(
+                "textDocument/documentSymbol",
+                json!({"textDocument":{"uri":uri}}),
+            )
+            .unwrap();
+        assert!(symbols.to_string().contains("demo"), "{symbols}");
+    }
+
     #[test]
     #[ignore = "requires the pinned native TSRS executable via SIDEX_TSRS_BINARY"]
     fn real_tsrs_cross_file_language_features() {

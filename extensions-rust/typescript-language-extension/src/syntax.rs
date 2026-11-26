@@ -121,6 +121,53 @@ pub(super) fn analyze(
 mod tests {
     use super::*;
     #[test]
+    fn accepts_javascript_typescript_and_both_jsx_modes() {
+        for (text, lang, uri) in [
+            ("const value = 1;", "javascript", "file:///a.js"),
+            ("const value: number = 1;", "typescript", "file:///a.ts"),
+            ("const value = <div />;", "javascriptreact", "file:///a.jsx"),
+            ("const value = <div />;", "typescriptreact", "file:///a.tsx"),
+        ] {
+            let (errors, symbols) = analyze(text, lang, uri);
+            assert!(errors.is_empty(), "{lang}");
+            assert!(symbols.iter().any(|s| s.name == "value"), "{lang}");
+        }
+    }
+    #[test]
+    fn outline_reports_top_level_symbols_not_nested_shadowing() {
+        let (errors, symbols) = analyze(
+            "const value = 1; function example(){const value = 2; return value;}",
+            "typescript",
+            "file:///a.ts",
+        );
+        assert!(errors.is_empty());
+        assert_eq!(symbols.iter().filter(|s| s.name == "value").count(), 1);
+        assert!(symbols.iter().any(|s| s.name == "example"));
+    }
+    #[test]
+    fn declaration_files_and_unicode_symbol_ranges() {
+        let (errors, symbols) = analyze(
+            "/* 😀 */ declare const 中文: string;",
+            "typescript",
+            "file:///a.d.ts",
+        );
+        assert!(errors.is_empty());
+        let symbol = symbols.iter().find(|s| s.name == "中文").unwrap();
+        assert_eq!(symbol.range.start.character, 23);
+    }
+    #[test]
+    #[ignore = "known parity gap: Oxc symbol span includes the declaration's type annotation"]
+    fn declaration_symbol_selection_excludes_type_annotation() {
+        let (errors, symbols) = analyze(
+            "/* 😀 */ declare const 中文: string;",
+            "typescript",
+            "file:///a.d.ts",
+        );
+        assert!(errors.is_empty());
+        let symbol = symbols.iter().find(|s| s.name == "中文").unwrap();
+        assert_eq!(symbol.range.end.character - symbol.range.start.character, 2);
+    }
+    #[test]
     fn unicode_and_crlf_offsets() {
         let text = "😀x\r\n中文";
         assert_eq!(byte_position(text, 4).character, 2);

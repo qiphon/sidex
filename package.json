@@ -17,13 +17,18 @@
     "format:check": "prettier --check 'src/**/*.{ts,tsx,js,json}'",
     "test": "mocha 'src/**/*.test.ts' --require ts-node/register",
     "test:git": "mocha 'src/vs/workbench/contrib/scm/browser/git.contribution.test.ts' --require ts-node/register",
+    "test:void": "node scripts/test-void-parity.mjs",
+    "test:void:gaps": "cross-env SIDEX_TEST_KNOWN_GAPS=1 node scripts/test-void-parity.mjs",
+    "test:native": "cargo test -p sidex-lsp --locked && cargo test --manifest-path extensions-rust/Cargo.toml -p typescript-language-extension",
+    "test:native:tsrs": "cargo test -p sidex-lsp --locked -- --include-ignored",
+    "test:parity": "npm run test:void && npm run test:native",
     "rust:check": "cd src-tauri && cargo check",
     "rust:clippy": "cd src-tauri && cargo clippy --all-targets -- -D warnings",
     "rust:fmt": "cd src-tauri && cargo fmt --all -- --check",
     "rust:fmt:fix": "cd src-tauri && cargo fmt --all",
     "rust:test": "cd src-tauri && cargo test --lib",
     "rust:test:all": "cd src-tauri && cargo test",
-    "test:all": "npm run test && npm run rust:test"
+    "test:all": "npm run test:parity && npm run test && npm run rust:test"
   },
   "dependencies": {
     "@microsoft/1ds-core-js": "^4.3.11",
@@ -61,6 +66,7 @@
     "@webgpu/types": "^0.1.69",
     "@xterm/headless": "^6.0.0",
     "cross-env": "^10.1.0",
+    "esbuild": "0.25.12",
     "eslint": "^9.39.4",
     "jschardet": "^3.1.4",
     "mocha": "^11.0.1",
