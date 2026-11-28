@@ -33,60 +33,59 @@ pub fn is_git_repo(path: &Path) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// Find all git repositories in the given directory and its subdirectories up to the specified depth.
-/// Returns a list of repository root paths.
+/// Discover repository roots within the given workspace and depth.
+/// The workspace itself is depth zero; a discovered repository ends that
+/// branch of the traversal. Do not follow directory symlinks or descend into
+/// common dependency/generated directories.
 pub fn find_git_repos(path: &Path, max_depth: usize) -> Vec<PathBuf> {
-    info!("Searching for git repositories in {:?} with max depth: {}", path, max_depth);
+    info!(
+        "Searching for git repositories in {:?} with max depth: {}",
+        path, max_depth
+    );
     let mut repos = Vec::new();
-    
-    match std::fs::read_dir(path) {
-        Ok(entries) => {
-            debug!("Successfully opened directory for scanning: {:?}", path);
-            find_git_repos_recursive(path, entries, 0, max_depth, &mut repos);
-        },
-        Err(e) => {
-            warn!("Failed to open directory {:?} for scanning: {}", path, e);
+    let mut pending = vec![(path.to_path_buf(), 0usize)];
+    while let Some((directory, depth)) = pending.pop() {
+        if !directory.is_dir() {
+            continue;
+        }
+        // A linked Git worktree has a .git file rather than a directory.
+        if directory.join(".git").exists() {
+            debug!("Found git repository at {:?}", directory);
+            repos.push(directory);
+            continue;
+        }
+        if depth >= max_depth {
+            continue;
+        }
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!(
+                    "Failed to open directory {:?} for scanning: {}",
+                    directory, e
+                );
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            if matches!(
+                entry.file_name().to_str(),
+                Some(".git" | "node_modules" | "target")
+            ) {
+                continue;
+            }
+            // file_type does not follow directory symlinks.
+            if entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_dir() && !kind.is_symlink())
+            {
+                pending.push((entry.path(), depth + 1));
+            }
         }
     }
-    
+    repos.sort();
     info!("Scan complete. Found {} git repositories.", repos.len());
     repos
-}
-
-fn find_git_repos_recursive(
-    _parent: &Path,
-    entries: std::fs::ReadDir,
-    depth: usize,
-    max_depth: usize,
-    repos: &mut Vec<PathBuf>,
-) {
-    for entry in entries.flatten() {
-        let path = entry.path();
-        debug!("Scanning item: {:?} at depth {}", path, depth);
-        
-        let git_dir = path.join(".git");
-        if git_dir.exists() {
-            debug!("Found git repository at {:?}", path);
-            repos.push(path);
-            continue;
-        } else {
-            debug!("No .git directory at {:?}", git_dir);
-        }
-        
-        if depth < max_depth && path.is_dir() {
-            debug!("Recursing into subdirectory {:?} at depth {}", path, depth);
-            match std::fs::read_dir(&path) {
-                Ok(entries) => {
-                    find_git_repos_recursive(&path, entries, depth + 1, max_depth, repos);
-                },
-                Err(e) => {
-                    warn!("Failed to open subdirectory {:?}: {}", path, e);
-                }
-            }
-        } else if depth >= max_depth {
-            debug!("Reached max depth ({}) at {:?}, not recursing further", max_depth, path);
-        }
-    }
 }
 
 /// The name of the current branch (e.g. `"main"`).

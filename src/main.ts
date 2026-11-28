@@ -277,11 +277,11 @@ function setupTauriFolderDrop() {
 		import('@tauri-apps/api/event'),
 		import('./vs/base/common/uri.js')
 	])
-		.then(([webview, { invoke }, { listen }, { URI }]) => {
+		.then(async ([webview, { invoke }, { listen }, { URI }]) => {
 			let unlisten: (() => void) | null = null;
 			let filePreviewUnlisten: (() => void) | null = null;
 
-			filePreviewUnlisten = listen<string>('sidex-open-file-preview', async (event) => {
+			await listen<string>('sidex-open-file-preview', async (event) => {
 				const filePath = event.payload;
 				console.log('[SideX] Open file preview:', filePath);
 				try {
@@ -295,17 +295,20 @@ function setupTauriFolderDrop() {
 				} catch (e) {
 					console.error('[SideX] Failed to open file preview:', e);
 				}
+			}).then((unlistenFn) => {
+				filePreviewUnlisten = unlistenFn;
 			}).catch((e) => {
 				console.error('[SideX] Failed to listen for file preview events:', e);
 			});
 
 			webview.getCurrentWebview().onDragDropEvent(async (event) => {
-				console.log('[SideX] DragDropEvent:', event.payload?.type, event.payload?.paths);
-				if (event.payload?.type !== 'drop') {
+				const payload = event.payload;
+				console.log('[SideX] DragDropEvent:', payload?.type);
+				if (payload?.type !== 'drop') {
 					return;
 				}
 
-				const paths = event.payload.paths;
+				const paths = payload.paths;
 				if (!paths || !Array.isArray(paths) || paths.length === 0) {
 					console.warn('[SideX] No paths in drop event');
 					return;

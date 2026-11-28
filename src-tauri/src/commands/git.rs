@@ -542,3 +542,19 @@ pub async fn git_get_remotes(path: String) -> Result<Vec<RemoteInfo>, String> {
     let repo = Path::new(&path);
     sidex_git::get_remotes(repo).map_err(git_err)
 }
+
+/// Discover repository roots without blocking the async command executor.
+/// The existing frontend sends the depth as `max_depth`.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_find_repos(path: String, max_depth: Option<usize>) -> Result<Vec<String>, String> {
+    validate_path(&path)?;
+    let depth = max_depth.unwrap_or(3).min(10);
+    tauri::async_runtime::spawn_blocking(move || {
+        sidex_git::find_git_repos(Path::new(&path), depth)
+            .into_iter()
+            .map(|repo| repo.to_string_lossy().into_owned())
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("Git repository discovery failed: {e}"))
+}

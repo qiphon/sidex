@@ -122,3 +122,29 @@ pub fn keymap_get_all() -> Result<Vec<KeybindingEntry>, String> {
         .collect();
     Ok(entries)
 }
+
+/// Read the system keyboard layout using the platform implementation.
+#[tauri::command]
+pub async fn keymap_get_current_layout() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        sidex_keymap::layout::get_keyboard_layout().and_then(|info| {
+            serde_json::to_value(info).map_err(|e| format!("Invalid keyboard layout: {e}"))
+        })
+    })
+    .await
+    .map_err(|e| format!("Keyboard layout lookup failed: {e}"))?
+}
+
+/// Read the existing platform-specific physical key mapping.
+#[tauri::command]
+pub async fn keymap_get_physical_mapping() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let result = sidex_keymap::layout::get_physical_mapping();
+        if let Err(ref error) = result {
+            log::warn!("Physical key mapping unavailable: {error}");
+        }
+        result
+    })
+    .await
+    .map_err(|e| format!("Physical key mapping lookup failed: {e}"))?
+}
