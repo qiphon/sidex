@@ -20,6 +20,7 @@
     "test:void": "node scripts/test-void-parity.mjs",
     "test:void:gaps": "cross-env SIDEX_TEST_KNOWN_GAPS=1 node scripts/test-void-parity.mjs",
     "test:backup": "node --test tests/backup/*.test.mjs && cargo test -p sidex-settings --test backup_contract --test backup_worker_contract --test backup_profile_contract --locked",
+    "test:marketplace": "node --test tests/marketplace/*.test.mjs",
     "test:native": "cargo test -p sidex-lsp --locked && cargo test --manifest-path extensions-rust/Cargo.toml -p typescript-language-extension",
     "test:native:tsrs": "cargo test -p sidex-lsp --locked -- --include-ignored",
     "test:parity": "npm run test:void && npm run test:native",

@@ -218,6 +218,12 @@ pub struct ProxyResponse {
     pub status: u16,
     pub headers: HashMap<String, String>,
     pub body_b64: String,
+    /// Sanitized effective URL, useful when an upstream redirects to HTML.
+    pub final_url: String,
+}
+
+fn diagnostic_url(url: &reqwest::Url) -> String {
+    format!("{}{}", url.origin().ascii_serialization(), url.path())
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -236,6 +242,17 @@ pub async fn proxy_request_full(
         ));
     }
 
+    let gallery_query = parsed.path().trim_end_matches('/').ends_with("/extensionquery");
+    let request_url = diagnostic_url(&parsed);
+    let started = std::time::Instant::now();
+    if gallery_query {
+        log::info!(
+            "[SideX-Marketplace] native request {} {} body_bytes={}",
+            method,
+            request_url,
+            body.as_ref().map_or(0, String::len)
+        );
+    }
     let client = get_client();
 
     let mut req = match method.to_uppercase().as_str() {
@@ -262,11 +279,22 @@ pub async fn proxy_request_full(
     }
 
     let response = req.send().await.map_err(|e| {
-        log::warn!("proxy {method} {url} failed: {e}");
-        format!("proxy request failed: {e}")
+        let error = e.without_url();
+        if gallery_query {
+            log::warn!(
+                "[SideX-Marketplace] native request failed url={} duration_ms={} error={}",
+                request_url,
+                started.elapsed().as_millis(),
+                error
+            );
+        } else {
+            log::warn!("proxy {method} {request_url} failed: {error}");
+        }
+        format!("proxy request failed: {error}")
     })?;
 
     let status = response.status().as_u16();
+    let final_url = diagnostic_url(response.url());
     let mut resp_headers: HashMap<String, String> = HashMap::new();
     for (k, v) in response.headers() {
         if let Ok(v_str) = v.to_str() {
@@ -274,12 +302,34 @@ pub async fn proxy_request_full(
         }
     }
 
-    let bytes = read_body_limited(response).await?;
+    let bytes = read_body_limited(response).await.map_err(|error| {
+        if gallery_query {
+            log::warn!(
+                "[SideX-Marketplace] native response read failed url={} status={} content_type={} duration_ms={}",
+                final_url,
+                status,
+                resp_headers.get("content-type").map_or("unknown", String::as_str),
+                started.elapsed().as_millis()
+            );
+        }
+        error
+    })?;
+    if gallery_query {
+        log::info!(
+            "[SideX-Marketplace] native response url={} status={} content_type={} bytes={} duration_ms={}",
+            final_url,
+            status,
+            resp_headers.get("content-type").map_or("unknown", String::as_str),
+            bytes.len(),
+            started.elapsed().as_millis()
+        );
+    }
     let body_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
 
     Ok(ProxyResponse {
         status,
         headers: resp_headers,
         body_b64,
+        final_url,
     })
 }

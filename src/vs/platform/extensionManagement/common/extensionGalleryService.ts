@@ -66,6 +66,7 @@ import { ILogService } from '../../log/common/log.js';
 import { IProductService } from '../../product/common/productService.js';
 import {
 	asJson,
+	asText,
 	asTextOrError,
 	IRequestService,
 	isClientError,
@@ -86,6 +87,7 @@ import {
 	ExtensionGalleryManifestStatus
 } from './extensionGalleryManifest.js';
 import { TelemetryTrustedValue } from '../../telemetry/common/telemetryUtils.js';
+import { directOpenVsxAsset, marketplaceLogUrl, marketplaceQueryUrls, MarketplaceQueryRouter, normalizeMarketplaceServiceUrl, OPEN_VSX_GALLERY_SERVICE } from './marketplaceQuery.js';
 
 const CURRENT_TARGET_PLATFORM =
 	isWeb && !(globalThis as any).__SIDEX_TAURI__ ? TargetPlatform.WEB : getTargetPlatform(platform, arch);
@@ -112,6 +114,8 @@ export interface IRawGalleryExtensionVersion {
 	readonly files: IRawGalleryExtensionFile[];
 	properties?: IRawGalleryExtensionProperty[];
 	readonly targetPlatform?: string;
+	/** Set only when the query used the direct Open VSX registry. */
+	directOpenVsx?: boolean;
 }
 
 interface IRawGalleryExtensionStatistics {
@@ -150,19 +154,6 @@ interface IRawGalleryExtensionsResult {
 	readonly galleryExtensions: IRawGalleryExtension[];
 	readonly total: number;
 	readonly context?: IStringDictionary<string>;
-}
-
-interface IRawGalleryQueryResult {
-	readonly results: {
-		readonly extensions: IRawGalleryExtension[];
-		readonly resultMetadata: {
-			readonly metadataType: string;
-			readonly metadataItems: {
-				readonly name: string;
-				readonly count: number;
-			}[];
-		}[];
-	}[];
 }
 
 const AssetType = {
@@ -484,8 +475,14 @@ function getDownloadAsset(
 	publisher: string,
 	name: string
 ): IGalleryExtensionAsset {
+	if (version.directOpenVsx) {
+		const source = directOpenVsxAsset(version.files?.find(file => file.assetType === AssetType.VSIX)?.source);
+		if (source) {
+			return { uri: source, fallbackUri: source };
+		}
+	}
 	// Rewrite OpenVSX URLs to use primary marketplace for extensions that don't exist on OpenVSX
-	const fallbackAssetUri = isOpenVSXUrl(version.fallbackAssetUri)
+	const fallbackAssetUri = !version.directOpenVsx && isOpenVSXUrl(version.fallbackAssetUri)
 		? `${PRIMARY_MARKETPLACE_ASSET_BASE}/${publisher}/vsextensions/${name}/${version.version}/vspackage`
 		: version.fallbackAssetUri;
 
@@ -501,12 +498,18 @@ function getVersionAsset(version: IRawGalleryExtensionVersion, type: string): IG
 	if (!result) {
 		return null;
 	}
+	if (version.directOpenVsx) {
+		const source = directOpenVsxAsset(result.source);
+		if (source) {
+			return { uri: source, fallbackUri: source };
+		}
+	}
 
 	// Rewrite OpenVSX URLs to use primary marketplace for extensions that don't exist on OpenVSX
 	let assetUri = version.assetUri;
 	let fallbackAssetUri = version.fallbackAssetUri;
 
-	if (isOpenVSXUrl(fallbackAssetUri)) {
+	if (!version.directOpenVsx && isOpenVSXUrl(fallbackAssetUri)) {
 		// Extract publisher, name, version from OpenVSX URL
 		// Format: https://open-vsx.org/vscode/unpkg/{publisher}/{name}/{version}
 		const openVSXMatch = fallbackAssetUri.match(
@@ -861,6 +864,7 @@ export abstract class AbstractExtensionGalleryService implements IExtensionGalle
 	 * `RateLimited` error until the TTL expires.
 	 */
 	private readonly _rateLimitBackoff = new Map<string, number>();
+	private readonly marketplaceQueryRouter = new MarketplaceQueryRouter();
 	private static readonly RATE_LIMIT_BACKOFF_MS = 5 * 60 * 1000;
 
 	constructor(
@@ -876,6 +880,10 @@ export abstract class AbstractExtensionGalleryService implements IExtensionGalle
 		@IExtensionGalleryManifestService private readonly extensionGalleryManifestService: IExtensionGalleryManifestService
 	) {
 		this.extensionsControlUrl = productService.extensionsGallery?.controlUrl;
+		if (productService.extensionsGallery?.serviceUrl) {
+			const configured = productService.extensionsGallery.serviceUrl;
+			this.logService.info(`[SideX-Marketplace] configured=${marketplaceLogUrl(configured)} effective=${marketplaceLogUrl(normalizeMarketplaceServiceUrl(configured))} build=${productService.commit || 'unknown'} protocol=${globalThis.location?.protocol ?? 'unknown'}`);
+		}
 		this.unpkgResourceApi = productService.extensionsGallery?.extensionUrlTemplate;
 		this.extensionsEnabledWithApiProposalVersion =
 			productService.extensionsEnabledWithApiProposalVersion?.map(id => id.toLowerCase()) ?? [];
@@ -960,6 +968,12 @@ export abstract class AbstractExtensionGalleryService implements IExtensionGalle
 	private getResourceApi(
 		extensionGalleryManifest: IExtensionGalleryManifest
 	): { uri: string; fallback?: string } | undefined {
+		// SideX Worker exposes extensionquery, not the legacy latest-version
+		// GET route. Resolve extension IDs through the same resilient query path.
+		const queryApi = getExtensionGalleryManifestResourceUri(extensionGalleryManifest, ExtensionGalleryResourceType.ExtensionQueryService);
+		if (queryApi && marketplaceQueryUrls(queryApi).length > 1) {
+			return undefined;
+		}
 		const latestVersionResource = getExtensionGalleryManifestResourceUri(
 			extensionGalleryManifest,
 			ExtensionGalleryResourceType.ExtensionLatestVersionUri
@@ -2008,43 +2022,58 @@ export abstract class AbstractExtensionGalleryService implements IExtensionGalle
 			total: number = 0;
 
 		try {
-			context = await this.requestService.request(
-				{
-					type: 'POST',
-					url: extensionsQueryApi,
-					data,
-					headers,
-					callSite: 'extensionGalleryService.queryRawGalleryExtensions'
+			const result = await this.marketplaceQueryRouter.query<IRawGalleryExtension, IRequestContext>(
+				extensionsQueryApi,
+				async url => {
+					if (token.isCancellationRequested) {
+						throw new CancellationError();
+					}
+					// The public fallback only needs the protocol headers; don't
+					// forward marketplace-specific machine/session identifiers.
+					const requestHeaders = url === `${OPEN_VSX_GALLERY_SERVICE}/extensionquery`
+						? { 'Content-Type': headers['Content-Type'], Accept: headers.Accept }
+						: headers;
+					context = await this.requestService.request({
+						type: 'POST',
+						url,
+						data,
+						headers: requestHeaders,
+						timeout: this.getRequestTimeout(),
+						callSite: 'extensionGalleryService.queryRawGalleryExtensions'
+					}, token);
+					const response = context;
+					const contentType = response.res.headers['content-type'];
+					return {
+						statusCode: response.res.statusCode,
+						contentType: Array.isArray(contentType) ? contentType[0] : contentType,
+						readBody: () => asText(response),
+						context: response
+					};
 				},
-				token
+				this.logService,
+				error => token.isCancellationRequested || isCancellationError(error)
 			);
-
-			if (context.res.statusCode && context.res.statusCode >= 400 && context.res.statusCode < 500) {
-				return { galleryExtensions: [], total };
+			context = result.context;
+			total = result.total;
+			const galleryExtensions = result.extensions;
+			if (result.url === `${OPEN_VSX_GALLERY_SERVICE}/extensionquery`) {
+				for (const extension of galleryExtensions) {
+					for (const version of extension.versions ?? []) {
+						version.directOpenVsx = true;
+					}
+				}
 			}
-
-			const result = await asJson<IRawGalleryQueryResult>(context);
-			if (result) {
-				const r = result.results[0];
-				const galleryExtensions = r.extensions;
-				const resultCount = r.resultMetadata && r.resultMetadata.filter(m => m.metadataType === 'ResultCount')[0];
-				total = (resultCount && resultCount.metadataItems.filter(i => i.name === 'TotalCount')[0].count) || 0;
-
-				return {
-					galleryExtensions,
-					total,
-					context: context.res.headers['activityid']
-						? {
-								[SEARCH_ACTIVITY_HEADER_NAME]: context.res.headers['activityid']
-							}
-						: {}
-				};
-			}
-			return { galleryExtensions: [], total };
+			return {
+				galleryExtensions,
+				total,
+				context: context.res.headers['activityid']
+					? { [SEARCH_ACTIVITY_HEADER_NAME]: context.res.headers['activityid'] as string }
+					: {}
+			};
 		} catch (e) {
-			if (isCancellationError(e)) {
+			if (token.isCancellationRequested || isCancellationError(e)) {
 				errorCode = ExtensionGalleryErrorCode.Cancelled;
-				throw e;
+				throw new CancellationError();
 			} else {
 				const errorMessage = getErrorMessage(e);
 				// Tauri-specific: when a pending gallery request is
@@ -2083,7 +2112,7 @@ export abstract class AbstractExtensionGalleryService implements IExtensionGalle
 					searchTextLength: query.searchText.length,
 					requestBodySize: String(data.length),
 					duration: stopWatch.elapsed(),
-					success: !!context && isSuccess(context),
+					success: !errorCode && !!context && isSuccess(context),
 					responseBodySize: context?.res.headers['Content-Length'],
 					statusCode: context ? String(context.res.statusCode) : undefined,
 					errorCode,

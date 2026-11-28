@@ -14,6 +14,7 @@ import {
 	ExtensionGalleryManifestStatus
 } from './extensionGalleryManifest.js';
 import { FilterType, SortBy } from './extensionManagement.js';
+import { normalizeMarketplaceServiceUrl } from './marketplaceQuery.js';
 
 type ExtensionGalleryConfig = {
 	readonly serviceUrl: string;
@@ -46,17 +47,18 @@ export class ExtensionGalleryManifestService extends Disposable implements IExte
 			return null;
 		}
 
+		const serviceUrl = normalizeMarketplaceServiceUrl(extensionsGallery.serviceUrl);
 		const resources = [
 			{
-				id: `${extensionsGallery.serviceUrl}/extensionquery`,
+				id: `${serviceUrl}/extensionquery`,
 				type: ExtensionGalleryResourceType.ExtensionQueryService
 			},
 			{
-				id: `${extensionsGallery.serviceUrl}/vscode/{publisher}/{name}/latest`,
+				id: `${serviceUrl}/vscode/{publisher}/{name}/latest`,
 				type: ExtensionGalleryResourceType.ExtensionLatestVersionUri
 			},
 			{
-				id: `${extensionsGallery.serviceUrl}/publishers/{publisher}/extensions/{name}/{version}/stats?statType={statTypeName}`,
+				id: `${serviceUrl}/publishers/{publisher}/extensions/{name}/{version}/stats?statType={statTypeName}`,
 				type: ExtensionGalleryResourceType.ExtensionStatisticsUri
 			}
 		];

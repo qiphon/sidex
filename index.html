@@ -38,13 +38,16 @@
 				dataFolderName: '.sidex',
 				urlProtocol: 'sidex',
 				version: '1.110.0',
-				commit: '',
+				commit: '__SIDEX_BUILD_COMMIT__',
 				date: new Date().toISOString(),
 				quality: 'stable',
 				reportIssueUrl: 'https://github.com/sidenai/sidex/issues/new',
 				licenseName: 'MIT',
 				licenseUrl: 'https://github.com/sidenai/sidex/blob/main/LICENSE',
 				extensionsGallery: {
+					// Packaged Tauri uses tauri://localhost (and Windows
+					// https://tauri.localhost). A localhost hostname does
+					// not mean Vite is serving its local development proxy.
 					serviceUrl: 'https://marketplace.siden.ai/api/gallery',
 					itemUrl: 'https://open-vsx.org/vscode/item',
 					resourceUrlTemplate: 'https://open-vsx.org/vscode/unpkg/{publisher}/{name}/{version}/{path}',

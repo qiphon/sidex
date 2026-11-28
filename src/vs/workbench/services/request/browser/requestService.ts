@@ -5,6 +5,7 @@
 
 import { IRequestOptions, IRequestContext } from '../../../../base/parts/request/common/request.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
+import { CancellationError } from '../../../../base/common/errors.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { RequestChannelClient } from '../../../../platform/request/common/requestIpc.js';
 import { IRemoteAgentService, IRemoteAgentConnection } from '../../remote/common/remoteAgentService.js';
@@ -44,7 +45,7 @@ export class BrowserRequestService extends AbstractRequestService implements IRe
 	async request(options: IRequestOptions, token: CancellationToken): Promise<IRequestContext> {
 		const url = options.url ?? '';
 		if (url.startsWith('https://') || url.startsWith('http://')) {
-			return this.logAndRequest(options, () => this._tauriProxyRequest(options));
+			return this.logAndRequest(options, () => this._tauriProxyRequest(options, token));
 		}
 
 		try {
@@ -68,7 +69,10 @@ export class BrowserRequestService extends AbstractRequestService implements IRe
 		}
 	}
 
-	private async _tauriProxyRequest(options: IRequestOptions): Promise<IRequestContext> {
+	private async _tauriProxyRequest(options: IRequestOptions, token: CancellationToken): Promise<IRequestContext> {
+		if (token.isCancellationRequested) {
+			throw new CancellationError();
+		}
 		const { invoke } = await import('@tauri-apps/api/core');
 		const headers: Record<string, string> = {};
 		if (options.headers) {
@@ -79,7 +83,7 @@ export class BrowserRequestService extends AbstractRequestService implements IRe
 				}
 			}
 		}
-		const result = await invoke<{ status: number; headers: Record<string, string>; body_b64: string }>(
+		const result = await invoke<{ status: number; headers: Record<string, string>; body_b64: string; final_url?: string }>(
 			'proxy_request_full',
 			{
 				url: options.url ?? '',
@@ -88,6 +92,12 @@ export class BrowserRequestService extends AbstractRequestService implements IRe
 				body: options.data ?? null
 			}
 		);
+		if (token.isCancellationRequested) {
+			throw new CancellationError();
+		}
+		if (options.callSite === 'extensionGalleryService.queryRawGalleryExtensions') {
+			this.logService.info(`[SideX-Marketplace] native transport finalUrl=${result.final_url ?? '(unavailable)'} status=${result.status} contentType=${result.headers['content-type'] ?? 'unknown'}`);
+		}
 		const bodyBytes = Uint8Array.from(atob(result.body_b64), c => c.charCodeAt(0));
 		return {
 			res: {

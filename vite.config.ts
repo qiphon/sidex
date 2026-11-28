@@ -1,6 +1,31 @@
 import { defineConfig } from 'vite';
 import * as path from 'path';
+import { execFileSync } from 'node:child_process';
 import { nlsPlugin } from './scripts/vite-plugin-nls';
+
+function sidexBuildRevision() {
+  let revision = 'unknown';
+  try {
+    // Read the actual checked-out commit, rather than GITHUB_SHA (which
+    // could refer to a different branch from the one CI is building).
+    const sha = execFileSync('git', ['rev-parse', '--verify', 'HEAD'], {
+      cwd: __dirname,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (/^[a-f0-9]{40}$/.test(sha)) {
+      revision = sha;
+    }
+  } catch {
+    // Source archives need not contain Git metadata.
+  }
+  return {
+    name: 'sidex-build-revision',
+    transformIndexHtml(html: string) {
+      return html.replace('__SIDEX_BUILD_COMMIT__', revision);
+    },
+  };
+}
 
 function quietMissingSourceMaps() {
   const skip = [/\/vscode-textmate\/.*\.js\.map$/];
@@ -244,7 +269,7 @@ export default defineConfig({
   clearScreen: false,
   assetsInclude: ['**/*.wasm', '**/*.json', '**/*.tmLanguage.json'],
   publicDir: 'public',
-  plugins: [nlsPlugin(), quietMissingSourceMaps(), galleryProxy()],
+  plugins: [sidexBuildRevision(), nlsPlugin(), quietMissingSourceMaps(), galleryProxy()],
   server: {
     port: 1420,
     strictPort: true,
