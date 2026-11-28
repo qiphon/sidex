@@ -68,6 +68,23 @@ npx wrangler kv namespace create MARKETPLACE_CACHE --preview
 npx wrangler deploy
 ```
 
+The Worker route in `wrangler.toml` sends `marketplace.siden.ai/api/*`
+requests to this service. Confirm the Cloudflare zone is `siden.ai` and
+the custom hostname is proxied through Cloudflare before deploying. Verify:
+
+```sh
+curl -i https://marketplace.siden.ai/healthz
+curl -i -X POST https://marketplace.siden.ai/api/gallery/extensionquery \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json' \
+  --data '{"filters":[{"criteria":[{"filterType":10,"value":"Code"}],"pageSize":1,"pageNumber":0}]}'
+```
+
+The first request must return `200` with `ok`; the second must return a
+JSON content type and a Gallery response with a `results` array. If it
+returns the SideX HTML shell, the Worker route is not active on the custom
+domain yet.
+
 > Wrangler v4+ uses `kv namespace` (space), not `kv:namespace` (colon) —
 > the older colon form was removed.
 

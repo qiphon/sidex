@@ -3,6 +3,13 @@ main = "src/worker.ts"
 compatibility_date = "2025-06-01"
 compatibility_flags = ["nodejs_compat"]
 
+# Route the product gallery API to this Worker. Without this route,
+# marketplace.siden.ai can fall through to the SideX SPA and return index.html
+# for /api/gallery/extensionquery, which the editor then fails to parse as JSON.
+routes = [
+  { pattern = "marketplace.siden.ai/api/*", zone_name = "siden.ai" }
+]
+
 # Upstream URLs. These are the sources the worker queries in parallel.
 # They are variables (not secrets) so we can override them for testing.
 [vars]
