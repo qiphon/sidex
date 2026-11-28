@@ -136,6 +136,7 @@ sidex-extension-api = { path = "../crates/sidex-extension-api" }
 sidex-update = { path = "../crates/sidex-update" }
 sidex-profiles = { path = "../crates/sidex-profiles" }
 sidex-auth = { path = "../crates/sidex-auth" }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 sidex-textmate = { path = "../crates/sidex-textmate" }
 sidex-context = { path = "../crates/sidex-context" }
 

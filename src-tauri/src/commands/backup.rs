@@ -1,0 +1,131 @@
+use serde_json::Value;
+use sidex_settings::backup::runtime::{BackupRuntime, Vault};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use tauri::{AppHandle, Manager};
+use tauri_plugin_shell::ShellExt;
+
+struct KeyringVault;
+impl KeyringVault {
+    fn entry(key: &str) -> Result<keyring::Entry, String> {
+        // No plaintext SQLite fallback for OAuth grants or backup keys.
+        keyring::Entry::new("sidex-baidu-backup", key).map_err(|_| "系统安全凭据库不可用".into())
+    }
+}
+impl Vault for KeyringVault {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        match Self::entry(key)?.get_password() {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err("无法读取系统安全凭据库".into()),
+        }
+    }
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        Self::entry(key)?
+            .set_password(value)
+            .map_err(|_| "无法写入系统安全凭据库".into())
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        match Self::entry(key)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err("无法清除系统安全凭据".into()),
+        }
+    }
+}
+type RuntimeState = Arc<Mutex<BackupRuntime>>;
+pub fn initialize(app: &AppHandle, root: PathBuf) {
+    let runtime = Arc::new(Mutex::new(BackupRuntime::new(root, Box::new(KeyringVault))));
+    app.manage(runtime.clone());
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let runtime = runtime.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                if let Ok(mut runtime) = runtime.try_lock() {
+                    let _ = runtime.tick(false);
+                }
+            })
+            .await;
+        }
+    });
+}
+async fn call<T: Send + 'static>(
+    app: AppHandle,
+    operation: impl FnOnce(&mut BackupRuntime) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let runtime = app.state::<RuntimeState>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut runtime = runtime.lock().map_err(|_| "备份服务不可用")?;
+        operation(&mut runtime)
+    })
+    .await
+    .map_err(|_| "备份服务不可用".to_string())?
+}
+#[tauri::command]
+pub async fn backup_status(app: AppHandle) -> Result<Value, String> {
+    call(app, |r| Ok(r.status())).await
+}
+#[tauri::command]
+pub async fn backup_begin_auth(app: AppHandle) -> Result<Value, String> {
+    call(app, |r| r.begin_auth()).await
+}
+#[tauri::command]
+pub async fn backup_open_auth(app: AppHandle, attempt_id: String) -> Result<(), String> {
+    let url = call(app.clone(), move |r| r.auth_url(&attempt_id)).await?;
+    #[allow(deprecated)]
+    app.shell()
+        .open(url, None)
+        .map_err(|_| "无法打开百度网盘授权页面".into())
+}
+#[tauri::command]
+pub async fn backup_poll_auth(app: AppHandle, attempt_id: String) -> Result<Value, String> {
+    call(app, move |r| r.poll_auth(&attempt_id)).await
+}
+#[tauri::command]
+pub async fn backup_configure_key(app: AppHandle, passphrase: String) -> Result<(), String> {
+    call(app, move |r| r.configure_key(&passphrase)).await
+}
+#[tauri::command]
+pub async fn backup_set_profile_name(app: AppHandle, name: String) -> Result<(), String> {
+    let handle = app.clone();
+    call(app, move |r| {
+        r.set_profile_name(&name)?;
+        let settings = handle.state::<Arc<super::settings::SettingsStore>>();
+        settings.load_user(&crate::app_dirs::app_data_dir().join("UserData/User/settings.json"))
+    })
+    .await
+}
+#[tauri::command]
+pub async fn backup_set_enabled(app: AppHandle, enabled: bool) -> Result<(), String> {
+    call(app, move |r| r.enable(enabled)).await
+}
+#[tauri::command]
+pub async fn backup_run_now(app: AppHandle) -> Result<Value, String> {
+    call(app, |r| r.tick(true)).await
+}
+#[tauri::command]
+pub async fn backup_list(app: AppHandle, cursor: Option<String>) -> Result<Value, String> {
+    call(app, move |r| r.list(cursor)).await
+}
+#[tauri::command]
+pub async fn backup_preview_restore(app: AppHandle, snapshot_id: String) -> Result<Value, String> {
+    call(app, move |r| r.preview_restore(&snapshot_id)).await
+}
+#[tauri::command]
+pub async fn backup_confirm_restore(app: AppHandle, restore_id: String) -> Result<(), String> {
+    let handle = app.clone();
+    call(app, move |r| {
+        r.confirm_restore(&restore_id)?;
+        let settings = handle.state::<Arc<super::settings::SettingsStore>>();
+        settings.load_user(&crate::app_dirs::app_data_dir().join("UserData/User/settings.json"))
+    })
+    .await
+}
+#[tauri::command]
+pub async fn backup_disconnect(app: AppHandle) -> Result<(), String> {
+    call(app, |r| r.disconnect()).await
+}

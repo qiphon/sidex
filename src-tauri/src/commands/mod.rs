@@ -39,6 +39,7 @@ pub mod remote;
 pub mod search;
 pub mod secrets;
 pub mod settings;
+pub mod backup;
 pub mod storage;
 pub mod syntax;
 pub mod tasks;

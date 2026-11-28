@@ -145,8 +145,14 @@ impl AuthState {
 
 /// Always returns the local session.
 #[tauri::command]
-pub fn auth_get_session() -> Result<Option<AuthSession>, String> {
-    Ok(Some(AuthSession::local()))
+pub fn auth_get_session(state: tauri::State<'_, std::sync::Arc<super::settings::SettingsStore>>) -> Result<Option<AuthSession>, String> {
+    let mut session = AuthSession::local();
+    if let Ok(settings) = state.inner.read() {
+            if let Some(name) = settings.user_layer()["sidex.backup.profileName"].as_str().filter(|n| !n.is_empty() && n.len() <= 256) {
+                session.user.name = name.to_string();
+            }
+    }
+    Ok(Some(session))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

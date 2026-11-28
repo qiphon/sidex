@@ -14,6 +14,7 @@ import { RulesSection } from './sections/rulesSection.js';
 import { ToolsSection } from './sections/toolsSection.js';
 import { IndexingSection } from './sections/indexingSection.js';
 import { ConfigurationSection } from './sections/configurationSection.js';
+import { BackupSection } from './sections/backupSection.js';
 
 export interface NavItem {
 	type?: 'separator';
@@ -37,6 +38,7 @@ const NAV_ITEMS: NavItem[] = [
 	{ id: 'rules', label: 'Customizations', icon: 'codicon-file-text' },
 	{ id: 'tools', label: 'Tools & MCPs', icon: 'codicon-tools' },
 	{ id: 'configuration', label: 'Configuration', icon: 'codicon-gear' },
+	{ id: 'backup', label: '百度云备份', icon: 'codicon-cloud-upload' },
 	{ type: 'separator' },
 	{ id: 'preferences', label: 'Preferences', icon: 'codicon-settings' },
 	{ id: 'notifications', label: 'Notifications', icon: 'codicon-bell' },
@@ -674,6 +676,14 @@ export class SidexSettingsPanel extends Disposable {
 		configSec.render(configWrapper);
 		this._sections.push(configSec);
 
+		const backupWrapper = document.createElement('div');
+		backupWrapper.id = 'section-backup';
+		backupWrapper.className = 'sidex-settings-scroll-section';
+		this._content.appendChild(backupWrapper);
+		const backupSec = new BackupSection(this._getTauriInvoke());
+		backupSec.render(backupWrapper);
+		this._sections.push(backupSec);
+
 		// 6. Preferences
 		const preferencesWrapper = document.createElement('div');
 		preferencesWrapper.id = 'section-preferences';
@@ -715,8 +725,16 @@ export class SidexSettingsPanel extends Disposable {
 		this._overlay.style.display = '';
 	}
 
+	show(sectionId: string): void {
+		this.open();
+		this.navigateTo(sectionId);
+	}
+
 	close(): void {
 		if (!this._isOpen) { return; }
+		for (const section of this._sections) {
+			if (section instanceof BackupSection) { section.dispose(); }
+		}
 		this._isOpen = false;
 		this._overlay.style.display = 'none';
 	}

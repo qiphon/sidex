@@ -15,7 +15,7 @@ import {
 } from '../../../common/views.js';
 import { registerIcon } from '../../../../platform/theme/common/iconRegistry.js';
 import { Codicon } from '../../../../base/common/codicons.js';
-import { registerAction2, Action2 } from '../../../../platform/actions/common/actions.js';
+import { registerAction2, Action2, MenuId } from '../../../../platform/actions/common/actions.js';
 import { KeyMod, KeyCode } from '../../../../base/common/keyCodes.js';
 import { KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
 import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
@@ -26,6 +26,21 @@ import './sidexChatService.js';
 
 export const SIDEX_CHAT_CONTAINER_ID = 'workbench.view.sidexChat';
 export const SIDEX_CHAT_VIEW_ID = 'workbench.view.sidexChat.main';
+
+registerAction2(class extends Action2 {
+	constructor() {
+		super({
+			id: 'sidex.backup.open',
+			title: nls.localize2('sidex.backup.open', '百度云备份'),
+			f1: true,
+			menu: { id: MenuId.GlobalActivity, group: '2_configuration', order: 6 },
+		});
+	}
+	async run(): Promise<void> {
+		const { SidexSettingsPanel } = await import('./settings/sidexSettingsPanel.js');
+		SidexSettingsPanel.getInstance().show('backup');
+	}
+});
 
 const sidexChatIcon = registerIcon('sidex-chat-icon', Codicon.commentDiscussion, nls.localize('sidexChatIcon', 'Sidex icon'));
 

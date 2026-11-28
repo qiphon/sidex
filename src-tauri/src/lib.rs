@@ -570,6 +570,7 @@ pub fn run() {
         .setup(|app| {
             let app_data = crate::app_dirs::resolve_and_migrate();
             std::fs::create_dir_all(&app_data).ok();
+            commands::backup::initialize(app.handle(), app_data.clone());
             let db_path = app_data.join("sidex_storage.db");
             // Non-UTF-8 app-data paths and a corrupt/locked DB must not hard-
             // crash the app with no message — recreate the DB once, then fail
@@ -837,6 +838,18 @@ pub fn run() {
             commands::session_archive,
             // Layered settings
             commands::settings_get,
+            commands::backup::backup_status,
+            commands::backup::backup_begin_auth,
+            commands::backup::backup_open_auth,
+            commands::backup::backup_poll_auth,
+            commands::backup::backup_configure_key,
+            commands::backup::backup_set_profile_name,
+            commands::backup::backup_set_enabled,
+            commands::backup::backup_run_now,
+            commands::backup::backup_list,
+            commands::backup::backup_preview_restore,
+            commands::backup::backup_confirm_restore,
+            commands::backup::backup_disconnect,
             commands::settings_update,
             commands::settings_load,
             commands::settings_parse_jsonc,

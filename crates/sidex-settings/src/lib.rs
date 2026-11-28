@@ -6,6 +6,7 @@
 //! settings migration, profiles, and settings sync.
 
 pub mod defaults;
+pub mod backup;
 pub mod jsonc;
 pub mod migration;
 pub mod profiles;
