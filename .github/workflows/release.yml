@@ -57,8 +57,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: fix-extension
+          ref: ${{ github.sha }}
           fetch-depth: 0
+
+      - name: Verify release checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          expected=$(git rev-parse "${GITHUB_SHA}^{commit}")
+          echo "Release source: ${GITHUB_REF_NAME} @ ${actual}"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Release checkout does not match the triggering commit"
+            exit 1
+          fi
 
       - name: test key
         run: echo ${{secrets.TEST_KEY}}
