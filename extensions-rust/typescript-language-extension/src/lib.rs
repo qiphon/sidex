@@ -105,7 +105,7 @@ impl SidexExtension for TypeScriptLanguageExtension {
             return vec![];
         }
         if let Some(result) = tsrs::request("textDocument/references", &ctx, Some(&pos), json!({"context":{"includeDeclaration":true}})) { return tsrs::locations(&result); }
-        tsserver_request("references", &ctx, Some(pos), None)
+        tsserver_request("references", &ctx, Some(pos), Some(r#", "includeDeclaration": true"#))
             .and_then(|r| parse_ts_locations(&r))
             .unwrap_or_default()
     }
@@ -516,39 +516,45 @@ fn parse_ts_quickinfo(json: &str) -> Option<HoverResult> {
 }
 
 fn parse_ts_locations(json: &str) -> Option<Vec<Location>> {
-    let mut locs = Vec::new();
-    let mut search = json;
-    while let Some(file_pos) = search.find("\"file\":") {
-        let after = &search[file_pos + 7..];
-        let file = extract_string_value(after)?;
-        let start_line = extract_field_from_str(&search[file_pos..], "line")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(1)
-            .saturating_sub(1);
-        let start_col = extract_field_from_str(&search[file_pos..], "offset")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(1)
-            .saturating_sub(1);
-        locs.push(Location {
-            uri: format!("file://{file}"),
+    // tsserver's references response puts locations under body.refs and
+    // encodes ranges as start/end { line, offset }. The previous string scan
+    // found file names, but used the first nested line/offset for both range
+    // ends; this produced zero-width references (and broke navigation/peek
+    // selection for several consumers).
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let Some(locations) = value.pointer("/body/refs").or_else(|| value.get("refs"))
+        .or_else(|| value.pointer("/body/definitions")).or_else(|| value.get("definitions")) else {
+            return Some(Vec::new());
+        };
+    let locations: Vec<serde_json::Value> = match locations {
+        serde_json::Value::Array(items) => items.clone(),
+        item @ serde_json::Value::Object(_) => vec![item.clone()],
+        _ => return Some(Vec::new()),
+    };
+    let result: Vec<Location> = locations.iter().filter_map(|item| {
+        let file = item.get("file").or_else(|| item.get("fileName"))?.as_str()?;
+        let span = item.get("textSpan").unwrap_or(item);
+        let start = span.get("start")?;
+        let end = span.get("end")?;
+        let start_line = start.get("line")?.as_u64()?.checked_sub(1)? as u32;
+        let start_character = start.get("offset")?.as_u64()?.checked_sub(1)? as u32;
+        let end_line = end.get("line")?.as_u64()?.checked_sub(1)? as u32;
+        let end_character = end.get("offset")?.as_u64()?.checked_sub(1)? as u32;
+        let normalized = file.replace('\\', "/");
+        let uri = if normalized.starts_with('/') {
+            format!("file://{normalized}")
+        } else {
+            format!("file:///{normalized}")
+        };
+        Some(Location {
+            uri,
             range: Range {
-                start: Position {
-                    line: start_line,
-                    character: start_col,
-                },
-                end: Position {
-                    line: start_line,
-                    character: start_col,
-                },
+                start: Position { line: start_line, character: start_character },
+                end: Position { line: end_line, character: end_character },
             },
-        });
-        search = &search[file_pos + 7..];
-    }
-    if locs.is_empty() {
-        None
-    } else {
-        Some(locs)
-    }
+        })
+    }).collect();
+    Some(result)
 }
 
 fn parse_ts_symbols(json: &str) -> Option<Vec<DocumentSymbol>> {
