@@ -57,15 +57,26 @@ class TauriURLCallbackProvider implements IURLCallbackProvider {
 
 function navigateToFolder(folderUri: string) {
 	const url = new URL(window.location.href);
+	url.searchParams.delete('workspace');
 	url.searchParams.set('folder', folderUri);
 	window.location.href = url.toString();
 }
+
+function navigateToWorkspace(workspaceUri: string) {
+	const url = new URL(window.location.href);
+	url.searchParams.delete('folder');
+	url.searchParams.set('workspace', workspaceUri);
+	window.location.href = url.toString();
+}
+
+type CliLaunch = { path: string; isDirectory: boolean; line: number | null; column: number | null; add: boolean };
 
 async function boot() {
 	// Load locale translations before any VS Code module imports
 	await loadNlsMessages();
 
 	await Promise.all([
+		import('./vs/workbench/browser/actions/shellCommand.contribution.js'),
 		import('./vs/workbench/workbench.common.main.js').catch(e => {
 			console.error('[SideX] Barrel "common" failed:', e);
 			throw e;
@@ -121,7 +132,7 @@ async function boot() {
 	}
 
 	const urlParams = new URLSearchParams(window.location.search);
-	let cliLaunch: { path: string; isDirectory: boolean; line: number | null; column: number | null } | null = null;
+	let cliLaunch: CliLaunch | null = null;
 	if ((globalThis as any).__SIDEX_TAURI__) {
 		try {
 			const { invoke } = await import('@tauri-apps/api/core');
@@ -130,15 +141,27 @@ async function boot() {
 			console.warn('[SideX-CLI] Could not obtain launch request', error);
 		}
 	}
-	const folderParam = cliLaunch?.isDirectory ? URI.file(cliLaunch.path).toString() : urlParams.get('folder');
-	if (cliLaunch?.isDirectory && folderParam) {
+	const initialFolder = cliLaunch?.isDirectory && (!cliLaunch.add || (!urlParams.has('folder') && !urlParams.has('workspace')));
+	const folderParam = initialFolder ? URI.file(cliLaunch!.path).toString() : urlParams.get('folder');
+	const workspaceParam = initialFolder ? null : urlParams.get('workspace');
+	if (initialFolder && folderParam) {
 		const location = new URL(window.location.href);
+		location.searchParams.delete('workspace');
 		location.searchParams.set('folder', folderParam);
-		window.history.replaceState(window.history.state, '', location);
+		try {
+			window.history.replaceState(window.history.state, '', location);
+		} catch (error) {
+			// Some packaged WebKit custom-scheme origins reject History API changes.
+			console.warn('[SideX-CLI] History update failed; opening folder by navigation', error);
+			window.location.replace(location.toString());
+			return;
+		}
 	}
 
 	let workspace: any = undefined;
-	if (folderParam) {
+	if (workspaceParam) {
+		workspace = { workspaceUri: URI.parse(workspaceParam) };
+	} else if (folderParam) {
 		const parsed = URI.parse(folderParam);
 		if (parsed.scheme === 'file' || parsed.scheme === 'vscode-remote' || parsed.scheme === 'vscode-vfs') {
 			workspace = { folderUri: parsed };
@@ -164,6 +187,8 @@ async function boot() {
 				// When VSCode asks to open a new workspace, reload with the folder param
 				if (_workspace && 'folderUri' in _workspace) {
 					navigateToFolder(_workspace.folderUri.toString());
+				} else if (_workspace && 'workspaceUri' in _workspace) {
+					navigateToWorkspace(_workspace.workspaceUri.toString());
 				}
 				return true;
 			}
@@ -265,9 +290,56 @@ async function boot() {
 	} else {
 		create(document.body, options);
 	}
-	if (cliLaunch && !cliLaunch.isDirectory) {
-		const selection = cliLaunch.line ? { startLineNumber: cliLaunch.line, startColumn: cliLaunch.column ?? 1 } : undefined;
-		void commands.executeCommand('_workbench.open', URI.file(cliLaunch.path), [undefined, { selection, pinned: true }]).catch(error => console.error('[SideX-CLI] Opening launch file failed', error));
+	if ((globalThis as any).__SIDEX_TAURI__) {
+		const { invoke } = await import('@tauri-apps/api/core');
+		const { listen } = await import('@tauri-apps/api/event');
+		const dispatch = async (request: CliLaunch): Promise<boolean> => {
+			console.info('[SideX-CLI] Received launch request', { directory: request.isDirectory, add: request.add });
+			if (request.isDirectory) {
+				if (request.add) {
+					return (await commands.executeCommand('sidex.cli.addFolder', request.path)) === true;
+				} else {
+					const folder = URI.file(request.path).toString();
+					if (new URLSearchParams(window.location.search).get('folder') === folder) { return true; }
+					navigateToFolder(folder);
+					return false; // keep remaining requests queued for the next page
+				}
+			} else {
+				const selection = request.line ? { startLineNumber: request.line, startColumn: request.column ?? 1 } : undefined;
+				await commands.executeCommand('_workbench.open', URI.file(request.path), [undefined, { selection, pinned: true }]);
+			}
+			return true;
+		};
+		const dispatchSafely = async (request: CliLaunch): Promise<boolean> => {
+			try { return await dispatch(request); }
+			catch (error) {
+				console.error('[SideX-CLI] Opening launch target failed', error);
+				return true; // one failed target must not block other queued requests
+			}
+		};
+		let draining = false;
+		let notified = false;
+		let navigating = false;
+		const drain = async () => {
+			if (navigating) { return; }
+			if (draining) { notified = true; return; }
+			draining = true;
+			notified = false;
+			try {
+				if (cliLaunch && !initialFolder) {
+					const request = cliLaunch;
+					cliLaunch = null;
+				if (!await dispatchSafely(request)) { navigating = true; return; }
+				}
+				let request: CliLaunch | null;
+				while ((request = await invoke<CliLaunch | null>('take_cli_launch'))) {
+				if (!await dispatchSafely(request)) { navigating = true; break; }
+				}
+			} catch (error) { console.error('[SideX-CLI] Opening launch target failed', error); }
+			finally { draining = false; if (notified && !navigating) { void drain(); } }
+		};
+		await listen('sidex-cli-launch', () => { void drain(); });
+		void drain();
 	}
 
 	setupTauriExternalOpener();

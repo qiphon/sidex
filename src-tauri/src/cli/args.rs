@@ -14,6 +14,9 @@ pub enum Action {
     Help,
     Version,
     Open(Target),
+    Add(Target),
+    InstallShellCommand,
+    UninstallShellCommand,
 }
 
 pub fn parse<I, S>(args: I, cwd: &Path) -> Result<Action, String>
@@ -26,6 +29,9 @@ where
         [] => return Ok(Action::Start),
         [flag] if flag == "--help" || flag == "-h" => return Ok(Action::Help),
         [flag] if flag == "--version" || flag == "-v" => return Ok(Action::Version),
+        [flag] if flag == "--install-shell-command" => return Ok(Action::InstallShellCommand),
+        [flag] if flag == "--uninstall-shell-command" => return Ok(Action::UninstallShellCommand),
+        [flag, path] if flag == "--add" || flag == "-a" => (path.as_str(), None, None),
         [path] if !path.starts_with('-') => (path.as_str(), None, None),
         [flag, path] if flag == "--" => (path.as_str(), None, None),
         [flag, spec] if flag == "-g" || flag == "--goto" => {
@@ -66,10 +72,18 @@ where
     if is_directory && line.is_some() {
         return Err("--goto requires a file".into());
     }
-    Ok(Action::Open(Target {
+    let target = Target {
         path,
         is_directory,
         line,
         column,
-    }))
+    };
+    if matches!(args.first().map(String::as_str), Some("--add" | "-a")) {
+        if !target.is_directory {
+            return Err("--add requires a directory".into());
+        }
+        Ok(Action::Add(target))
+    } else {
+        Ok(Action::Open(target))
+    }
 }

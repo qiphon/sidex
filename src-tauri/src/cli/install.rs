@@ -38,3 +38,45 @@ pub fn uninstall_link(executable: &Path, bin: &Path) -> Result<bool, String> {
     fs::remove_file(link).map_err(|e| e.to_string())?;
     Ok(true)
 }
+
+/// Prefer the conventional macOS PATH directory when writable; never replace
+/// another installation. Fall back to a user-owned directory on permission errors.
+pub fn install_default(
+    executable: &Path,
+    home: &Path,
+    preferred: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(bin) = preferred {
+        let link = command_path(bin);
+        if existing_owned(executable, &link)? {
+            return Ok(link);
+        }
+        match fs::create_dir_all(bin).and_then(|_| std::os::unix::fs::symlink(executable, &link)) {
+            Ok(()) => return Ok(link),
+            Err(e)
+                if e.kind() == io::ErrorKind::PermissionDenied
+                    || e.kind() == io::ErrorKind::ReadOnlyFilesystem => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    install_link(executable, &home.join(".local/bin"))
+}
+
+pub fn uninstall_default(
+    executable: &Path,
+    home: &Path,
+    preferred: Option<&Path>,
+) -> Result<bool, String> {
+    let mut removed = false;
+    if let Some(bin) = preferred {
+        let link = command_path(bin);
+        if fs::read_link(&link).ok().as_deref() == Some(executable) {
+            removed |= uninstall_link(executable, bin)?;
+        }
+    }
+    let bin = home.join(".local/bin");
+    if fs::read_link(command_path(&bin)).ok().as_deref() == Some(executable) {
+        removed |= uninstall_link(executable, &bin)?;
+    }
+    Ok(removed)
+}

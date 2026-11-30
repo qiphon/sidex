@@ -17,22 +17,58 @@ fn main() {
     let action = args
         .map_err(str::to_owned)
         .and_then(|args| cli::args::parse(args, &cwd));
-    match action {
+    let _instance = match action {
         Ok(Action::Help) => {
-            println!("SideX\nUsage: sidex [PATH] | -g FILE:LINE[:COLUMN] | --help | --version");
+            println!("SideX\nUsage: sidex [PATH] | --add DIRECTORY | -g FILE:LINE[:COLUMN] | --install-shell-command | --uninstall-shell-command | --help | --version");
             return;
         }
         Ok(Action::Version) => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             return;
         }
-        Ok(Action::Open(target)) => cli::set_initial_target(target),
-        Ok(Action::Start) => {}
+        Ok(Action::InstallShellCommand) => {
+            match cli::install_shell_command() {
+                Ok(path) => println!("Installed {path}. Ensure its parent directory is on PATH."),
+                Err(e) => {
+                    eprintln!("[SideX-CLI] {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        Ok(Action::UninstallShellCommand) => {
+            match cli::uninstall_shell_command() {
+                Ok(removed) => println!(
+                    "{}",
+                    if removed {
+                        "SideX shell command removed"
+                    } else {
+                        "Not installed"
+                    }
+                ),
+                Err(e) => {
+                    eprintln!("[SideX-CLI] {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        Ok(action) => match cli::start_or_forward(action) {
+            Ok(Some(instance)) => instance,
+            Ok(None) => {
+                println!("[SideX-CLI] Request forwarded to running SideX");
+                return;
+            }
+            Err(e) => {
+                eprintln!("[SideX-CLI] {e}");
+                std::process::exit(1);
+            }
+        },
         Err(e) => {
             eprintln!("[SideX-CLI] {e}");
             std::process::exit(2);
         }
-    }
+    };
     #[cfg(target_os = "linux")]
     {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");

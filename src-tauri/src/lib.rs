@@ -568,6 +568,7 @@ pub fn run() {
             });
         })
         .setup(|app| {
+            cli::initialize(app.handle().clone());
             let app_data = crate::app_dirs::resolve_and_migrate();
             std::fs::create_dir_all(&app_data).ok();
             commands::backup::initialize(app.handle(), app_data.clone());
@@ -1125,6 +1126,12 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { ref urls } = event {
+                for url in urls {
+                    if let Ok(path) = url.to_file_path() { cli::open_system_path(path); }
+                }
+            }
             // Kill every child process we spawned when the app exits —
             // PTY shells, build tasks, debug adapters, and the extension
             // host would otherwise outlive the editor as orphans.
