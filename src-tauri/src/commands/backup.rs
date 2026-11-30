@@ -70,6 +70,10 @@ pub async fn backup_status(app: AppHandle) -> Result<Value, String> {
     call(app, |r| Ok(r.status())).await
 }
 #[tauri::command]
+pub async fn backup_coverage(app: AppHandle) -> Result<Value, String> {
+    call(app, |r| r.coverage()).await
+}
+#[tauri::command]
 pub async fn backup_begin_auth(app: AppHandle) -> Result<Value, String> {
     call(app, |r| r.begin_auth()).await
 }
@@ -112,7 +116,8 @@ pub async fn backup_list(app: AppHandle, cursor: Option<String>) -> Result<Value
     call(app, move |r| r.list(cursor)).await
 }
 #[tauri::command]
-pub async fn backup_preview_restore(app: AppHandle, snapshot_id: String) -> Result<Value, String> {
+pub async fn backup_preview_restore(app: AppHandle, snapshot_id: String, categories: Option<Vec<String>>) -> Result<Value, String> {
+    let _ = categories; // V2 category selection is not yet connected to cloud restore.
     call(app, move |r| r.preview_restore(&snapshot_id)).await
 }
 #[tauri::command]

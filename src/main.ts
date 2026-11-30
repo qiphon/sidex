@@ -113,7 +113,7 @@ async function boot() {
 		console.log('[SideX] Rust bridge services initialized');
 	}
 
-	const { create } = await import('./vs/workbench/browser/web.factory.js');
+	const { create, commands } = await import('./vs/workbench/browser/web.factory.js');
 	const { URI } = await import('./vs/base/common/uri.js');
 
 	if (document.readyState === 'loading') {
@@ -121,7 +121,21 @@ async function boot() {
 	}
 
 	const urlParams = new URLSearchParams(window.location.search);
-	const folderParam = urlParams.get('folder');
+	let cliLaunch: { path: string; isDirectory: boolean; line: number | null; column: number | null } | null = null;
+	if ((globalThis as any).__SIDEX_TAURI__) {
+		try {
+			const { invoke } = await import('@tauri-apps/api/core');
+			cliLaunch = await invoke('take_cli_launch');
+		} catch (error) {
+			console.warn('[SideX-CLI] Could not obtain launch request', error);
+		}
+	}
+	const folderParam = cliLaunch?.isDirectory ? URI.file(cliLaunch.path).toString() : urlParams.get('folder');
+	if (cliLaunch?.isDirectory && folderParam) {
+		const location = new URL(window.location.href);
+		location.searchParams.set('folder', folderParam);
+		window.history.replaceState(window.history.state, '', location);
+	}
 
 	let workspace: any = undefined;
 	if (folderParam) {
@@ -250,6 +264,10 @@ async function boot() {
 		create(workbenchContainer, options);
 	} else {
 		create(document.body, options);
+	}
+	if (cliLaunch && !cliLaunch.isDirectory) {
+		const selection = cliLaunch.line ? { startLineNumber: cliLaunch.line, startColumn: cliLaunch.column ?? 1 } : undefined;
+		void commands.executeCommand('_workbench.open', URI.file(cliLaunch.path), [undefined, { selection, pinned: true }]).catch(error => console.error('[SideX-CLI] Opening launch file failed', error));
 	}
 
 	setupTauriExternalOpener();
@@ -482,7 +500,9 @@ function setupMenuActions() {
 		run_task: 'workbench.action.tasks.runTask',
 		run_build_task: 'workbench.action.tasks.build',
 		// Help
-		keyboard_shortcuts: 'workbench.action.keybindingsEditor'
+		keyboard_shortcuts: 'workbench.action.openGlobalKeybindings',
+		settings: 'workbench.action.openSettings2',
+		keybindings: 'workbench.action.openGlobalKeybindings'
 	};
 
 	(window as any).__sidex_menu_action = async (menuId: string) => {

@@ -1,0 +1,31 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
+
+const source = readFileSync(new URL('../../src/vs/workbench/contrib/sidexChat/browser/settings/backupPlatformClient.ts', import.meta.url), 'utf8');
+const js = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
+const { BackupPlatformClient } = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
+
+test('coverage exposes per-category counts and exclusions but never raw settings', async () => {
+  const calls = [];
+  const api = new BackupPlatformClient(async (cmd, args) => {
+    calls.push([cmd, args]);
+    return { schemaVersion: 2, categories: [{ id: 'extensions', count: 3, bytes: 1024, excluded: 1, rawSettings: 'fixture-private-not-real' }], credentials: 'fixture-private-not-real' };
+  });
+  assert.deepEqual(await api.coverage(), { schemaVersion: 2, categories: [{ id: 'extensions', count: 3, bytes: 1024, excluded: 1 }] });
+  assert.equal(calls[0][0], 'backup_coverage');
+});
+
+test('restore preview sends selected categories and returns only a review summary', async () => {
+  const calls = [];
+  const api = new BackupPlatformClient(async (cmd, args) => {
+    calls.push([cmd, args]);
+    return { restoreId: 'restore-1', summary: 'Review required', reviewRequired: true, rawFiles: 'fixture-private-not-real' };
+  });
+  const result = await api.previewRestore('snapshot-1', ['extensions', 'settings']);
+  assert.deepEqual(calls, [['backup_preview_restore', { snapshotId: 'snapshot-1', categories: ['extensions', 'settings'] }]]);
+  assert.deepEqual(result, { restoreId: 'restore-1', summary: 'Review required', reviewRequired: true });
+  await api.confirmRestore('restore-1');
+  assert.deepEqual(calls[1], ['backup_confirm_restore', { restoreId: 'restore-1' }]);
+});

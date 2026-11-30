@@ -4,6 +4,17 @@ import path from 'path';
 const DIST_DIR = 'dist';
 const ASSETS_DIR = path.join(DIST_DIR, 'assets');
 
+// tsserver is a native process resource, not a WebView asset. Package the
+// pinned npm TypeScript runtime (including lib declarations) for installations
+// whose workspace does not depend on TypeScript itself.
+const tsRuntime = path.join('node_modules', 'typescript');
+const tsRuntimeDestination = path.join('src-tauri', 'extension-host', 'typescript');
+if (!fs.existsSync(path.join(tsRuntime, 'lib', 'tsserver.js'))) {
+  throw new Error('TypeScript runtime missing; run npm install before build');
+}
+fs.mkdirSync(path.dirname(tsRuntimeDestination), { recursive: true });
+fs.cpSync(tsRuntime, tsRuntimeDestination, { recursive: true, force: true, dereference: true });
+
 function formatSize(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(2)} kB`;

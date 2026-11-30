@@ -1,5 +1,7 @@
 # TypeScript 功能现状分析
 
+> 2026-11-30 最新跨文件和 `node_modules` 修复、实际进程验证与运行条件见 [TS_NAVIGATION_FIX.md](TS_NAVIGATION_FIX.md)。下文为早期架构对比记录。
+
 > 本文档对比 SideX 与 void 源码的 TypeScript 语言服务实现差异
 > void 源码: https://github.com/voideditor/void
 

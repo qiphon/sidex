@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, writeFileSync, existsSync, statSync } from 'fs';
+import { readdirSync, readFileSync, writeFileSync, existsSync, statSync, cpSync, mkdirSync } from 'fs';
 import { join, resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -26,11 +26,15 @@ function writeBuiltinExtensions(descriptors) {
   console.log(`Wrote public/builtin-extensions.js (${(jsContent.length / 1024).toFixed(1)} KB)`);
 }
 
-if (!existsSync(extensionsDir)) {
-  console.warn(`Extensions directory not found: ${extensionsDir}`);
-  console.warn(`Continuing with built-in theme fallbacks. Run "npm run setup:full" to include the full VS Code extension catalog.`);
-  writeBuiltinExtensions([]);
-  process.exit(0);
+// Syntax coloring must work offline, including builds without the optional full catalog.
+const bundledDir = resolve(__dirname, '..', 'resources', 'builtin-extensions');
+mkdirSync(extensionsDir, { recursive: true });
+for (const name of ['typescript-basics', 'javascript']) {
+  const source = join(bundledDir, name);
+  const target = join(extensionsDir, name);
+  if (!existsSync(join(target, 'package.json'))) {
+    cpSync(source, target, { recursive: true });
+  }
 }
 
 const entries = readdirSync(extensionsDir);
@@ -70,5 +74,12 @@ for (const dirName of entries) {
 }
 
 descriptors.sort((a, b) => a.extensionPath.localeCompare(b.extensionPath));
+
+for (const language of ['typescript', 'typescriptreact', 'javascript', 'javascriptreact']) {
+  const grammar = descriptors.flatMap(d => (d.packageJSON.contributes?.grammars ?? []).map(g => ({ ...g, extensionPath: d.extensionPath }))).find(g => g.language === language);
+  if (!grammar || !existsSync(join(extensionsDir, grammar.extensionPath, grammar.path))) {
+    throw new Error(`[SideX-Highlight] Missing required grammar for ${language}`);
+  }
+}
 
 writeBuiltinExtensions(descriptors);

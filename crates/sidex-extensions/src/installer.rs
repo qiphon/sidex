@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use crate::encoding::decode_manifest_text;
-use crate::manifest::{parse_manifest, ExtensionManifest};
+use crate::manifest::{parse_manifest, sanitize_ext_id, ExtensionManifest};
 use crate::marketplace::MarketplaceClient;
 
 /// Installs an extension from a local `.vsix` file.
@@ -30,14 +30,18 @@ pub fn install_from_vsix(vsix_path: &Path, target_dir: &Path) -> Result<Extensio
 
     let manifest: ExtensionManifest =
         serde_json::from_str(&manifest_json).context("invalid package.json in .vsix")?;
-    let ext_dir = target_dir.join(manifest.canonical_id());
-    std::fs::create_dir_all(&ext_dir)?;
+    let id = manifest.canonical_id();
+    anyhow::ensure!(sanitize_ext_id(&id)? == id && id != ".", "invalid extension identifier");
+    anyhow::ensure!(!manifest.name.is_empty() && !manifest.version.is_empty(), "invalid extension manifest");
+    std::fs::create_dir_all(target_dir)?;
+    let staging = tempfile::tempdir_in(target_dir)?;
+    let staged = staging.path().join("new");
+    std::fs::create_dir(&staged)?;
+    let ext_dir = target_dir.join(&id);
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let Some(name) = entry.enclosed_name() else {
-            continue;
-        };
+        let name = entry.enclosed_name().context("invalid archive entry path")?;
         let name_str = name.to_string_lossy();
         let Some(rel) = name_str.strip_prefix("extension/") else {
             continue;
@@ -46,7 +50,7 @@ pub fn install_from_vsix(vsix_path: &Path, target_dir: &Path) -> Result<Extensio
             continue;
         }
 
-        let out_path = ext_dir.join(rel);
+        let out_path = staged.join(rel);
         if entry.is_dir() {
             std::fs::create_dir_all(&out_path)?;
         } else {
@@ -58,6 +62,20 @@ pub fn install_from_vsix(vsix_path: &Path, target_dir: &Path) -> Result<Extensio
         }
     }
 
+    let previous = staging.path().join("previous");
+    let had_previous = ext_dir.exists();
+    if had_previous {
+        std::fs::rename(&ext_dir, &previous).context("failed to stage previous version")?;
+    }
+    if let Err(err) = std::fs::rename(&staged, &ext_dir) {
+        if had_previous {
+            if let Err(rollback) = std::fs::rename(&previous, &ext_dir) {
+                let recovery_dir = staging.keep();
+                anyhow::bail!("install failed ({err}), rollback failed ({rollback}); previous version retained in {}", recovery_dir.display());
+            }
+        }
+        return Err(err).context("failed to activate installed extension");
+    }
     Ok(manifest)
 }
 

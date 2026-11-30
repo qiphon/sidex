@@ -105,7 +105,7 @@ impl SidexExtension for TypeScriptLanguageExtension {
             return vec![];
         }
         if let Some(result) = tsrs::request("textDocument/references", &ctx, Some(&pos), json!({"context":{"includeDeclaration":true}})) { return tsrs::locations(&result); }
-        tsserver_request("references", &ctx, Some(pos), Some(r#", "includeDeclaration": true"#))
+        tsserver_request("references", &ctx, Some(pos), Some(json!({"includeDeclaration":true})))
             .and_then(|r| parse_ts_locations(&r))
             .unwrap_or_default()
     }
@@ -142,8 +142,7 @@ impl SidexExtension for TypeScriptLanguageExtension {
             return None;
         }
         if let Some(result) = tsrs::request("textDocument/rename", &ctx, Some(&pos), json!({"newName":new_name})) { return tsrs::rename(&result); }
-        let extra = format!(r#","newName":"{}""#, new_name.replace('"', "\\\""));
-        let result = tsserver_request("rename", &ctx, Some(pos), Some(&extra))?;
+        let result = tsserver_request("rename", &ctx, Some(pos), Some(json!({"newName":new_name})))?;
         parse_ts_rename(&result)
     }
 
@@ -156,14 +155,8 @@ impl SidexExtension for TypeScriptLanguageExtension {
             return vec![];
         }
         if let Some(result) = tsrs::request("textDocument/codeAction", &ctx, None, json!({"range":tsrs::range_json(&range),"context":{"diagnostics":diags.iter().map(tsrs::diagnostic_json).collect::<Vec<_>>()}})) { return tsrs::code_actions(&result); }
-        let extra = format!(
-            r#","startLine":{},"startOffset":{},"endLine":{},"endOffset":{}"#,
-            range.start.line + 1,
-            range.start.character + 1,
-            range.end.line + 1,
-            range.end.character + 1
-        );
-        tsserver_request("getCodeFixes", &ctx, None, Some(&extra))
+        let extra = json!({"startLine":range.start.line+1,"startOffset":range.start.character+1,"endLine":range.end.line+1,"endOffset":range.end.character+1});
+        tsserver_request("getCodeFixes", &ctx, None, Some(extra))
             .and_then(|r| parse_ts_code_actions(&r))
             .unwrap_or_default()
     }
@@ -173,12 +166,8 @@ impl SidexExtension for TypeScriptLanguageExtension {
             return vec![];
         }
         if let Some(result) = tsrs::request("textDocument/inlayHint", &ctx, None, json!({"range":tsrs::range_json(&range)})) { return tsrs::inlay_hints(&result); }
-        let extra = format!(
-            r#","startLine":{},"endLine":{}"#,
-            range.start.line + 1,
-            range.end.line + 1
-        );
-        tsserver_request("provideInlayHints", &ctx, None, Some(&extra))
+        let extra = json!({"startLine":range.start.line+1,"endLine":range.end.line+1});
+        tsserver_request("provideInlayHints", &ctx, None, Some(extra))
             .and_then(|r| parse_ts_inlay_hints(&r))
             .unwrap_or_default()
     }
@@ -220,15 +209,18 @@ impl SidexExtension for TypeScriptLanguageExtension {
     }
     fn provide_type_definition(ctx: DocumentContext, pos: Position) -> Vec<Location> {
         if !is_ts_js(&ctx.language_id) { return vec![]; }
-        tsrs::request("textDocument/typeDefinition", &ctx, Some(&pos), json!({})).map_or_else(Vec::new, |v|tsrs::locations(&v))
+        if let Some(v)=tsrs::request("textDocument/typeDefinition", &ctx, Some(&pos), json!({})) { return tsrs::locations(&v); }
+        tsserver_request("typeDefinition", &ctx, Some(pos), None).and_then(|r|parse_ts_locations(&r)).unwrap_or_default()
     }
     fn provide_implementation(ctx: DocumentContext, pos: Position) -> Vec<Location> {
         if !is_ts_js(&ctx.language_id) { return vec![]; }
-        tsrs::request("textDocument/implementation", &ctx, Some(&pos), json!({})).map_or_else(Vec::new, |v|tsrs::locations(&v))
+        if let Some(v)=tsrs::request("textDocument/implementation", &ctx, Some(&pos), json!({})) { return tsrs::locations(&v); }
+        tsserver_request("implementation", &ctx, Some(pos), None).and_then(|r|parse_ts_locations(&r)).unwrap_or_default()
     }
     fn provide_declaration(ctx: DocumentContext, pos: Position) -> Vec<Location> {
         if !is_ts_js(&ctx.language_id) { return vec![]; }
-        tsrs::request("textDocument/declaration", &ctx, Some(&pos), json!({})).map_or_else(Vec::new, |v|tsrs::locations(&v))
+        if let Some(v)=tsrs::request("textDocument/declaration", &ctx, Some(&pos), json!({})) { return tsrs::locations(&v); }
+        tsserver_request("definition", &ctx, Some(pos), None).and_then(|r|parse_ts_locations(&r)).unwrap_or_default()
     }
     fn provide_document_highlights(ctx: DocumentContext, pos: Position) -> Vec<DocumentHighlight> {
         if !is_ts_js(&ctx.language_id) { return vec![]; }
@@ -440,19 +432,24 @@ fn tsserver_request(
     command: &str,
     ctx: &DocumentContext,
     pos: Option<Position>,
-    extra: Option<&str>,
+    extra: Option<serde_json::Value>,
 ) -> Option<String> {
-    let file = ctx.uri.strip_prefix("file://").unwrap_or(&ctx.uri);
-    let pos_str = pos
-        .map(|p| format!(r#","line":{},"offset":{}"#, p.line + 1, p.character + 1))
-        .unwrap_or_default();
-    let extra_str = extra.unwrap_or("");
-    let payload = format!(
-        r#"{{"command":"{command}","arguments":{{"file":"{}"{pos_str}{extra_str}}}}}"#,
-        file.replace('"', "\\\"")
-    );
-
-    host::execute_command("__sidex.tsserver", &payload).ok()
+    if !ctx.uri.starts_with("file:") { return None; }
+    // The host owns OS-specific path conversion. Keep the original URI here,
+    // including percent escapes, and serialize every parameter as JSON.
+    let mut args = json!({"file":ctx.uri});
+    if let Some(p) = pos {
+        args["line"] = json!(p.line.checked_add(1)?);
+        args["offset"] = json!(p.character.checked_add(1)?);
+    }
+    if let Some(extra) = extra.as_ref().and_then(serde_json::Value::as_object) {
+        for (key,value) in extra { if key != "file" { args[key] = value.clone(); } }
+    }
+    let payload = json!({"command":command,"arguments":args});
+    match host::execute_command("__sidex.tsserver", &payload.to_string()) {
+        Ok(response) => Some(response),
+        Err(_) => { host::log_warn(&format!("[SideX-TS] tsserver {command} failed")); None }
+    }
 }
 
 fn parse_ts_completions(json: &str) -> Option<CompletionList> {
@@ -515,44 +512,60 @@ fn parse_ts_quickinfo(json: &str) -> Option<HoverResult> {
     })
 }
 
+// tsserver returns native paths, whereas Monaco consumes file URIs. This
+// conversion is platform-neutral because the extension itself runs in WASM.
+fn ts_path_uri(file: &str) -> Option<String> {
+    fn encode(path: &str) -> String {
+        let mut out = String::new();
+        for b in path.bytes() {
+            if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+                out.push(char::from(b));
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+    let drive = file.as_bytes().get(1) == Some(&b':') && file.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+    if drive {
+        let normalized = file.replace('\\', "/");
+        if normalized.as_bytes().get(2) != Some(&b'/') { return None; }
+        return Some(format!("file:///{}:{}", &normalized[..1], encode(&normalized[2..])));
+    }
+    if file.starts_with("\\\\") || file.starts_with("//") {
+        let normalized = file.replace('\\', "/");
+        let (server, path) = normalized[2..].split_once('/')?;
+        if server.is_empty() || !server.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) || path.is_empty() { return None; }
+        return Some(format!("file://{server}/{}", encode(path)));
+    }
+    if !file.starts_with('/') { return None; }
+    Some(format!("file://{}", encode(file)))
+}
 fn parse_ts_locations(json: &str) -> Option<Vec<Location>> {
-    // tsserver's references response puts locations under body.refs and
-    // encodes ranges as start/end { line, offset }. The previous string scan
-    // found file names, but used the first nested line/offset for both range
-    // ends; this produced zero-width references (and broke navigation/peek
-    // selection for several consumers).
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    let Some(locations) = value.pointer("/body/refs").or_else(|| value.get("refs"))
-        .or_else(|| value.pointer("/body/definitions")).or_else(|| value.get("definitions")) else {
-            return Some(Vec::new());
-        };
-    let locations: Vec<serde_json::Value> = match locations {
-        serde_json::Value::Array(items) => items.clone(),
-        item @ serde_json::Value::Object(_) => vec![item.clone()],
+    if value["success"] == false { return None; }
+    let body = value.get("body").unwrap_or(&value);
+    // 'definition' returns a body array, 'definitionAndBoundSpan' wraps
+    // definitions, and 'references' wraps refs. All share start/end offsets.
+    let locations = body.get("refs").or_else(|| body.get("definitions")).unwrap_or(body);
+    let locations: Vec<_> = match locations {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        item @ serde_json::Value::Object(_) => vec![item],
         _ => return Some(Vec::new()),
     };
-    let result: Vec<Location> = locations.iter().filter_map(|item| {
+    let result = locations.into_iter().filter_map(|item| {
         let file = item.get("file").or_else(|| item.get("fileName"))?.as_str()?;
         let span = item.get("textSpan").unwrap_or(item);
-        let start = span.get("start")?;
-        let end = span.get("end")?;
-        let start_line = start.get("line")?.as_u64()?.checked_sub(1)? as u32;
-        let start_character = start.get("offset")?.as_u64()?.checked_sub(1)? as u32;
-        let end_line = end.get("line")?.as_u64()?.checked_sub(1)? as u32;
-        let end_character = end.get("offset")?.as_u64()?.checked_sub(1)? as u32;
-        let normalized = file.replace('\\', "/");
-        let uri = if normalized.starts_with('/') {
-            format!("file://{normalized}")
-        } else {
-            format!("file:///{normalized}")
+        let pos = |v: &serde_json::Value| -> Option<Position> {
+            Some(Position {
+                line: u32::try_from(v["line"].as_u64()?.checked_sub(1)?).ok()?,
+                character: u32::try_from(v["offset"].as_u64()?.checked_sub(1)?).ok()?,
+            })
         };
-        Some(Location {
-            uri,
-            range: Range {
-                start: Position { line: start_line, character: start_character },
-                end: Position { line: end_line, character: end_character },
-            },
-        })
+        let start = pos(&span["start"])?;
+        let end = pos(&span["end"])?;
+        if (end.line, end.character) < (start.line, start.character) { return None; }
+        Some(Location { uri: ts_path_uri(file)?, range: Range { start, end } })
     }).collect();
     Some(result)
 }
@@ -631,7 +644,7 @@ fn parse_ts_rename(json: &str) -> Option<RenameResult> {
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(1);
         edits.push(ResourceTextEdit {
-            uri: format!("file://{file}"),
+            uri: ts_path_uri(&file)?,
             edits: vec![TextEdit {
                 range: Range {
                     start: Position {
@@ -859,6 +872,49 @@ fn ts_kind_to_symbol_kind(kind: &str) -> u32 {
         "enum" => 9,
         "enum member" => 21,
         _ => 12,
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn definition_body_array_maps_cross_file_and_dependency() {
+        let response = json!({"type":"response","command":"definition","success":true,"body":[
+            {"file":"/workspace/src/a.ts","start":{"line":1,"offset":17},"end":{"line":1,"offset":27}},
+            {"file":"/workspace/node_modules/demo/index.d.ts","start":{"line":2,"offset":5},"end":{"line":2,"offset":12}}
+        ]});
+        let result = parse_ts_locations(&response.to_string()).unwrap();
+        assert_eq!(result.len(),2);
+        assert_eq!(result[0].uri,"file:///workspace/src/a.ts");
+        assert_eq!(result[1].uri,"file:///workspace/node_modules/demo/index.d.ts");
+        assert_eq!(result[1].range.start.line,1);
+        assert_eq!(result[1].range.start.character,4);
+        assert_eq!(result[1].range.end.character,11);
+    }
+
+    #[test]
+    fn references_preserve_ranges_and_encode_special_paths() {
+        let response = json!({"type":"response","command":"references","success":true,"body":{"refs":[
+            {"file":"/workspace/测试 folder/node_modules/pkg#one/index.d.ts","start":{"line":1,"offset":2},"end":{"line":1,"offset":8}},
+            {"file":"C:\\Users\\A B\\node_modules\\pkg\\index.d.ts","start":{"line":3,"offset":1},"end":{"line":3,"offset":5}},
+            {"file":"\\\\server\\share\\a.ts","start":{"line":1,"offset":1},"end":{"line":1,"offset":2}}
+        ]}});
+        let result = parse_ts_locations(&response.to_string()).unwrap();
+        assert_eq!(result.len(),3);
+        assert_eq!(result[0].uri,"file:///workspace/%E6%B5%8B%E8%AF%95%20folder/node_modules/pkg%23one/index.d.ts");
+        assert_eq!(result[0].range.end.character,7);
+        assert_eq!(result[1].uri,"file:///C:/Users/A%20B/node_modules/pkg/index.d.ts");
+        assert_eq!(result[2].uri,"file://server/share/a.ts");
+    }
+
+    #[test]
+    fn definition_and_bound_span_and_empty_response() {
+        let value = json!({"success":true,"body":{"definitions":[{"file":"/workspace/src/a.ts","start":{"line":1,"offset":1},"end":{"line":1,"offset":3}}]}});
+        assert_eq!(parse_ts_locations(&value.to_string()).unwrap().len(),1);
+        assert!(parse_ts_locations(r#"{"success":true,"body":[]}"#).unwrap().is_empty());
+        assert!(parse_ts_locations(r#"{"success":false,"body":[]}"#).is_none());
     }
 }
 

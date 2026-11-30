@@ -61,6 +61,7 @@
       "extension-host/*",
       "extension-host/node-polyfills/*",
       "extension-host/css-language-server/*",
+      "extension-host/typescript/**/*",
       "shell-integration/*"
     ],
     "icon": [

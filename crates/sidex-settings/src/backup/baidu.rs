@@ -52,7 +52,7 @@ pub fn plan_upload(app: &str, set: &str, id: &str, bytes: &[u8]) -> Result<Uploa
         return Err("invalid backup upload plan".into());
     }
     let mut p = UploadPlan {
-        path: format!("/apps/{app}/SideX-backups/v1/{set}/{id}.sidexbackup"),
+        path: format!("/apps/{app}/SideX-backups/v2/{set}/{id}.sidexbackup"),
         size: bytes.len(),
         block_hashes: vec![],
         parts: vec![],

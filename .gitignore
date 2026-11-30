@@ -108,6 +108,8 @@ extensions-rust/css-language-extension/css-builtin.json
 extensions-rust/css-language-extension/src/css_data.rs
 extensions-meta.json
 public/builtin-extensions.js
+/src-tauri/extension-host/typescript/*
+!/src-tauri/extension-host/typescript/BUILD_RESOURCE_NOTICE.txt
 
 # ── Cloudflare Wrangler (marketplace-proxy dev state) ────────────────────────
 infrastructure/marketplace-proxy/.wrangler/

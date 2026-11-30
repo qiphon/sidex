@@ -1,0 +1,2 @@
+The pinned TypeScript runtime is staged from npm by scripts/postbuild.js.
+The placeholder keeps Rust-only development resource manifests valid before npm build.

@@ -15,189 +15,31 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 // tsserver process manager
 // ---------------------------------------------------------------------------
 
-struct TsServerProcess {
-    child: Child,
-    stdin: ChildStdin,
-    reader: std::io::BufReader<std::process::ChildStdout>,
-    seq: u32,
-}
+use sidex_lsp::tsserver::{change_arguments, decode_file_uri, open_arguments, parse_request, project_root, TsServerProcess};
 
-impl TsServerProcess {
-    fn find_tsserver(workspace_folders: &[String]) -> Option<String> {
-        for folder in workspace_folders {
-            let p = std::path::Path::new(folder).join("node_modules/typescript/bin/tsserver");
-            if p.exists() {
-                return Some(p.to_string_lossy().to_string());
-            }
-        }
-
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let candidates = [
-            "node_modules/typescript/bin/tsserver",
-            "../node_modules/typescript/bin/tsserver",
-            "../../node_modules/typescript/bin/tsserver",
-        ];
-        for rel in &candidates {
-            let p = cwd.join(rel);
-            if p.exists() {
-                return Some(p.to_string_lossy().to_string());
-            }
-        }
-
-        let global_paths = [
-            "/usr/local/lib/node_modules/typescript/bin/tsserver",
-            "/opt/homebrew/lib/node_modules/typescript/bin/tsserver",
-        ];
-        for p in &global_paths {
-            if std::path::Path::new(p).exists() {
-                return Some(p.to_string());
-            }
-        }
-
-        let which_cmd = if cfg!(target_os = "windows") {
-            "where"
-        } else {
-            "which"
-        };
-        let mut which_cmd_builder = std::process::Command::new(which_cmd);
-        which_cmd_builder.arg("tsserver");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            which_cmd_builder.creation_flags(0x0800_0000);
-        }
-        if let Ok(out) = which_cmd_builder.output() {
-            if out.status.success() {
-                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !path.is_empty() {
-                    return Some(path);
-                }
-            }
-        }
-
-        None
+/// Locate a JavaScript entry point rather than passing a Windows .cmd shim to Node.
+fn find_tsserver(workspace_folders: &[String], bundled: Option<&Path>) -> Option<std::path::PathBuf> {
+    if let Some(p) = bundled.filter(|p| p.is_file()) { return Some(p.to_path_buf()); }
+    let mut candidates = Vec::new();
+    for folder in workspace_folders {
+        let base = if folder.starts_with("file:") { match decode_file_uri(folder) { Ok(path) => path, Err(_) => continue } } else { std::path::PathBuf::from(folder) };
+        candidates.push(base.join("node_modules/typescript/lib/tsserver.js"));
     }
-
-    fn spawn(workspace_folders: &[String]) -> Option<Self> {
-        let tsserver_path = Self::find_tsserver(workspace_folders)?;
-
-        let node_bin = std::env::var("SIDEX_NODE_BINARY").unwrap_or_else(|_| "node".to_string());
-
-        let mut cmd = Command::new(&node_bin);
-        cmd.arg(&tsserver_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| {
-                log::error!("[tsserver] spawn failed: {e}");
-                e
-            })
-            .ok()?;
-        let stdin = child.stdin.take()?;
-        let stdout = child.stdout.take()?;
-        let reader = std::io::BufReader::with_capacity(256 * 1024, stdout);
-
-        log::info!(
-            "[tsserver] spawned (pid={}) via {node_bin} {tsserver_path}",
-            child.id()
-        );
-        Some(Self {
-            child,
-            stdin,
-            reader,
-            seq: 0,
-        })
+    if let Ok(cwd) = std::env::current_dir() {
+        for base in cwd.ancestors().take(3) { candidates.push(base.join("node_modules/typescript/lib/tsserver.js")); }
     }
-
-    /// tsserver reads plain newline-terminated JSON on stdin.
-    fn send_notification(&mut self, command: &str, arguments: &str) {
-        self.seq += 1;
-        let seq = self.seq;
-        let msg = format!(
-            r#"{{"seq":{seq},"type":"request","command":"{command}","arguments":{arguments}}}"#
-        );
-        let _ = self.stdin.write_all(msg.as_bytes());
-        let _ = self.stdin.write_all(b"\n");
-        let _ = self.stdin.flush();
-        log::debug!("[tsserver] sent notification {command} seq={seq}");
+    for base in ["/usr/local/lib/node_modules", "/opt/homebrew/lib/node_modules"] {
+        candidates.push(Path::new(base).join("typescript/lib/tsserver.js"));
     }
-
-    /// tsserver reads newline-terminated JSON on stdin, outputs Content-Length framed JSON on stdout.
-    fn request_sync(&mut self, command: &str, arguments: &str) -> Option<String> {
-        self.seq += 1;
-        let seq = self.seq;
-        let msg = format!(
-            r#"{{"seq":{seq},"type":"request","command":"{command}","arguments":{arguments}}}"#
-        );
-        self.stdin.write_all(msg.as_bytes()).ok()?;
-        self.stdin.write_all(b"\n").ok()?;
-        self.stdin.flush().ok()?;
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-
-        loop {
-            if std::time::Instant::now() > deadline {
-                log::warn!("[tsserver] TIMEOUT {command} seq={seq}");
-                return None;
-            }
-
-            let mut content_length: usize = 0;
-            loop {
-                let mut header_line = String::new();
-                match self.reader.read_line(&mut header_line) {
-                    Ok(0) => {
-                        log::warn!("[tsserver] EOF reading headers for {command}");
-                        return None;
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        log::warn!("[tsserver] header read error: {e}");
-                        return None;
-                    }
-                }
-                let line = header_line.trim_end_matches(['\r', '\n', ' ']);
-                if line.is_empty() {
-                    break;
-                }
-                if let Some(rest) = line.strip_prefix("Content-Length: ") {
-                    content_length = rest.trim().parse().unwrap_or(0);
-                }
-            }
-
-            if content_length == 0 {
-                continue;
-            }
-
-            let mut body = vec![0u8; content_length];
-            if self.reader.read_exact(&mut body).is_err() {
-                log::warn!("[tsserver] failed to read {content_length} byte body");
-                return None;
-            }
-
-            let body_str = String::from_utf8_lossy(&body).to_string();
-
-            if body_str.contains(&format!(r#""request_seq":{seq}"#))
-                || body_str.contains(&format!(r#""request_seq": {seq}"#))
-            {
-                return Some(body_str);
-            }
-            log::debug!("[tsserver] skip (not seq {seq})");
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        candidates.push(std::path::PathBuf::from(appdata).join("npm/node_modules/typescript/lib/tsserver.js"));
+    }
+    if let Ok(path) = which::which("tsserver") {
+        if let Ok(resolved) = path.canonicalize() {
+            if resolved.extension().and_then(|e| e.to_str()) != Some("cmd") { candidates.push(resolved); }
         }
     }
-}
-
-impl Drop for TsServerProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-    }
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 // ---------------------------------------------------------------------------
@@ -510,8 +352,13 @@ struct WasmHostState {
     log_buffer: Vec<String>,
     output_channels: HashMap<String, Vec<String>>,
     tsserver: Option<TsServerProcess>,
+    tsserver_node: Option<std::path::PathBuf>,
+    tsserver_script: Option<std::path::PathBuf>,
     tsserver_open_files: std::collections::HashSet<String>,
     tsrs: Option<sidex_lsp::tsrs::TsrsSession>,
+    tsrs_root: Option<std::path::PathBuf>,
+    tsrs_binary: Option<std::path::PathBuf>,
+    ts_backend: &'static str,
     lsp_servers: HashMap<String, LspServerProcess>,
     lsp_open_files: HashMap<String, std::collections::HashSet<String>>,
     lsp_spawn_failures: HashMap<String, (u32, std::time::Instant)>,
@@ -631,8 +478,13 @@ impl WasmHostState {
             log_buffer: Vec::new(),
             output_channels: HashMap::new(),
             tsserver: None,
+            tsserver_node: None,
+            tsserver_script: None,
             tsserver_open_files: std::collections::HashSet::new(),
             tsrs: None,
+            tsrs_root: None,
+            tsrs_binary: None,
+            ts_backend: "tsserver",
             lsp_servers: HashMap::new(),
             lsp_open_files: HashMap::new(),
             lsp_spawn_failures: HashMap::new(),
@@ -824,9 +676,7 @@ impl wit_bindings::sidex::extension::host_api::Host for WasmHostState {
             return self.execute_tsserver_command(&args);
         }
         if id == "__sidex.tsBackend" {
-            // Keep the legacy backend as the default until the native desktop
-            // and platform matrix are validated.
-            return Ok(if std::env::var("SIDEX_TS_BACKEND").as_deref() == Ok("tsrs") { "tsrs" } else { "tsserver" }.into());
+            return Ok(self.ts_backend.into());
         }
         if id == "__sidex.tsrs" {
             return self.execute_tsrs_command(&args);
@@ -1744,26 +1594,19 @@ impl WasmHostState {
         if request["version"].as_u64().is_some_and(|v| v != 0 && document.version != 0 && v != u64::from(document.version)) {
             return Err("TSRS: stale document version".into());
         }
+        let root_path = project_root(&document_path, &self.workspace_folders).ok_or("TSRS: no workspace root")?;
+        if self.tsrs_root.as_ref() != Some(&root_path) { self.tsrs = None; }
         if self.tsrs.is_none() {
-            let binary = if let Some(path) = std::env::var_os("SIDEX_TSRS_BINARY") {
-                let path = std::path::PathBuf::from(path);
-                if !path.is_absolute() || !path.is_file() { return Err("SIDEX_TSRS_BINARY must name an absolute executable file".into()); }
-                path
-            } else {
-                which::which("tsrs").map_err(|_| "TSRS executable not found; set SIDEX_TSRS_BINARY")?
-            };
-            let root = self.workspace_folders.first().and_then(|folder| {
-                url::Url::parse(folder).ok().filter(|uri| uri.scheme() == "file")
-                    .or_else(|| url::Url::from_directory_path(folder).ok())
-            }).or_else(|| document_path.parent().and_then(|p| url::Url::from_directory_path(p).ok()))
-                .ok_or("TSRS: no workspace root")?;
+            let binary = self.tsrs_binary.as_ref().ok_or("TSRS executable unavailable")?;
+            let root = url::Url::from_directory_path(&root_path).map_err(|()|"TSRS: invalid workspace root")?;
             let binary = binary.to_str().ok_or("TSRS executable path is not UTF-8")?;
             self.tsrs = Some(TsrsSession::start(binary, root.as_str())?);
+            self.tsrs_root = Some(root_path.clone());
             log::info!("[tsrs] native language server initialized");
         }
         let session = self.tsrs.as_mut().ok_or("TSRS: session not available")?;
         for (uri, doc) in &self.documents {
-            if uri.starts_with("file:") && is_typescript_language(&doc.language_id) {
+            if is_typescript_language(&doc.language_id) && decode_file_uri(uri).ok().is_some_and(|path|path.starts_with(&root_path)) {
                 if let Err(error) = session.sync(uri, &doc.language_id, &doc.text) {
                     self.tsrs = None;
                     return Err(error);
@@ -1779,64 +1622,35 @@ impl WasmHostState {
         serde_json::to_string(&response?).map_err(|e| e.to_string())
     }
 
-    fn tsserver_mut(&mut self) -> Option<&mut TsServerProcess> {
+    fn tsserver_mut(&mut self) -> Result<&mut TsServerProcess, String> {
         if self.tsserver.is_none() {
-            self.tsserver = TsServerProcess::spawn(&self.workspace_folders);
-            if self.tsserver.is_none() {
-                log::warn!("[tsserver] failed to spawn — TypeScript features unavailable");
-            }
+            let script = find_tsserver(&self.workspace_folders, self.tsserver_script.as_deref())
+                .ok_or("tsserver JavaScript runtime not found")?;
+            let node = self.tsserver_node.clone().or_else(|| std::env::var_os("SIDEX_NODE_BINARY").map(std::path::PathBuf::from))
+                .unwrap_or_else(|| std::path::PathBuf::from("node"));
+            self.tsserver = Some(TsServerProcess::start(&node, &script)?);
+            log::info!("[SideX-TS] tsserver process started");
         }
-        self.tsserver.as_mut()
+        self.tsserver.as_mut().ok_or("tsserver unavailable".into())
     }
 
-    fn ensure_file_open(&mut self, file: &str) {
-        if self.tsserver_open_files.contains(file) {
-            return;
-        }
-        let uri = if file.starts_with('/') {
-            format!("file://{file}")
-        } else {
-            file.to_string()
+    fn ensure_file_open(&mut self, file: &Path) -> Result<(), String> {
+        let key = file.to_str().ok_or("unsupported TypeScript file encoding")?.to_owned();
+        if self.tsserver_open_files.contains(&key) { return Ok(()); }
+        let document = self.documents.iter().find(|(uri, _)| decode_file_uri(uri).ok().as_deref() == Some(file)).map(|(_,doc)|doc);
+        let (content, language) = match document {
+            Some(doc) => (doc.text.clone(), doc.language_id.clone()),
+            None => (std::fs::read_to_string(file).map_err(|e|format!("tsserver document read failed: {e}"))?, String::new()),
         };
-        let (content, script_kind) = if let Some(doc) = self.documents.get(&uri) {
-            let kind = if doc.language_id.contains("react") {
-                "4"
-            } else {
-                "3"
-            };
-            (doc.text.clone(), kind)
-        } else {
-            let disk_content = std::fs::read_to_string(file).unwrap_or_default();
-            let ext = std::path::Path::new(file)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase);
-            let kind = if matches!(ext.as_deref(), Some("tsx" | "jsx")) {
-                "4"
-            } else {
-                "3"
-            };
-            (disk_content, kind)
-        };
+        let args = open_arguments(file, &content, &language, &self.workspace_folders)?;
+        self.tsserver_mut()?.notify("open", &args)?;
+        self.tsserver_open_files.insert(key);
+        Ok(())
+    }
 
-        let escaped = content
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
-            .replace('\t', "\\t");
-
-        let open_args = format!(
-            r#"{{"file":"{}","fileContent":"{}","scriptKindName":"{}"}}"#,
-            file.replace('"', "\\\""),
-            escaped,
-            script_kind
-        );
-
-        if let Some(ts) = self.tsserver_mut() {
-            ts.send_notification("open", &open_args);
-        }
-        self.tsserver_open_files.insert(file.to_string());
+    fn reset_tsserver(&mut self) {
+        self.tsserver = None;
+        self.tsserver_open_files.clear();
     }
 
     /// Handle __sidex.lsp commands. Payload format:
@@ -1978,24 +1792,37 @@ impl WasmHostState {
     }
 
     fn execute_tsserver_command(&mut self, payload: &str) -> Result<String, String> {
-        let command = extract_json_string(payload, "command")
-            .ok_or_else(|| "tsserver: missing command field".to_string())?;
-        let arguments = extract_json_object(payload, "arguments")
-            .ok_or_else(|| "tsserver: missing arguments field".to_string())?;
-        let file = extract_json_string(&arguments, "file")
-            .ok_or_else(|| "tsserver: missing arguments.file".to_string())?;
-
-        self.ensure_file_open(&file);
-
-        let ts = self
-            .tsserver_mut()
-            .ok_or_else(|| "tsserver not available".to_string())?;
-
-        let response = ts
-            .request_sync(&command, &arguments)
-            .ok_or_else(|| format!("tsserver: no response for {command}"))?;
-
-        Ok(response)
+        let (command, arguments, file) = parse_request(payload)?;
+        self.ensure_file_open(&file)?;
+        // Other open models can contain unsaved exports. Open each in tsserver
+        // once so cross-file queries see editor content instead of stale disk.
+        let pending: Vec<_> = self.documents.iter()
+            .filter(|(_, doc)| sidex_lsp::tsrs::is_typescript_language(&doc.language_id))
+            .filter_map(|(uri, _)| decode_file_uri(uri).ok())
+            .filter(|p| !self.tsserver_open_files.contains(p.to_string_lossy().as_ref()))
+            .collect();
+        for path in pending {
+            if let Err(error) = self.ensure_file_open(&path) {
+                self.reset_tsserver();
+                return Err(error);
+            }
+        }
+        let result = self.tsserver_mut()?.request(&command, &arguments);
+        match result {
+            Ok(response) => {
+                if matches!(command.as_str(), "definition" | "references" | "definitionAndBoundSpan") {
+                    let body = &response["body"];
+                    let count = body.as_array().or_else(||body["refs"].as_array()).or_else(||body["definitions"].as_array()).map_or(0, Vec::len);
+                    log::info!("[SideX-TS] {command} success={} locations={count}", response["success"]);
+                }
+                serde_json::to_string(&response).map_err(|e|e.to_string())
+            }
+            Err(error) => {
+                log::warn!("[SideX-TS] tsserver {command} failed: {error}");
+                self.reset_tsserver();
+                Err(error)
+            }
+        }
     }
 }
 
@@ -2119,6 +1946,10 @@ struct WasmRuntimeState {
     extensions: HashMap<String, LoadedWasmExtension>,
     shared_documents: HashMap<String, DocumentData>,
     shared_workspace_folders: Vec<String>,
+    tsserver_node: Option<std::path::PathBuf>,
+    tsserver_script: Option<std::path::PathBuf>,
+    tsrs_binary: Option<std::path::PathBuf>,
+    ts_backend: &'static str,
 }
 
 impl WasmExtensionRuntime {
@@ -2143,6 +1974,10 @@ impl WasmExtensionRuntime {
                 extensions: HashMap::new(),
                 shared_documents: HashMap::new(),
                 shared_workspace_folders: Vec::new(),
+                tsserver_node: None,
+                tsserver_script: None,
+                tsrs_binary: None,
+                ts_backend: "tsserver",
             }),
         })
     }
@@ -2182,6 +2017,10 @@ impl WasmExtensionRuntime {
             host_state
                 .workspace_folders
                 .clone_from(&guard.shared_workspace_folders);
+            host_state.tsserver_node.clone_from(&guard.tsserver_node);
+            host_state.tsserver_script.clone_from(&guard.tsserver_script);
+            host_state.tsrs_binary.clone_from(&guard.tsrs_binary);
+            host_state.ts_backend = guard.ts_backend;
         }
 
         let bindings = SidexExtension::instantiate(&mut store, &component, &guard.linker)
@@ -2205,6 +2044,29 @@ impl WasmExtensionRuntime {
         );
 
         Ok(())
+    }
+
+    pub fn configure_typescript(&self, node: Option<std::path::PathBuf>, script: Option<std::path::PathBuf>, backend: &'static str, native_binary: Option<std::path::PathBuf>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.tsserver_node = node.clone();
+            guard.tsserver_script = script.clone();
+            guard.tsrs_binary = native_binary.clone();
+            guard.ts_backend = backend;
+            for ext in guard.extensions.values_mut() {
+                let state = ext.store.data_mut();
+                if state.tsserver_node != node || state.tsserver_script != script {
+                    state.reset_tsserver();
+                    state.tsserver_node.clone_from(&node);
+                    state.tsserver_script.clone_from(&script);
+                }
+                if state.ts_backend != backend || state.tsrs_binary != native_binary {
+                    state.tsrs = None;
+                    state.tsrs_root = None;
+                    state.ts_backend = backend;
+                    state.tsrs_binary.clone_from(&native_binary);
+                }
+            }
+        }
     }
 
     pub fn unload_extension(&self, id: &str) -> Result<(), String> {
@@ -2240,10 +2102,10 @@ impl WasmExtensionRuntime {
                     version,
                 },
             );
-            let file = uri.strip_prefix("file://").unwrap_or(uri);
+            let file = decode_file_uri(uri).ok();
             for ext in guard.extensions.values_mut() {
                 let state = ext.store.data_mut();
-                state.documents.insert(
+                let previous = state.documents.insert(
                     uri.to_string(),
                     DocumentData {
                         text: text.to_string(),
@@ -2251,8 +2113,21 @@ impl WasmExtensionRuntime {
                         version,
                     },
                 );
-                if state.tsserver_open_files.remove(file) {
-                    state.ensure_file_open(file);
+                if let Some(file) = &file {
+                    let key = file.to_string_lossy();
+                    if state.tsserver_open_files.contains(key.as_ref()) {
+                        let changes = previous.as_ref().ok_or("missing previous tsserver document".to_string())
+                            .and_then(|doc| change_arguments(file, &doc.text, text));
+                        let updated = changes.and_then(|changes| {
+                            let server = state.tsserver.as_mut().ok_or("missing tsserver process".to_string())?;
+                            for change in changes { server.notify("change", &change)?; }
+                            Ok(())
+                        });
+                        if let Err(error) = updated {
+                            log::warn!("[SideX-TS] incremental document sync failed: {error}");
+                            state.reset_tsserver();
+                        }
+                    }
                 }
             }
         }
@@ -2271,10 +2146,12 @@ impl WasmExtensionRuntime {
                         state.tsrs = None;
                     }
                 }
-                let file = uri.strip_prefix("file://").unwrap_or(uri);
-                if state.tsserver_open_files.remove(file) {
-                    if let Some(server) = state.tsserver.as_mut() {
-                        server.send_notification("close", &serde_json::json!({"file":file}).to_string());
+                if let Ok(file) = decode_file_uri(uri) {
+                    let key = file.to_string_lossy();
+                    if state.tsserver_open_files.remove(key.as_ref()) {
+                        if let Some(server) = state.tsserver.as_mut() {
+                            if server.notify("close", &serde_json::json!({"file":file})).is_err() { state.reset_tsserver(); }
+                        }
                     }
                 }
             }
@@ -2288,6 +2165,7 @@ impl WasmExtensionRuntime {
                 let state = ext.store.data_mut();
                 if state.workspace_folders != folders {
                     state.tsrs = None;
+                    state.reset_tsserver();
                 }
                 state.workspace_folders = folders.to_vec();
             }
@@ -2783,10 +2661,8 @@ pub async fn wasm_typescript_diagnostics(
     version: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    if std::env::var("SIDEX_TS_BACKEND").as_deref() != Ok("tsrs") {
-        return Ok(vec![]);
-    }
     let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    if guard.ts_backend == "tsserver" { return Ok(vec![]); }
     let ext = guard.extensions.get_mut("sidex.typescript-language").ok_or("TypeScript WASM extension is not loaded")?;
     if !ext.store.data().documents.get(&uri).is_some_and(|d| d.version == version) {
         return Err("TSRS: stale diagnostic document version".into());

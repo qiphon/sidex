@@ -1,8 +1,19 @@
 //! Native TypeScript language service (Oxc TSRS) using the standard LSP.
 
-use crate::stdio_process::StdioProcess;
+use crate::{document_sync::compute_incremental_changes, stdio_process::StdioProcess};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+
+/// Prefer native TSRS only when the binary and WASM component are present.
+/// Auto retains the established tsserver fallback on native request errors.
+pub fn select_backend(preference: Option<&str>, native_available: bool, wasm_available: bool) -> &'static str {
+    if !native_available || !wasm_available { return "tsserver"; }
+    match preference {
+        Some("tsserver" | "legacy") => "tsserver",
+        Some("tsrs") => "tsrs",
+        _ => "auto",
+    }
+}
 
 pub struct TsrsSession {
     client: StdioProcess,
@@ -36,7 +47,14 @@ impl TsrsSession {
                 self.close(uri)?;
             } else {
                 let version = version.checked_add(1).ok_or("document version overflow")?;
-                self.client.notify("textDocument/didChange", json!({"textDocument":{"uri":uri,"version":version},"contentChanges":[{"text":text}]}))?;
+                let sync = self.client.capabilities().get("textDocumentSync");
+                let incremental = sync.and_then(|v| v.as_u64().or_else(|| v.get("change").and_then(Value::as_u64))) == Some(2);
+                let changes = if incremental {
+                    serde_json::to_value(compute_incremental_changes(old_text, text)).map_err(|e| e.to_string())?
+                } else {
+                    json!([{ "text": text }])
+                };
+                self.client.notify("textDocument/didChange", json!({"textDocument":{"uri":uri,"version":version},"contentChanges":changes}))?;
                 self.documents
                     .insert(uri.into(), (language.into(), text.into(), version));
                 return Ok(());

@@ -91,27 +91,38 @@ export class GeneralSection implements SettingsSection {
 
 		const editorRow = this._createRow(card, 'Editor Settings', 'Customize editor appearance and behavior');
 		this._addButton(editorRow, 'Open', () => {
-			window.dispatchEvent(new CustomEvent('sidex-native-menu', { detail: 'settings' }));
+			this._runPreference('sidex.preferences.openEditor');
 		});
 
 		const kbRow = this._createRow(card, 'Keyboard Shortcuts', 'Customize keybindings');
 		this._addButton(kbRow, 'Open', () => {
-			window.dispatchEvent(new CustomEvent('sidex-native-menu', { detail: 'keybindings' }));
+			this._runPreference('sidex.preferences.openKeybindings');
 		});
 
 		const importRow = this._createRow(card, 'Import Settings from VS Code', 'Import your existing configuration');
 		this._addButton(importRow, 'Import', () => {
-			this._showToast('Coming soon — VS Code settings import is not yet available.');
+			this._runPreference('sidex.preferences.importSettings');
 		});
 
 		const resetRow = this._createRow(card, 'Reset Don\'t Ask Again Dialogs', 'Show previously dismissed dialogs');
 		this._addButton(resetRow, 'Show', () => {
-			if (this._invoke) {
-				this._invoke('settings_update', { key: 'sidex.general.dismissedDialogs', value: JSON.stringify({}), scope: 'user' }).then(() => {
-					this._showToast('All dialogs have been reset.');
-				}).catch(() => {});
-			}
+			this._runPreference('sidex.preferences.resetDialogs');
 		});
+	}
+
+	private _preferencePending = false;
+	private async _runPreference(id: string): Promise<void> {
+		if (this._preferencePending) { return; }
+		this._preferencePending = true;
+		try {
+			const service = (globalThis as any).__sidex_commandService;
+			if (!service) { throw new Error('Workbench command service unavailable'); }
+			await service.executeCommand(id);
+		} catch (error) {
+			this._showToast(error instanceof Error ? error.message : 'Preference action failed');
+		} finally {
+			this._preferencePending = false;
+		}
 	}
 
 	private _renderLayout(container: HTMLElement): void {

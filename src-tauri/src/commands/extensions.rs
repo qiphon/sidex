@@ -66,19 +66,22 @@ fn to_installed(
 
 #[tauri::command]
 pub async fn install_extension(vsix_path: String) -> Result<InstalledExtension, String> {
-    let vsix = Path::new(&vsix_path);
-    if !vsix.exists() {
-        return Err(format!("VSIX not found: {vsix_path}"));
-    }
-
-    let target_dir = user_extensions_dir();
-    let installed =
-        crate_install_from_vsix(vsix, &target_dir).map_err(|e| format!("install: {e:#}"))?;
-    let safe_id = sanitize_ext_id(&installed.canonical_id()).map_err(|e| format!("{e:#}"))?;
-    let ext_dir = target_dir.join(&safe_id);
-
-    log::info!("installed extension {safe_id} to {}", ext_dir.display());
-    Ok(to_installed(&installed, &ext_dir))
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        let vsix = Path::new(&vsix_path);
+        if !vsix.is_file() {
+            return Err("VSIX file not found".to_string());
+        }
+        let target_dir = user_extensions_dir();
+        let installed = crate_install_from_vsix(vsix, &target_dir).map_err(|e| {
+            log::warn!("[SideX-VSIX] install failed duration_ms={}", started.elapsed().as_millis());
+            format!("install: {e:#}")
+        })?;
+        let safe_id = sanitize_ext_id(&installed.canonical_id()).map_err(|e| format!("{e:#}"))?;
+        let ext_dir = target_dir.join(&safe_id);
+        log::info!("[SideX-VSIX] installed {safe_id} version={} duration_ms={}", installed.version, started.elapsed().as_millis());
+        Ok(to_installed(&installed, &ext_dir))
+    }).await.map_err(|e| format!("install task: {e}"))?
 }
 
 #[tauri::command]

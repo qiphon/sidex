@@ -41,9 +41,13 @@ function main() {
   const required = [
     { label: 'Built-in extensions', path: path.join(distDir, 'extensions'), kind: 'dir' },
     { label: 'Built-in extensions meta', path: path.join(distDir, 'extensions-meta.json'), kind: 'file' },
+    { label: 'Oniguruma WASM', path: path.join(distDir, 'onig.wasm'), kind: 'file' },
     { label: 'Extension host resources', path: path.join(root, 'src-tauri', 'extension-host'), kind: 'dir' },
     { label: 'Extension host server', path: path.join(root, 'src-tauri', 'extension-host', 'server.cjs'), kind: 'file' },
     { label: 'Extension host runtime', path: path.join(root, 'src-tauri', 'extension-host', 'host.cjs'), kind: 'file' },
+    { label: 'TypeScript server runtime', path: path.join(root, 'src-tauri', 'extension-host', 'typescript', 'lib', 'tsserver.js'), kind: 'file' },
+    { label: 'TypeScript compiler runtime', path: path.join(root, 'src-tauri', 'extension-host', 'typescript', 'lib', 'typescript.js'), kind: 'file' },
+    { label: 'TypeScript standard library', path: path.join(root, 'src-tauri', 'extension-host', 'typescript', 'lib', 'lib.d.ts'), kind: 'file' },
   ];
 
   const missing = [];
@@ -53,6 +57,17 @@ function main() {
     } catch (e) {
       missing.push(e.message);
     }
+  }
+
+  try {
+    const descriptors = JSON.parse(fs.readFileSync(path.join(distDir, 'extensions-meta.json'), 'utf8'));
+    for (const language of ['typescript', 'typescriptreact', 'javascript', 'javascriptreact']) {
+      const grammar = descriptors.flatMap(d => (d.packageJSON.contributes?.grammars ?? []).map(g => ({ ...g, extensionPath: d.extensionPath }))).find(g => g.language === language);
+      if (!grammar) throw new Error(`missing grammar for ${language}`);
+      requirePath(`${language} grammar`, path.join(distDir, 'extensions', grammar.extensionPath, grammar.path), 'file');
+    }
+  } catch (e) {
+    missing.push(e.message);
   }
 
   if (missing.length > 0) {

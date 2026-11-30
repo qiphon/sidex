@@ -19,10 +19,12 @@ import { registerAction2, Action2, MenuId } from '../../../../platform/actions/c
 import { KeyMod, KeyCode } from '../../../../base/common/keyCodes.js';
 import { KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
 import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
+import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
 import { IStatusbarService, StatusbarAlignment } from '../../../services/statusbar/browser/statusbar.js';
 import { SidexChatViewPane } from './sidexChatView.js';
 import './sidexChatService.js';
+import './settings/preferencesActions.js';
 
 export const SIDEX_CHAT_CONTAINER_ID = 'workbench.view.sidexChat';
 export const SIDEX_CHAT_VIEW_ID = 'workbench.view.sidexChat.main';
@@ -41,6 +43,31 @@ registerAction2(class extends Action2 {
 		SidexSettingsPanel.getInstance().show('backup');
 	}
 });
+
+if ((globalThis as any).__SIDEX_TAURI__ && !navigator.platform.startsWith('Win')) {
+	registerAction2(class extends Action2 {
+		constructor() { super({ id: 'sidex.shell.install', title: nls.localize2('sidex.shell.install', "Shell Command: Install 'sidex'"), f1: true, menu: { id: MenuId.GlobalActivity, group: '2_configuration', order: 7 } }); }
+		async run(accessor: ServicesAccessor): Promise<void> {
+			const notifications = accessor.get(INotificationService);
+			try {
+				const { invoke } = await import('@tauri-apps/api/core');
+				const path = await invoke<string>('install_shell_command');
+				notifications.info(`Installed ${path}. Ensure ~/.local/bin is on your shell PATH.`);
+			} catch (error) { notifications.error(String(error)); }
+		}
+	});
+	registerAction2(class extends Action2 {
+		constructor() { super({ id: 'sidex.shell.uninstall', title: nls.localize2('sidex.shell.uninstall', "Shell Command: Uninstall 'sidex'"), f1: true }); }
+		async run(accessor: ServicesAccessor): Promise<void> {
+			const notifications = accessor.get(INotificationService);
+			try {
+				const { invoke } = await import('@tauri-apps/api/core');
+				const removed = await invoke<boolean>('uninstall_shell_command');
+				notifications.info(removed ? 'SideX shell command removed.' : 'SideX shell command was not installed.');
+			} catch (error) { notifications.error(String(error)); }
+		}
+	});
+}
 
 const sidexChatIcon = registerIcon('sidex-chat-icon', Codicon.commentDiscussion, nls.localize('sidexChatIcon', 'Sidex icon'));
 

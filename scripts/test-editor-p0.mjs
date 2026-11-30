@@ -1,0 +1,21 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const temp = mkdtempSync(join(tmpdir(), 'sidex-editor-tests-'));
+function run(command, args) {
+  const result = spawnSync(command, args, { stdio: 'inherit' });
+  if (result.error || result.status !== 0) throw new Error(`${command} failed: ${result.error ?? result.status}`);
+}
+try {
+  run(process.execPath, ['--test', 'tests/highlighting/grammar.test.mjs', 'tests/highlighting/package.test.mjs', 'tests/cli/entry.test.mjs', 'tests/vsix/entry.test.mjs']);
+  for (const name of ['parser', 'install']) {
+    const output = join(temp, `${name}${process.platform === 'win32' ? '.exe' : ''}`);
+    run('rustc', ['--edition', '2021', '--test', `tests/cli/${name}.rs`, '-o', output]);
+    run(output, []);
+  }
+  run('cargo', ['test', '-p', 'sidex-extensions', '--test', 'local_vsix', '--locked']);
+} finally {
+  rmSync(temp, { recursive: true, force: true });
+}

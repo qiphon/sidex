@@ -1,4 +1,5 @@
 mod app_dirs;
+pub mod cli;
 mod commands;
 mod server;
 
@@ -714,6 +715,9 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            cli::take_cli_launch,
+            cli::install_shell_command,
+            cli::uninstall_shell_command,
             // AI Agent
             commands::agent::agent_execute_tool,
             // Local account, providers, and the local agent server
@@ -838,6 +842,7 @@ pub fn run() {
             // Layered settings
             commands::settings_get,
             commands::backup::backup_status,
+            commands::backup::backup_coverage,
             commands::backup::backup_begin_auth,
             commands::backup::backup_open_auth,
             commands::backup::backup_poll_auth,

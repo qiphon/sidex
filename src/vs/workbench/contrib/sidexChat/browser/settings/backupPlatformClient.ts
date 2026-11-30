@@ -15,7 +15,12 @@ function pick(value: unknown, keys: readonly string[]): Fields {
 }
 export class BackupPlatformClient {
 	constructor(private readonly invoke: BackupInvoke) {}
-	async status() { return pick(await this.invoke('backup_status'), ['linked', 'enabled', 'state', 'lastSuccessMs', 'accountLabel', 'errorCode']); }
+	async status() { return pick(await this.invoke('backup_status'), ['linked', 'enabled', 'state', 'lastSuccessMs', 'accountLabel', 'errorCode', 'cloudAvailable', 'schemaVersion']); }
+	async coverage() {
+		const result = await this.invoke('backup_coverage') as { schemaVersion?: unknown; categories?: unknown[] };
+		if (result.schemaVersion !== 2) { throw new Error('Unsupported backup schema'); }
+		return { schemaVersion: 2, categories: Array.isArray(result.categories) ? result.categories.map(v => pick(v, ['id', 'count', 'bytes', 'excluded'])) : [] };
+	}
 	async beginAuth() { return pick(await this.invoke('backup_begin_auth'), ['authorizationUrl', 'attemptId']); }
 	async pollAuth(attemptId: string) { return pick(await this.invoke('backup_poll_auth', { attemptId }), ['linked', 'accountLabel', 'state']); }
 	async setEnabled(enabled: boolean) { await this.invoke('backup_set_enabled', { enabled }); }
@@ -26,7 +31,7 @@ export class BackupPlatformClient {
 		const result = await this.invoke('backup_list', { cursor }) as { items?: unknown[]; cursor?: string };
 		return { items: (result.items ?? []).map(v => pick(v, ['snapshotId', 'size', 'createdAtMs'])), cursor: typeof result.cursor === 'string' ? result.cursor : undefined };
 	}
-	async previewRestore(snapshotId: string) { return pick(await this.invoke('backup_preview_restore', { snapshotId }), ['restoreId', 'summary']); }
+	async previewRestore(snapshotId: string, categories?: string[]) { return pick(await this.invoke('backup_preview_restore', categories ? { snapshotId, categories } : { snapshotId }), ['restoreId', 'summary', 'reviewRequired']); }
 	async confirmRestore(restoreId: string) { await this.invoke('backup_confirm_restore', { restoreId }); }
 	async disconnect() { await this.invoke('backup_disconnect'); }
 }

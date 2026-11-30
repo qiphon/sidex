@@ -45,6 +45,7 @@ import { Registry } from '../../../../platform/registry/common/platform.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
 import { IUserDataProfilesService } from '../../../../platform/userDataProfile/common/userDataProfile.js';
+import { IUserDataProfileService } from '../../../services/userDataProfile/common/userDataProfile.js';
 import { EditorPaneDescriptor, IEditorPaneRegistry } from '../../../browser/editor.js';
 import { Extensions as ConfigurationMigrationExtensions, IConfigurationMigrationRegistry } from '../../../common/configuration.js';
 import { ResourceContextKey, WorkbenchStateContext } from '../../../common/contextkeys.js';
@@ -847,16 +848,24 @@ class ExtensionsContributions extends Disposable implements IWorkbenchContributi
 			category: ExtensionsLocalizedLabel,
 			menu: [{
 				id: MenuId.CommandPalette,
-				when: ContextKeyExpr.or(CONTEXT_HAS_LOCAL_SERVER, CONTEXT_HAS_REMOTE_SERVER)
+				when: (globalThis as any).__SIDEX_TAURI__ ? ContextKeyExpr.true() : ContextKeyExpr.or(CONTEXT_HAS_LOCAL_SERVER, CONTEXT_HAS_REMOTE_SERVER)
 			}, {
 				id: MenuId.ViewContainerTitle,
-				when: ContextKeyExpr.and(ContextKeyExpr.equals('viewContainer', VIEWLET_ID), ContextKeyExpr.or(CONTEXT_HAS_LOCAL_SERVER, CONTEXT_HAS_REMOTE_SERVER)),
+				when: ContextKeyExpr.and(ContextKeyExpr.equals('viewContainer', VIEWLET_ID), (globalThis as any).__SIDEX_TAURI__ ? ContextKeyExpr.true() : ContextKeyExpr.or(CONTEXT_HAS_LOCAL_SERVER, CONTEXT_HAS_REMOTE_SERVER)),
 				group: '3_install',
 				order: 1
 			}],
 			run: async (accessor: ServicesAccessor) => {
 				const fileDialogService = accessor.get(IFileDialogService);
 				const commandService = accessor.get(ICommandService);
+				if ((globalThis as any).__SIDEX_TAURI__) {
+					const { open } = await import('@tauri-apps/plugin-dialog');
+					const selected = await open({ multiple: true, directory: false, filters: [{ name: 'VSIX Extensions', extensions: ['vsix'] }] });
+					if (selected) {
+						await commandService.executeCommand(INSTALL_EXTENSION_FROM_VSIX_COMMAND_ID, (Array.isArray(selected) ? selected : [selected]).map(p => URI.file(p)));
+					}
+					return;
+				}
 				const vsixPaths = await fileDialogService.showOpenDialog({
 					title: localize('installFromVSIX', "Install from VSIX"),
 					filters: [{ name: 'VSIX Extensions', extensions: ['vsix'] }],
@@ -876,7 +885,7 @@ class ExtensionsContributions extends Disposable implements IWorkbenchContributi
 			menu: [{
 				id: MenuId.ExplorerContext,
 				group: 'extensions',
-				when: ContextKeyExpr.and(ResourceContextKey.Extension.isEqualTo('.vsix'), ContextKeyExpr.or(CONTEXT_HAS_LOCAL_SERVER, CONTEXT_HAS_REMOTE_SERVER)),
+				when: ContextKeyExpr.and(ResourceContextKey.Extension.isEqualTo('.vsix'), (globalThis as any).__SIDEX_TAURI__ ? ContextKeyExpr.true() : ContextKeyExpr.or(CONTEXT_HAS_LOCAL_SERVER, CONTEXT_HAS_REMOTE_SERVER)),
 			}],
 			run: async (accessor: ServicesAccessor, resources: URI[] | URI) => {
 				const extensionsWorkbenchService = accessor.get(IExtensionsWorkbenchService);
@@ -884,6 +893,19 @@ class ExtensionsContributions extends Disposable implements IWorkbenchContributi
 				const notificationService = accessor.get(INotificationService);
 
 				const vsixs = Array.isArray(resources) ? resources : [resources];
+				if ((globalThis as any).__SIDEX_TAURI__ && vsixs.every(vsix => vsix.scheme === 'file')) {
+					const server = accessor.get(IExtensionManagementServerService).webExtensionManagementServer;
+					const profile = accessor.get(IUserDataProfileService).currentProfile.extensionsResource;
+					if (!server) { throw new Error('SideX extension management service unavailable'); }
+					const { invoke } = await import('@tauri-apps/api/core');
+					for (const vsix of vsixs) {
+						const installed = await invoke<{ id: string; path: string }>('install_extension', { vsixPath: vsix.fsPath });
+						await server.extensionManagementService.installFromLocation(URI.file(installed.path), profile);
+					}
+					await extensionsWorkbenchService.queryLocal();
+					notificationService.prompt(Severity.Info, 'Installed local extension(s). Reload SideX to activate all contributions.', [{ label: 'Reload Now', run: () => hostService.reload() }]);
+					return;
+				}
 				const result = await Promise.allSettled(vsixs.map(async (vsix) => await extensionsWorkbenchService.install(vsix, { installGivenVersion: true })));
 				let error: Error | undefined, requireReload = false, requireRestart = false;
 				for (const r of result) {

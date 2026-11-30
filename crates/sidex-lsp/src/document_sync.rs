@@ -59,19 +59,27 @@ pub fn compute_incremental_changes(old: &str, new: &str) -> Vec<ChangeEvent> {
     let old_bytes = old.as_bytes();
     let new_bytes = new.as_bytes();
 
-    let common_prefix = old_bytes
+    let mut common_prefix = old_bytes
         .iter()
         .zip(new_bytes.iter())
         .take_while(|(a, b)| a == b)
         .count();
+    // A shared byte prefix can end inside a multibyte UTF-8 character.
+    // LSP ranges also cannot describe a position between CR and LF.
+    while common_prefix > 0 && (!valid_position_boundary(old, common_prefix) || !valid_position_boundary(new, common_prefix)) {
+        common_prefix -= 1;
+    }
 
     let old_suffix_start = old_bytes.len();
     let new_suffix_start = new_bytes.len();
     let max_suffix = (old_suffix_start - common_prefix).min(new_suffix_start - common_prefix);
 
-    let common_suffix = (0..max_suffix)
+    let mut common_suffix = (0..max_suffix)
         .take_while(|&i| old_bytes[old_suffix_start - 1 - i] == new_bytes[new_suffix_start - 1 - i])
         .count();
+    while common_suffix > 0 && (!valid_position_boundary(old, old_suffix_start - common_suffix) || !valid_position_boundary(new, new_suffix_start - common_suffix)) {
+        common_suffix -= 1;
+    }
 
     let start_offset = common_prefix;
     let old_end_offset = old_suffix_start - common_suffix;
@@ -91,12 +99,17 @@ pub fn compute_incremental_changes(old: &str, new: &str) -> Vec<ChangeEvent> {
     }]
 }
 
+fn valid_position_boundary(text: &str, offset: usize) -> bool {
+    text.is_char_boundary(offset) && !(offset > 0 && text.as_bytes().get(offset - 1) == Some(&b'\r') && text.as_bytes().get(offset) == Some(&b'\n'))
+}
+
 /// Converts a byte offset in a string to an `lsp_types::Position`.
 fn offset_to_position(text: &str, offset: usize) -> lsp_types::Position {
     let slice = &text[..offset.min(text.len())];
     let line = slice.matches('\n').count();
     let last_newline = slice.rfind('\n').map_or(0, |i| i + 1);
-    let character = slice[last_newline..].chars().count();
+    // LSP defaults to UTF-16 code units, not Unicode scalar values.
+    let character = slice[last_newline..].encode_utf16().count();
     #[allow(clippy::cast_possible_truncation)]
     lsp_types::Position {
         line: line as u32,

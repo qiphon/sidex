@@ -1,0 +1,75 @@
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Target {
+    pub path: PathBuf,
+    pub is_directory: bool,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    Start,
+    Help,
+    Version,
+    Open(Target),
+}
+
+pub fn parse<I, S>(args: I, cwd: &Path) -> Result<Action, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    let (path, line, column) = match args.as_slice() {
+        [] => return Ok(Action::Start),
+        [flag] if flag == "--help" || flag == "-h" => return Ok(Action::Help),
+        [flag] if flag == "--version" || flag == "-v" => return Ok(Action::Version),
+        [path] if !path.starts_with('-') => (path.as_str(), None, None),
+        [flag, path] if flag == "--" => (path.as_str(), None, None),
+        [flag, spec] if flag == "-g" || flag == "--goto" => {
+            let (prefix, last) = spec.rsplit_once(':').ok_or("expected FILE:LINE[:COLUMN]")?;
+            let parse_number = |s: &str| {
+                s.parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("line and column must be positive integers")
+            };
+            if let Some((file, candidate)) = prefix.rsplit_once(':') {
+                if let Ok(line) = parse_number(candidate) {
+                    (file, Some(line), Some(parse_number(last)?))
+                } else {
+                    (prefix, Some(parse_number(last)?), Some(1))
+                }
+            } else {
+                (prefix, Some(parse_number(last)?), Some(1))
+            }
+        }
+        _ => return Err("unsupported arguments; see --help".into()),
+    };
+    if path.is_empty() {
+        return Err("empty path".into());
+    }
+    // Windows canonicalize can return a verbatim path, which is not a file URI.
+    #[cfg(windows)]
+    let path = std::path::absolute(cwd.join(path)).map_err(|e| format!("cannot open path: {e}"))?;
+    #[cfg(not(windows))]
+    let path = cwd
+        .join(path)
+        .canonicalize()
+        .map_err(|e| format!("cannot open path: {e}"))?;
+    let is_directory = path.is_dir();
+    if !is_directory && !path.is_file() {
+        return Err("not a file or directory".into());
+    }
+    if is_directory && line.is_some() {
+        return Err("--goto requires a file".into());
+    }
+    Ok(Action::Open(Target {
+        path,
+        is_directory,
+        line,
+        column,
+    }))
+}

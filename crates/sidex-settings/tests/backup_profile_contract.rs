@@ -18,7 +18,7 @@ fn explicit_display_name_and_portable_preferences_are_collected_from_user_layer(
     let snap=runtime.portable_snapshot().unwrap();
     assert_eq!(snap["profile"]["name"],"Alice");
     assert_eq!(snap["settings"],json!({"editor.tabSize":4,"editor.wordWrap":"on","editor.formatOnSave":true}));
-    assert_eq!(snap["keybindings"],json!([{"key":"ctrl+s","command":"workbench.action.files.save"}]));
+    assert_eq!(snap["keybindings"],json!([{"key":"ctrl+s","command":"workbench.action.files.save"},{"key":"ctrl+k","command":"editor.action.formatDocument","when":"editorTextFocus"}]));
     let saved=std::fs::read_to_string(root.join("UserData/User/settings.json")).unwrap();
     assert!(saved.contains("private"));
     assert!(runtime.set_profile_name(&"x".repeat(257)).is_err());

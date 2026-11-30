@@ -466,12 +466,12 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			const result = await wasmNativeProvider<T>(command, { uri: model.uri.toString(), languageId: model.getLanguageId(), version, ...params });
 			return !model.isDisposed() && version === model.getVersionId() && !token.isCancellationRequested ? result : null;
 		} catch (error) {
-			this.logService.debug(`[TSRS] ${command}: ${String(error)}`);
+			this.logService.debug(`[SideX-TS] ${command}: ${String(error)}`);
 			return null;
 		}
 	}
 
-	private _registerNativeTsProviders(): void {
+	private _registerTsNavigationProviders(): void {
 		const selector: LanguageSelector = ['typescript', 'typescriptreact', 'javascript', 'javascriptreact'].map(language => ({ language, scheme: 'file' }));
 		const positionParams = (position: Position) => ({ line: position.lineNumber - 1, character: position.column - 1 });
 		const locations = async (command: string, model: ITextModel, position: Position, token: _CancellationToken) => {
@@ -488,6 +488,12 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			this.languageFeatures.declarationProvider.register(selector, {
 				provideDeclaration: (model, position, token) => locations('wasm_provide_declaration_all', model, position, token),
 			}),
+		);
+	}
+	private _registerNativeTsProviders(): void {
+		const selector: LanguageSelector = ['typescript', 'typescriptreact', 'javascript', 'javascriptreact'].map(language => ({ language, scheme: 'file' }));
+		const positionParams = (position: Position) => ({ line: position.lineNumber - 1, character: position.column - 1 });
+		this._wasmProviderRegistrations.push(
 			this.languageFeatures.renameProvider.register(selector, {
 				provideRenameEdits: async (model, position, newName, token) => {
 					const versions = new Map(this.modelService.getModels().map(m => [m.uri.toString(), m.getVersionId()]));
@@ -744,6 +750,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		);
 
 		this.logService.info(`[ExtHost] WASM providers registered for: ${(wasmLanguages as string[]).join(', ')}`);
+		this._registerTsNavigationProviders();
 		if (this._nativeTsEnabled) {
 			this._registerNativeTsProviders();
 		}

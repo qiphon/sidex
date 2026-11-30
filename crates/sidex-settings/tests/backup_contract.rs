@@ -2,31 +2,6 @@ use serde_json::json;
 use sidex_settings::backup::{snapshot::*, baidu::*, scheduler::*};
 
 #[test]
-fn snapshot_allowlist_and_restore() {
-    let raw = json!({"profile":{"name":"Alice","email":"private@example.com","token":"secret"},"settings":{"editor.fontSize":14,"editor.tabSize":2,"workbench.colorTheme":"Dark","unknown":"secret","apiKey":"secret"},"workspaces":["/private"]});
-    let snap = build_snapshot(&raw, &BackupPolicy::default()).unwrap();
-    assert_eq!(snap, json!({"schema_version":1,"profile":{"name":"Alice"},"settings":{"editor.fontSize":14,"editor.tabSize":2,"workbench.colorTheme":"Dark"},"keybindings":[],"extensions":[]}));
-    let restored = merge_restore(&json!({"settings":{"apiKey":"local","editor.fontSize":10},"workspaces":["local"]}), &snap, &BackupPolicy::default()).unwrap();
-    assert_eq!(restored["settings"]["apiKey"], "local");
-    assert_eq!(restored["settings"]["editor.fontSize"], 14);
-    assert_eq!(restored["workspaces"], json!(["local"]));
-}
-
-#[test]
-fn encryption_roundtrip_and_tamper() {
-    let s = build_snapshot(&json!({"settings":{"editor.fontSize":12}}), &BackupPolicy::default()).unwrap();
-    let a = encrypt_snapshot(&s, "long passphrase").unwrap();
-    let b = encrypt_snapshot(&s, "long passphrase").unwrap();
-    assert_ne!(a,b);
-    assert_eq!(decrypt_snapshot(&a,"long passphrase").unwrap(),s);
-    assert!(decrypt_snapshot(&a,"wrong passphrase").is_err());
-    let mut corrupt = a.clone();
-    *corrupt.last_mut().unwrap() ^= 1;
-    assert!(decrypt_snapshot(&corrupt,"long passphrase").is_err());
-    assert!(decrypt_snapshot(&a[..10],"long passphrase").is_err());
-}
-
-#[test]
 fn canonical_digest_and_schema() {
     assert_eq!(snapshot_digest(&json!({"a":1,"b":2})).unwrap(),snapshot_digest(&json!({"b":2,"a":1})).unwrap());
     assert!(merge_restore(&json!({}), &json!({"schema_version":2}), &BackupPolicy::default()).is_err());
@@ -36,7 +11,7 @@ fn canonical_digest_and_schema() {
 fn upload_plan_chunks_and_path() {
     let bytes = vec![7; 4*1024*1024+1];
     let plan = plan_upload("SideX","set1","snap1",&bytes).unwrap();
-    assert_eq!(plan.path,"/apps/SideX/SideX-backups/v1/set1/snap1.sidexbackup");
+    assert_eq!(plan.path,"/apps/SideX/SideX-backups/v2/set1/snap1.sidexbackup");
     assert_eq!(plan.parts.len(),2);
     assert_eq!(plan.parts[1].length,1);
     assert_eq!(plan.missing_parts(&[1]).unwrap(),vec![1]);

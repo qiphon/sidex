@@ -59,6 +59,7 @@ pub mod signature_help;
 pub mod stdio_process;
 pub mod transport;
 pub mod tsrs;
+pub mod tsserver;
 pub mod type_hierarchy;
 pub mod workspace_edit;
 

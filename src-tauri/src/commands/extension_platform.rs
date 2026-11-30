@@ -652,9 +652,26 @@ pub fn scan_extensions(app: &AppHandle, paths: &[PathBuf]) -> Vec<ExtensionManif
 /// The WASM implementations provide basic static completions while the Node
 /// extensions talk to real language servers (tsserver, css-languageservice, etc.).
 /// Once the WASM extensions reach feature parity, re-enable suppression.
+fn resolve_native_tsrs() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("SIDEX_TSRS_BINARY") {
+        let path = PathBuf::from(path);
+        return (path.is_absolute() && path.is_file()).then_some(path);
+    }
+    which::which("tsrs").ok().filter(|p| p.is_file())
+}
+
+fn selected_typescript_backend(manifests: &[ExtensionManifest], native: Option<&Path>) -> &'static str {
+    let wasm = manifests.iter().any(|m| m.id == "sidex.typescript-language" && m.kind == ExtensionKind::Wasm && m.wasm_binary.as_ref().is_some_and(|p|Path::new(&m.path).join(p).is_file()));
+    let preference = std::env::var("SIDEX_TS_BACKEND").ok();
+    sidex_lsp::tsrs::select_backend(preference.as_deref(), native.is_some(), wasm)
+}
+
 pub fn build_extension_descriptions(manifests: &[ExtensionManifest]) -> Vec<ExtensionDescription> {
-    let native_typescript = std::env::var("SIDEX_TS_BACKEND").as_deref() == Ok("tsrs")
-        && manifests.iter().any(|m| m.id == "sidex.typescript-language" && m.kind == ExtensionKind::Wasm && m.wasm_binary.is_some());
+    let native = resolve_native_tsrs();
+    build_extension_descriptions_for_backend(manifests, selected_typescript_backend(manifests,native.as_deref()))
+}
+fn build_extension_descriptions_for_backend(manifests: &[ExtensionManifest], backend: &str) -> Vec<ExtensionDescription> {
+    let native_typescript = backend != "tsserver";
     manifests
         .iter()
         .filter(|m| m.kind == ExtensionKind::Node && (m.main.is_some() || m.browser.is_some()))
@@ -777,30 +794,51 @@ pub async fn extension_platform_bootstrap(
 ) -> Result<serde_json::Value, String> {
     let paths = extension_search_paths(&app);
     let manifests = scan_extensions(&app, &paths);
-    let descriptions = build_extension_descriptions(&manifests);
+    let native_binary = resolve_native_tsrs();
+    let mut backend = selected_typescript_backend(&manifests, native_binary.as_deref());
+    let node = match resolve_node_runtime(&app) {
+        Ok(node) => Some(node),
+        Err(error) => { log::warn!("[SideX-TS] Node runtime unavailable: {error}"); None }
+    };
+    let bundled_tsserver = app.path().resolve("extension-host/typescript/lib/tsserver.js",tauri::path::BaseDirectory::Resource).ok().filter(|p|p.is_file())
+        .or_else(|| { let p=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("extension-host/typescript/lib/tsserver.js"); p.is_file().then_some(p) });
+    let node_path = node.as_ref().map(|n|PathBuf::from(&n.path));
+    wasm_runtime.configure_typescript(node_path.clone(), bundled_tsserver.clone(), backend, native_binary.clone());
+    // Do not suppress the Node TS extension until the native component truly
+    // loaded. Only this component is awaited; other WASM loads stay deferred.
+    let mut typescript_loaded = false;
+    if backend != "tsserver" {
+        if let Some(manifest) = manifests.iter().find(|m| m.id == "sidex.typescript-language" && m.kind == ExtensionKind::Wasm).cloned() {
+            let runtime = wasm_runtime.inner().clone();
+            match tauri::async_runtime::spawn_blocking(move ||runtime.load_extension(&manifest)).await {
+                Ok(Ok(())) => typescript_loaded = true,
+                failure => log::warn!("[SideX-TS] native component failed to load; keeping legacy provider: {failure:?}"),
+            }
+        }
+        if !typescript_loaded {
+            backend="tsserver";
+            wasm_runtime.configure_typescript(node_path, bundled_tsserver, backend, native_binary);
+        }
+    }
+    let native_ts = backend != "tsserver";
+    let descriptions = build_extension_descriptions_for_backend(&manifests, backend);
     let init_data = build_init_data(&descriptions, &[]);
     let init_data_json = serde_json::to_string(&init_data).map_err(|e| e.to_string())?;
-    let search_paths: Vec<String> = paths
-        .iter()
-        .map(|p| p.to_string_lossy().to_string())
-        .collect();
-
+    let search_paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
     // WASM and native language services must not depend on a working Node host.
-    let native_ts = std::env::var("SIDEX_TS_BACKEND").as_deref() == Ok("tsrs");
-    let (port, node) = match resolve_node_runtime(&app).and_then(|node| {
-        supervisor.ensure_started(&app, &init_data_json, &search_paths).map(|port| (port, node))
-    }) {
-        Ok((port, node)) => (Some(port), Some(node)),
-        Err(error) if native_ts => {
-            log::warn!("[platform] Node host unavailable; continuing with WASM: {error}");
-            (None, None)
-        }
-        Err(error) => return Err(error),
+    let port = match node.as_ref() {
+        Some(_) => match supervisor.ensure_started(&app, &init_data_json, &search_paths) {
+            Ok(port) => Some(port),
+            Err(error) => { log::warn!("[platform] Node host unavailable; continuing with WASM: {error}"); None }
+        },
+        None => None,
     };
+    log::info!("[SideX-TS] selected backend={backend} node_available={}",node.is_some());
 
     let wasm_manifests: Vec<ExtensionManifest> = manifests
         .iter()
         .filter(|m| m.kind == ExtensionKind::Wasm && m.wasm_binary.is_some())
+        .filter(|m| !typescript_loaded || m.id != "sidex.typescript-language")
         .cloned()
         .collect();
 

@@ -9,7 +9,7 @@ export class BackupSection implements SettingsSection {
 		title.textContent = '百度云备份';
 		container.appendChild(title);
 		const desc = document.createElement('p');
-		desc.textContent = '将允许同步的用户配置加密备份到百度网盘。不会备份项目文件、API 密钥或登录凭据。首次使用需授权并设置独立备份密码。';
+		desc.textContent = '仅支持 V2 备份格式，云端上传和恢复仍在开发中。现有网盘历史文件不会被删除。';
 		container.appendChild(desc);
 		const status = document.createElement('p');
 		status.setAttribute('role', 'status');
@@ -26,13 +26,18 @@ export class BackupSection implements SettingsSection {
 		name.type = 'text'; name.maxLength = 128; name.placeholder = '用于备份的用户显示名称（可选）';
 		container.appendChild(name);
 		let pending = false;
+		const cloudButtons: HTMLButtonElement[] = [];
 		const refresh = async () => {
 			const s = await api.status();
-			if (!this.disposed) { status.textContent = [s.linked ? '已连接' : '未连接', s.enabled ? '自动备份已开启' : '自动备份已关闭', s.state, s.lastSuccessMs ? new Date(Number(s.lastSuccessMs)).toLocaleString() : '', s.errorCode].filter(Boolean).join(' · '); }
+			if (!this.disposed) {
+				for (const button of cloudButtons) { button.disabled = s.cloudAvailable !== true; }
+				status.textContent = [s.linked ? '已连接' : '未连接', s.cloudAvailable !== true ? 'V2 云端备份暂未开放' : s.enabled ? '自动备份已开启' : '自动备份已关闭', s.lastSuccessMs ? new Date(Number(s.lastSuccessMs)).toLocaleString() : '', s.errorCode].filter(Boolean).join(' · ');
+			}
 		};
-		const button = (label: string, action: () => Promise<void>) => {
+		const button = (label: string, action: () => Promise<void>, cloudOnly = false) => {
 			const b = document.createElement('button');
 			b.className = 'monaco-button'; b.style.width = 'auto'; b.textContent = label;
+			if (cloudOnly) { b.disabled = true; cloudButtons.push(b); }
 			b.addEventListener('click', async () => {
 				if (pending || this.disposed) { return; }
 				pending = true;
@@ -62,9 +67,9 @@ export class BackupSection implements SettingsSection {
 			const value = key.value; key.value = ''; await api.configureKey(value);
 		});
 		button('保存用户显示名称', async () => { await api.setProfileName(name.value); });
-		button('开启自动备份', () => api.setEnabled(true));
+		button('开启自动备份', () => api.setEnabled(true), true);
 		button('关闭自动备份', () => api.setEnabled(false));
-		button('立即备份', async () => { await api.runNow(); });
+		button('立即备份', async () => { await api.runNow(); }, true);
 		button('刷新状态', refresh);
 		button('解除连接', async () => { if (window.confirm('解除连接并停止自动备份？云端已有备份不会被删除。')) { await api.disconnect(); } });
 		const list = document.createElement('div');
@@ -92,8 +97,8 @@ export class BackupSection implements SettingsSection {
 				row.appendChild(restore); list.appendChild(row);
 			}
 		};
-		button('查看历史备份', () => loadPage(false));
-		button('下一页备份', () => loadPage(true));
+		button('查看历史备份', () => loadPage(false), true);
+		button('下一页备份', () => loadPage(true), true);
 		void refresh().catch(() => { status.textContent = '无法读取备份状态'; });
 	}
 	dispose(): void { this.disposed = true; }

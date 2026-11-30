@@ -40,6 +40,7 @@ After completing any code modification task, **must push to remote**:
 
 ## Important Constraints
 
+- **Test first (TDD)**: Before implementing or changing a feature, add executable acceptance/regression tests for its expected behavior and relevant edge cases. Run every newly added test and record the initial pass/fail results before changing production code. Preserve existing tests and their assertions; implement the feature, rerun the new tests, then run the full regression suite before pushing.
 - **Always run `npm run setup` before `npm run dev` or `npm run build`** — generates extension metadata from `extensions/` directory
 - Build requires high memory: `NODE_OPTIONS="--max-old-space-size=12288"`
 - First Tauri build takes 5-10 minutes (Rust compilation)
