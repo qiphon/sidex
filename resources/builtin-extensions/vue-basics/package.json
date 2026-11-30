@@ -1,0 +1,14 @@
+{
+  "name": "vue-basics",
+  "displayName": "Vue Language Basics",
+  "description": "Offline syntax highlighting for Vue single-file components",
+  "publisher": "sidex",
+  "version": "1.0.0",
+  "license": "MIT",
+  "engines": { "vscode": "^1.0.0" },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [{ "id": "vue", "aliases": ["Vue", "vue"], "extensions": [".vue"], "configuration": "./language-configuration.json" }],
+    "grammars": [{ "language": "vue", "scopeName": "text.html.vue", "path": "./syntaxes/vue.tmLanguage.json", "embeddedLanguages": { "text.html.basic": "html", "source.ts": "typescript", "source.tsx": "typescriptreact", "source.js": "javascript", "source.js.jsx": "javascriptreact", "source.css": "css", "source.css.scss": "scss" } }]
+  }
+}

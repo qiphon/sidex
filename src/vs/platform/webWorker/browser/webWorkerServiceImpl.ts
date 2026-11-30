@@ -57,16 +57,16 @@ export class WebWorkerService implements IWebWorkerService {
 			(globalThis.location?.protocol === 'tauri:' || globalThis.location?.protocol === 'https:');
 		if (isTauriProduction) {
 			if (descriptor.label === 'editorWorkerService') {
-				return `${globalThis.location.origin}/assets/editorWorker.js`;
+				return new URL('/assets/editorWorker.js', globalThis.location.href).href;
 			}
 			if (descriptor.label === 'TextMateWorker') {
-				return `${globalThis.location.origin}/assets/textMateWorker.js`;
+				return new URL('/assets/textMateWorker.js', globalThis.location.href).href;
 			}
 			if (descriptor.label === 'extensionHostWorkerMain') {
-				return `${globalThis.location.origin}/assets/extensionHostWorker.js`;
+				return new URL('/assets/extensionHostWorker.js', globalThis.location.href).href;
 			}
 			if (descriptor.label === 'OutputLinkDetectionWorker') {
-				return `${globalThis.location.origin}/assets/outputLinkComputerMain.js`;
+				return new URL('/assets/outputLinkComputerMain.js', globalThis.location.href).href;
 			}
 		}
 

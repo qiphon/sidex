@@ -61,11 +61,18 @@ function main() {
 
   try {
     const descriptors = JSON.parse(fs.readFileSync(path.join(distDir, 'extensions-meta.json'), 'utf8'));
-    for (const language of ['typescript', 'typescriptreact', 'javascript', 'javascriptreact']) {
+    for (const language of ['typescript', 'typescriptreact', 'javascript', 'javascriptreact', 'vue', 'html', 'css', 'scss']) {
       const grammar = descriptors.flatMap(d => (d.packageJSON.contributes?.grammars ?? []).map(g => ({ ...g, extensionPath: d.extensionPath }))).find(g => g.language === language);
       if (!grammar) throw new Error(`missing grammar for ${language}`);
       requirePath(`${language} grammar`, path.join(distDir, 'extensions', grammar.extensionPath, grammar.path), 'file');
     }
+    const themes = descriptors.find(d => d.packageJSON.name === 'theme-defaults');
+    if (!themes?.packageJSON.contributes?.themes?.length) throw new Error('missing default color themes');
+    for (const theme of themes.packageJSON.contributes.themes) {
+      requirePath(`${theme.id} theme`, path.join(distDir, 'extensions', themes.extensionPath, theme.path), 'file');
+    }
+    const wasm = fs.readFileSync(path.join(distDir, 'onig.wasm'));
+    if (wasm.length < 8 || !wasm.subarray(0, 4).equals(Buffer.from([0, 0x61, 0x73, 0x6d]))) throw new Error('invalid Oniguruma WASM file');
   } catch (e) {
     missing.push(e.message);
   }

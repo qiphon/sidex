@@ -49,6 +49,7 @@ import {
 } from '../../themes/common/workbenchThemeService.js';
 import type { IGrammar, IOnigLib, IRawTheme } from 'vscode-textmate';
 import { IFontTokenOptions } from '../../../../platform/theme/common/themeService.js';
+import { loadTextMateWasm, resolveTextMateWasmUrl } from '../common/textMateAsset.js';
 
 const isTauri = !!(globalThis as any).__SIDEX_TAURI__;
 
@@ -142,6 +143,11 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 	}
 
 	private getAsyncTokenizationEnabled(): boolean {
+		// An opaque custom-scheme origin cannot reliably create a module worker
+		// in WebKit. Use the editor's incremental idle/main-thread tokenizer.
+		if (isTauri && globalThis.location?.protocol === 'tauri:' && globalThis.location.origin === 'null') {
+			return false;
+		}
 		return !!this._configurationService.getValue<boolean>('editor.experimental.asyncTokenization');
 	}
 
@@ -460,7 +466,7 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 						this._debugModePrintFunc(str);
 					}
 				});
-				this._logService.trace('[TextMate] oniguruma WASM loaded successfully');
+				this._logService.info('[SideX-TextMate] Oniguruma WASM loaded successfully');
 				return vscodeOniguruma;
 			})();
 		}
@@ -469,13 +475,9 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 
 	private async _loadVSCodeOnigurumaWASM(): Promise<Response | ArrayBuffer> {
 		if (isTauri || isWeb) {
-			const wasmUrl = new URL('/onig.wasm', globalThis.location?.origin ?? '').href;
-			this._logService.trace(`[TextMate] Fetching onig.wasm from ${wasmUrl}`);
-			const response = await fetch(wasmUrl);
-			if (!response.ok) {
-				throw new Error(`Failed to fetch onig.wasm from ${wasmUrl}: ${response.status} ${response.statusText}`);
-			}
-			return await response.arrayBuffer();
+			const wasmUrl = resolveTextMateWasmUrl(globalThis.location.href);
+			this._logService.info(`[SideX-TextMate] Loading Oniguruma from ${wasmUrl}`);
+			return loadTextMateWasm(wasmUrl);
 		} else {
 			const { canASAR } = await import('../../../../amdX.js');
 			const { FileAccess, nodeModulesAsarUnpackedPath, nodeModulesPath } =

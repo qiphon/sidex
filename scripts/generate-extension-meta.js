@@ -29,10 +29,10 @@ function writeBuiltinExtensions(descriptors) {
 // Syntax coloring must work offline, including builds without the optional full catalog.
 const bundledDir = resolve(__dirname, '..', 'resources', 'builtin-extensions');
 mkdirSync(extensionsDir, { recursive: true });
-for (const name of ['typescript-basics', 'javascript']) {
+for (const name of ['typescript-basics', 'javascript', 'html', 'css', 'scss', 'theme-defaults', 'vue-basics']) {
   const source = join(bundledDir, name);
   const target = join(extensionsDir, name);
-  if (!existsSync(join(target, 'package.json'))) {
+  if (name === 'vue-basics' || !existsSync(join(target, 'package.json'))) {
     cpSync(source, target, { recursive: true });
   }
 }
@@ -75,7 +75,7 @@ for (const dirName of entries) {
 
 descriptors.sort((a, b) => a.extensionPath.localeCompare(b.extensionPath));
 
-for (const language of ['typescript', 'typescriptreact', 'javascript', 'javascriptreact']) {
+for (const language of ['typescript', 'typescriptreact', 'javascript', 'javascriptreact', 'vue', 'html', 'css', 'scss']) {
   const grammar = descriptors.flatMap(d => (d.packageJSON.contributes?.grammars ?? []).map(g => ({ ...g, extensionPath: d.extensionPath }))).find(g => g.language === language);
   if (!grammar || !existsSync(join(extensionsDir, grammar.extensionPath, grammar.path))) {
     throw new Error(`[SideX-Highlight] Missing required grammar for ${language}`);

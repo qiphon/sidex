@@ -23,7 +23,7 @@
     "test:backup": "node --test tests/backup/*.test.mjs && cargo test -p sidex-settings --test backup_contract --test backup_runtime_contract --test backup_profile_contract --test backup_v2_only_contract --locked && npm run test:backup:v2",
     "test:backup:v2": "node scripts/test-backup-v2.mjs",
     "test:marketplace": "node --test tests/marketplace/*.test.mjs",
-    "test:release": "node --test tests/release/*.test.mjs tests/cli/macos-regression.test.mjs",
+    "test:release": "node --test tests/release/*.test.mjs tests/cli/macos-regression.test.mjs && node --test --test-concurrency=1 tests/highlighting/*.test.mjs",
     "test:preferences": "node --test tests/preferences/*.test.mjs",
     "test:editor-p0": "node scripts/test-editor-p0.mjs",
     "test:native": "cargo test -p sidex-lsp --locked && cargo test --manifest-path extensions-rust/Cargo.toml -p typescript-language-extension",

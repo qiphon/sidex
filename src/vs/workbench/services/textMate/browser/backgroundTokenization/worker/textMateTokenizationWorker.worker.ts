@@ -14,7 +14,7 @@ import {
 } from '../../../common/TMScopeRegistry.js';
 import type { IOnigLib, IRawTheme, StackDiff } from 'vscode-textmate';
 import { TextMateWorkerTokenizer } from './textMateWorkerTokenizer.js';
-import { importAMDNodeModule } from '../../../../../../amdX.js';
+import { loadTextMateWasm } from '../../../common/textMateAsset.js';
 import { IWebWorkerServerRequestHandler, IWebWorkerServer } from '../../../../../../base/common/worker/webWorker.js';
 import { TextMateWorkerHost } from './textMateWorkerHost.js';
 import { ISerializedAnnotation } from '../../../../../../editor/common/model/tokens/annotations.js';
@@ -80,16 +80,11 @@ export class TextMateTokenizationWorker implements IWebWorkerServerRequestHandle
 		grammarDefinitions: IValidGrammarDefinition[],
 		onigurumaWASMUri: string
 	): Promise<TMGrammarFactory> {
-		const vscodeTextmate = await importAMDNodeModule<typeof import('vscode-textmate')>(
-			'vscode-textmate',
-			'release/main.js'
-		);
-		const vscodeOniguruma = await importAMDNodeModule<typeof import('vscode-oniguruma')>(
-			'vscode-oniguruma',
-			'release/main.js'
-		);
-		const response = await fetch(onigurumaWASMUri);
-		const bytes = await response.arrayBuffer();
+		const [vscodeTextmate, vscodeOniguruma, bytes] = await Promise.all([
+			import('vscode-textmate'),
+			import('vscode-oniguruma'),
+			loadTextMateWasm(onigurumaWASMUri)
+		]);
 		await vscodeOniguruma.loadWASM(bytes);
 
 		const onigLib: Promise<IOnigLib> = Promise.resolve({

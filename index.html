@@ -6,7 +6,7 @@
 		<title>SideX</title>
 		<script>
 			// VS Code globals — must be set before any module loads
-			globalThis._VSCODE_FILE_ROOT = window.location.origin + '/src/';
+			globalThis._VSCODE_FILE_ROOT = new URL('/src/', window.location.href).href;
 			globalThis._VSCODE_NLS_LANGUAGE = localStorage.getItem('vscode.nls.locale') || 'en';
 			globalThis._VSCODE_NLS_MESSAGES = [];
 

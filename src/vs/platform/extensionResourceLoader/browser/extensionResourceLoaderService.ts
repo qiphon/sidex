@@ -42,6 +42,13 @@ class ExtensionResourceLoaderService extends AbstractExtensionResourceLoaderServ
 	}
 
 	async readExtensionResource(uri: URI): Promise<string> {
+		// Native user extensions are already served by the Tauri file provider.
+		// FileAccess converts file URIs to a DOM asset scheme, which is not a
+		// registered IFileService provider and is restricted to app resources.
+		if (uri.scheme === Schemas.file && (globalThis as any).__SIDEX_TAURI__) {
+			const result = await this._fileService.readFile(uri);
+			return result.value.toString();
+		}
 		uri = FileAccess.uriToBrowserUri(uri);
 
 		if (
@@ -55,12 +62,15 @@ class ExtensionResourceLoaderService extends AbstractExtensionResourceLoaderServ
 		}
 
 		const requestInit: RequestInit = {};
-		if (await this.isExtensionGalleryResource(uri)) {
+		const page = globalThis.location;
+		const isLocalWorkbenchResource = uri.scheme === Schemas.tauri || uri.scheme === Schemas.data ||
+			(page && uri.scheme === page.protocol.slice(0, -1) && uri.authority === page.host);
+		if (!isLocalWorkbenchResource && await this.isExtensionGalleryResource(uri)) {
 			requestInit.headers = await this.getExtensionGalleryRequestHeaders();
 			requestInit.mode = 'cors'; /* set mode to cors so that above headers are always passed */
 		}
 
-		const response = await fetch(uri.toString(true), requestInit);
+		const response = await fetch(uri.toString(), requestInit);
 		if (response.status !== 200) {
 			this._logService.info(`Request to '${uri.toString(true)}' failed with status code ${response.status}`);
 			throw new Error(response.statusText);

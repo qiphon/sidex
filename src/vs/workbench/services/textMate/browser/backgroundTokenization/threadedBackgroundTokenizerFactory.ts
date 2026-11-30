@@ -26,6 +26,7 @@ import { ICreateData, StateDeltas, TextMateTokenizationWorker } from './worker/t
 import { TextMateWorkerHost } from './worker/textMateWorkerHost.js';
 import { TextMateWorkerTokenizerController } from './textMateWorkerTokenizerController.js';
 import { IValidGrammarDefinition } from '../../common/TMScopeRegistry.js';
+import { resolveTextMateWasmUrl } from '../../common/textMateAsset.js';
 import type { IRawTheme } from 'vscode-textmate';
 import { WebWorkerDescriptor } from '../../../../../platform/webWorker/browser/webWorkerDescriptor.js';
 import { IWebWorkerService } from '../../../../../platform/webWorker/browser/webWorkerService.js';
@@ -170,7 +171,7 @@ export class ThreadedBackgroundTokenizerFactory implements IDisposable {
 		const isTauri = typeof (globalThis as any).__TAURI_INTERNALS__ !== 'undefined';
 		const onigurumaWASMUri =
 			isWeb || isTauri
-				? new URL('/onig.wasm', globalThis.location?.origin ?? '').href
+				? resolveTextMateWasmUrl(globalThis.location.href)
 				: (() => {
 						const onigurumaModuleLocation: AppResourcePath = `${nodeModulesPath}/vscode-oniguruma`;
 						const onigurumaModuleLocationAsar: AppResourcePath = `${nodeModulesAsarPath}/vscode-oniguruma`;
