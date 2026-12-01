@@ -8,6 +8,7 @@ import * as Json from '../../../../base/common/json.js';
 import { Color } from '../../../../base/common/color.js';
 import {
 	ExtensionData,
+	migrateThemeSettingsId,
 	ITokenColorCustomizations,
 	ITextMateThemingRule,
 	IWorkbenchColorTheme,
@@ -805,7 +806,12 @@ export class ColorThemeData implements IWorkbenchColorTheme {
 		const themeSelector = toCSSSelector(extensionData.extensionId, theme.path);
 		const id = `${baseTheme} ${themeSelector}`;
 		const label = theme.label || basename(theme.path);
-		const settingsId = theme.id || label;
+		const manifestId = theme.id || label;
+		// SideX's offline catalog preserves the historic Default-prefixed IDs.
+		// Register the four built-in aliases using the same IDs as workbench settings.
+		const settingsId = extensionData.extensionId.toLowerCase() === 'vscode.theme-defaults'
+			&& ['Default Dark Modern', 'Default Light Modern', 'Default Dark+', 'Default Light+'].includes(manifestId)
+			? migrateThemeSettingsId(manifestId) : manifestId;
 		const themeData = new ColorThemeData(id, label, settingsId);
 		themeData.description = theme.description;
 		themeData.watch = theme._watch === true;

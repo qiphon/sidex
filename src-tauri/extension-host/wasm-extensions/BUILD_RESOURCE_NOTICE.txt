@@ -1,0 +1,1 @@
+Desktop WASM components are staged here by npm run build:desktop.

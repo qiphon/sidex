@@ -2662,7 +2662,6 @@ pub async fn wasm_typescript_diagnostics(
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
-    if guard.ts_backend == "tsserver" { return Ok(vec![]); }
     let ext = guard.extensions.get_mut("sidex.typescript-language").ok_or("TypeScript WASM extension is not loaded")?;
     if !ext.store.data().documents.get(&uri).is_some_and(|d| d.version == version) {
         return Err("TSRS: stale diagnostic document version".into());

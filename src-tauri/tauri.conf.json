@@ -7,7 +7,7 @@
     "frontendDist": "../dist",
     "devUrl": "http://localhost:1420",
     "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build"
+    "beforeBuildCommand": "npm run build:desktop"
   },
   "app": {
     "windows": [
@@ -62,6 +62,8 @@
       "extension-host/node-polyfills/*",
       "extension-host/css-language-server/*",
       "extension-host/typescript/**/*",
+      "extension-host/wasm-extensions/**/*",
+      "extension-host/runtime/**/*",
       "shell-integration/*"
     ],
     "icon": [

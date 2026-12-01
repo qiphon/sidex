@@ -351,20 +351,10 @@ export class ThemeRegistry<T extends IThemeData> implements IDisposable {
 
 	public findThemeBySettingsId(settingsId: string | null, defaultSettingsId?: string): T | undefined {
 		const migratedId = settingsId ? migrateThemeSettingsId(settingsId) : settingsId;
-		if (this.builtInTheme && this.builtInTheme.settingsId === migratedId) {
-			return this.builtInTheme;
-		}
-		const allThemes = this.getThemes();
-		let defaultTheme: T | undefined = undefined;
-		for (const t of allThemes) {
-			if (t.settingsId === migratedId) {
-				return t;
-			}
-			if (t.settingsId === defaultSettingsId) {
-				defaultTheme = t;
-			}
-		}
-		return defaultTheme;
+		const allThemes = this.builtInTheme ? [this.builtInTheme, ...this.getThemes()] : this.getThemes();
+		const find = (id: string | null | undefined) => allThemes.find(t => t.settingsId === id);
+		return find(settingsId) ?? find(migratedId) ?? find(defaultSettingsId)
+			?? (defaultSettingsId ? find(migrateThemeSettingsId(defaultSettingsId)) : undefined);
 	}
 
 	public findThemeByExtensionLocation(extLocation: URI | undefined): T[] {

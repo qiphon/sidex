@@ -1,8 +1,9 @@
 # Oxc / TSRS native TypeScript backend
 
 Implementation milestone: initial native TS/JS language service integration.
-This is an opt-in preview; it does not replace the default legacy backend or
-claim complete VS Code extension parity.
+Desktop builds ship the WASM language component, TSRS and a Node/tsserver
+fallback. The default auto mode prefers TSRS but does not claim complete VS
+Code extension parity.
 
 ## Run the preview
 
@@ -28,15 +29,36 @@ SIDEX_TS_BACKEND=tsrs SIDEX_TSRS_BINARY=/absolute/path/to/tsrs npm run tauri dev
 
 On Windows, set the two environment variables in the launch shell and use the
 absolute path to the platform executable. `SIDEX_TSRS_BINARY` must point to
-an actual executable file. If not set, the backend searches PATH for `tsrs`.
+an actual executable file. If not set, the backend searches the app's
+architecture-specific runtime resource and then PATH for `tsrs`.
 No language-server binary is downloaded automatically at runtime.
 
-Remove `SIDEX_TS_BACKEND=tsrs` to return to the existing tsserver/Node route.
-The native preview suppresses the bundled Node TypeScript language extension
-when the native WASM component is discovered. Other third-party extensions
+Set `SIDEX_TS_BACKEND=tsserver` to force the existing tsserver/Node route through
+the same WASM component. Without an override, auto mode falls back to tsserver
+when TSRS fails or returns no navigation locations. The platform suppresses
+the equivalent Node TypeScript language extension only after the WASM component
+loads successfully. Other third-party extensions
 retain their existing behavior. The command `sidex.typescript.restart` stops
 the native language server; subsequent requests recreate it and replay open
 documents.
+
+## Desktop packaging
+
+Tauri's before-build command runs `npm run build:desktop`. This builds the
+frontend, stages the npm TypeScript runtime, copies built WASM components with
+self-contained manifests, and stages pinned Node 24.22.3 and TSRS 7.1.0-beta.tsrs5
+runtimes for x64 and arm64 on the build platform. The application resolves
+resources relative to its installed bundle instead of the build machine.
+
+Build the TypeScript WASM component first using the command above. Missing
+required TypeScript resources fail the desktop build rather than silently
+producing an installer with no language service.
+
+After staging, run the actual packaged-runtime smoke test:
+
+```sh
+SIDEX_TEST_PACKAGED_RUNTIME=1 cargo test -p sidex-lsp --test packaged_tsserver --locked
+```
 
 ## Implementation
 

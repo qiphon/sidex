@@ -110,6 +110,10 @@ extensions-meta.json
 public/builtin-extensions.js
 /src-tauri/extension-host/typescript/*
 !/src-tauri/extension-host/typescript/BUILD_RESOURCE_NOTICE.txt
+/src-tauri/extension-host/wasm-extensions/*
+!/src-tauri/extension-host/wasm-extensions/BUILD_RESOURCE_NOTICE.txt
+/src-tauri/extension-host/runtime/*
+!/src-tauri/extension-host/runtime/BUILD_RESOURCE_NOTICE.txt
 
 # ── Cloudflare Wrangler (marketplace-proxy dev state) ────────────────────────
 infrastructure/marketplace-proxy/.wrangler/

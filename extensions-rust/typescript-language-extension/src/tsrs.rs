@@ -2,9 +2,32 @@
 use serde_json::{json, Value};
 use sidex_extension_sdk::prelude::*;
 
-// None means use the existing backend. Some(null) is a valid native empty
-// response (or an explicit native-backend failure) and must not trigger a
-// duplicate request to the legacy process.
+#[cfg(test)]
+mod navigation_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn auto_navigation_falls_back_only_when_native_has_no_locations() {
+        for method in ["textDocument/definition", "textDocument/references", "textDocument/typeDefinition", "textDocument/implementation", "textDocument/declaration"] {
+            assert!(should_fallback_navigation("auto", method, &Value::Null));
+            assert!(should_fallback_navigation("auto", method, &json!([])));
+            assert!(!should_fallback_navigation("tsrs", method, &Value::Null));
+            assert!(!should_fallback_navigation("auto", method, &json!([{"uri":"file:///a.ts","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}}])));
+        }
+        assert!(!should_fallback_navigation("auto", "textDocument/completion", &json!([])));
+    }
+}
+
+fn should_fallback_navigation(backend: &str, method: &str, result: &Value) -> bool {
+    backend == "auto"
+        && matches!(method, "textDocument/definition" | "textDocument/references"
+            | "textDocument/typeDefinition" | "textDocument/implementation" | "textDocument/declaration")
+        && (result.is_null() || result.as_array().is_some_and(|locations| locations.is_empty()))
+}
+
+// None means use tsserver. In auto mode an unresolved navigation request can
+// be answered by tsserver (e.g. a declaration in an external dependency).
+// Explicit TSRS mode and stale document failures retain their native result.
 pub(super) fn request(
     method: &str,
     ctx: &DocumentContext,
@@ -28,6 +51,10 @@ pub(super) fn request(
     match host::execute_command("__sidex.tsrs", &payload.to_string())
         .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
     {
+        Ok(result) if should_fallback_navigation(&backend, method, &result) => {
+            host::log_info(&format!("[SideX-TS] TSRS returned no locations for {method}; trying tsserver"));
+            None
+        }
         Ok(result) => Some(result),
         Err(error) => {
             host::log_warn(&format!("TSRS {method}: {error}"));

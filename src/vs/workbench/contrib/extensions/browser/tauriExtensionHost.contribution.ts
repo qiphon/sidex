@@ -292,7 +292,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private _applyBootstrap(bootstrap: IExtensionPlatformBootstrap): void {
-		this._nativeTsEnabled = bootstrap.typescriptBackend === 'tsrs';
+		this._nativeTsEnabled = bootstrap.typescriptBackend === 'tsrs' || bootstrap.typescriptBackend === 'tsserver';
+		this.logService.info(`[SideX-TS] Provider: ${bootstrap.typescriptBackend ?? 'unknown'}, engine: ${bootstrap.typescriptEngine ?? 'unknown'}, bundled Node: ${bootstrap.runtime.bundled}`);
 		if (this._nativeTsEnabled) {
 			this._register(CommandsRegistry.registerCommand('sidex.typescript.restart', async () => {
 				await wasmNativeProvider('wasm_execute_command_all', { commandId: 'typescript.restartTsServer', args: '{}' });
@@ -681,7 +682,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 							return null;
 						}
 						return result.map((l: any) => this._convertLocation(l));
-					} catch {
+					} catch (error) {
+						this.logService.warn('[SideX-TS] WASM definition request failed', error);
 						return null;
 					}
 				},

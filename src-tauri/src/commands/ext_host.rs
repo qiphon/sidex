@@ -235,7 +235,7 @@ fn spawn_host_process(
     let search_paths = extension_search_paths(app);
 
     let manifests = scan_extensions(app, &search_paths);
-    let descriptions = build_extension_descriptions(&manifests);
+    let descriptions = build_extension_descriptions(app, &manifests);
     let init_data = build_init_data(&descriptions, workspace_folders);
     let session_id = uuid::Uuid::new_v4().to_string();
 

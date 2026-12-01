@@ -43,7 +43,8 @@ export interface IExtensionPlatformBootstrap {
   sessionKind: string;
   extensions: IExtensionManifestSummary[];
   initDataJson: string;
-  typescriptBackend?: 'tsrs' | 'legacy';
+  typescriptBackend?: 'tsrs' | 'tsserver' | 'legacy';
+  typescriptEngine?: 'auto' | 'tsrs' | 'tsserver';
 }
 
 export function wasmTypescriptDiagnostics(uri: string, languageId: string, version: number): Promise<any[]> {
