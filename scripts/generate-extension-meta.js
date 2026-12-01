@@ -37,6 +37,41 @@ for (const name of ['typescript-basics', 'javascript', 'html', 'css', 'scss', 't
   }
 }
 
+// The full VS Code 1.115+ catalog renamed several default theme IDs. SideX's
+// workbench and saved theme preferences still use the legacy stable IDs from
+// the bundled manifest. Normalize the catalog on disk as well as in metadata,
+// preserving newer themes and their assets. Fill missing bundled resources
+// without replacing a complete upstream theme resource.
+function normalizeDefaultThemes() {
+  const source = join(bundledDir, 'theme-defaults');
+  const target = join(extensionsDir, 'theme-defaults');
+  const readJSON = file => JSON.parse(readFileSync(file, 'utf8'));
+  const bundled = readJSON(join(source, 'package.json'));
+  const bundledNLS = readJSON(join(source, 'package.nls.json'));
+  const manifestPath = join(target, 'package.json');
+  const nlsPath = join(target, 'package.nls.json');
+  const manifest = readJSON(manifestPath);
+  cpSync(source, target, { recursive: true, force: false });
+  const nls = existsSync(nlsPath) ? readJSON(nlsPath) : {};
+  const upstream = manifest.contributes?.themes ?? [];
+  const consumed = new Set();
+  const themes = bundled.contributes.themes.map(legacy => {
+    const aliases = new Set([legacy.id, legacy.id.replace(/^Default /, '')]);
+    const matches = upstream.filter(theme => aliases.has(theme.id) || theme.path === legacy.path);
+    for (const theme of matches) consumed.add(theme);
+    const candidate = matches.find(theme => theme.id === legacy.id) ?? matches[0];
+    const selected = candidate && existsSync(join(target, candidate.path)) ? candidate : legacy;
+    const key = legacy.label.slice(1, -1);
+    nls[key] = bundledNLS[key];
+    return { ...selected, id: legacy.id, label: legacy.label };
+  });
+  manifest.contributes = { ...bundled.contributes, ...manifest.contributes, themes: [...themes, ...upstream.filter(theme => !consumed.has(theme))] };
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  writeFileSync(nlsPath, JSON.stringify({ ...bundledNLS, ...nls }, null, 2) + '\n');
+}
+
+normalizeDefaultThemes();
+
 const entries = readdirSync(extensionsDir);
 const descriptors = [];
 
