@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 // Pin the runtime versions independently of the build machine's Node version.
 const NODE_VERSION = '24.22.3';
 const TSRS_VERSION = '7.1.0-beta.tsrs5';
+const BUN_VERSION = '1.4.5';
 const EXTENSIONS = ['typescript', 'rust', 'go', 'python', 'cpp'];
 
 function requireFile(file, description) {
@@ -110,6 +111,48 @@ export async function stageDesktopLanguageResources({ root = process.cwd(), plat
   console.log(`Desktop language resources staged (${platform}, Node ${NODE_VERSION}, TSRS ${TSRS_VERSION})`);
 }
 
+// Preview installers can carry Bun alongside Node until the release matrix
+// and extension compatibility tests justify removing the fallback.
+export async function stageBunRuntimeResources({ root = process.cwd(), platform = process.platform, unpack = unpackNpmPackage } = {}) {
+  if (!['darwin', 'win32', 'linux'].includes(platform)) throw new Error(`Unsupported desktop platform: ${platform}`);
+  const host = path.join(root, 'src-tauri', 'extension-host');
+  const executable = platform === 'win32' ? 'bun.exe' : 'bun';
+  const packagePlatform = platform === 'win32' ? 'windows' : platform;
+  for (const arch of ['x64','arm64']) {
+    const target = path.join(host, 'runtime', `${platform}-${arch}`, 'bun');
+    const binary = path.join(target, 'bin', executable);
+    const marker = path.join(target, 'version.txt');
+    if (fs.existsSync(marker) && fs.readFileSync(marker,'utf8') === BUN_VERSION
+      && fs.existsSync(binary) && fs.statSync(binary).isFile() && fs.statSync(binary).size > 0) continue;
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'sidex-bun-package-'));
+    try {
+      await unpack(`@oven/bun-${packagePlatform}-${arch === 'arm64' ? 'aarch64' : 'x64'}@${BUN_VERSION}`, temp);
+      const source = path.join(temp, 'bin', executable);
+      requireFile(source, 'Bun executable');
+      fs.mkdirSync(path.dirname(binary), { recursive: true });
+      fs.copyFileSync(source, binary);
+      for (const name of ['LICENSE', 'LICENSE.md', 'LICENSE.txt']) {
+        if (fs.existsSync(path.join(temp,name))) fs.copyFileSync(path.join(temp,name),path.join(target,name));
+      }
+      if (platform !== 'win32') fs.chmodSync(binary, 0o755);
+      fs.writeFileSync(marker, BUN_VERSION);
+    } finally {
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  }
+  console.log(`Optional desktop Bun runtime staged (${platform}, Bun ${BUN_VERSION})`);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   await stageDesktopLanguageResources();
+  if (process.env.SIDEX_BUNDLE_BUN === '1') {
+    await stageBunRuntimeResources();
+    const executable = process.platform === 'win32' ? 'bun.exe' : 'bun';
+    const binary = path.resolve('src-tauri', 'extension-host', 'runtime', `${process.platform}-${process.arch}`, 'bun/bin', executable);
+    const tests = fs.readdirSync('tests/bun-migration').filter(name => name.endsWith('.test.mjs'))
+      .map(name => path.join('tests/bun-migration', name));
+    execFileSync(process.execPath, ['--test', ...tests], {
+      stdio: 'inherit', env: { ...process.env, SIDEX_TEST_BUN_BINARY: binary, SIDEX_REQUIRE_BUN_TESTS: '1' },
+    });
+  }
 }

@@ -293,7 +293,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	private _applyBootstrap(bootstrap: IExtensionPlatformBootstrap): void {
 		this._nativeTsEnabled = bootstrap.typescriptBackend === 'tsrs' || bootstrap.typescriptBackend === 'tsserver';
-		this.logService.info(`[SideX-TS] Provider: ${bootstrap.typescriptBackend ?? 'unknown'}, engine: ${bootstrap.typescriptEngine ?? 'unknown'}, bundled Node: ${bootstrap.runtime.bundled}`);
+		this.logService.info(`[SideX-TS] Provider: ${bootstrap.typescriptBackend ?? 'unknown'}, engine: ${bootstrap.typescriptEngine ?? 'unknown'}, JS runtime: ${bootstrap.typescriptRuntime ?? 'unknown'}`);
+		this.logService.info(`[SideX-JS] Extension host: ${bootstrap.runtime.engine ?? 'unknown'}, bundled: ${bootstrap.runtime.bundled}`);
 		if (this._nativeTsEnabled) {
 			this._register(CommandsRegistry.registerCommand('sidex.typescript.restart', async () => {
 				await wasmNativeProvider('wasm_execute_command_all', { commandId: 'typescript.restartTsServer', args: '{}' });

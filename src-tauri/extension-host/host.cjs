@@ -1572,14 +1572,30 @@ class ExtensionHost extends EventEmitter {
   }
 
   async _loadExtensionModule(mainPath) {
+    const withExt = fs.existsSync(mainPath) ? mainPath : `${mainPath}.js`;
+    // Node can attempt synchronous require(ESM) now, but the async ESM
+    // loader hook is not applied there. Import declared ES modules directly.
+    const ext = path.extname(withExt);
+    let isEsm = ext === '.mjs' || ext === '.mts';
+    if (ext === '.js' || ext === '.ts') {
+      for (let dir = path.dirname(withExt); ; dir = path.dirname(dir)) {
+        const manifest = path.join(dir, 'package.json');
+        if (fs.existsSync(manifest)) {
+          isEsm = JSON.parse(fs.readFileSync(manifest, 'utf8')).type === 'module';
+          break;
+        }
+        if (path.dirname(dir) === dir) break;
+      }
+    }
+    const loadEsm = async () => {
+      const mod = await import(pathToFileURL(withExt).href);
+      return mod && mod.default && typeof mod.activate === 'undefined' ? mod.default : mod;
+    };
+    if (isEsm) return loadEsm();
     try {
       return require(mainPath);
     } catch (e) {
-      if (e && e.code === 'ERR_REQUIRE_ESM') {
-        const withExt = fs.existsSync(mainPath) ? mainPath : `${mainPath}.js`;
-        const mod = await import(pathToFileURL(withExt).href);
-        return mod && mod.default && typeof mod.activate === 'undefined' ? mod.default : mod;
-      }
+      if (e && (e.code === 'ERR_REQUIRE_ESM' || e.code === 'ERR_REQUIRE_ASYNC_MODULE')) return loadEsm();
       throw e;
     }
   }
@@ -5008,15 +5024,19 @@ function installVscodeShim() {
   } catch {}
 }
 
-installVscodeShim();
+if (!process.versions.bun) installVscodeShim();
 hostInstance = new ExtensionHost();
 const _vscodeShim = createVscodeShim();
 globalThis.__sidex_vscode_shim__ = _vscodeShim;
-require.cache['__sidex_vscode_shim__'].exports = _vscodeShim;
+if (process.versions.bun) {
+  require('./bun-vscode-shim.cjs').initializeBunVscodeShim(process.env.SIDEX_BUN_SHIM_DIR, _vscodeShim);
+} else {
+  require.cache['__sidex_vscode_shim__'].exports = _vscodeShim;
+}
 
 try {
   const { register } = require('module');
-  if (typeof register === 'function') {
+  if (!process.versions.bun && typeof register === 'function') {
     const hostCjsPath = path.resolve(__dirname, 'host.cjs');
     const shimExports = require.cache['__sidex_vscode_shim__']?.exports;
     const namedKeys = shimExports ? Object.keys(shimExports).filter(k => k !== 'default' && k !== '__esModule') : [];
@@ -5167,6 +5187,14 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
     } else if (reply && process.send) {
       process.send({ type: 'sidex:host-reply', reply });
     }
+  });
+
+  // The supervisor can be terminated directly by the desktop application.
+  // Dispose the host when its IPC parent exits, even with open file watchers.
+  process.once('disconnect', () => {
+    host.shutdown();
+    if (process.versions.bun) require('./bun-vscode-shim.cjs').cleanupBunVscodeShim(process.env.SIDEX_BUN_SHIM_DIR);
+    process.exit(0);
   });
 
   process.send({ type: 'VSCODE_EXTHOST_IPC_READY' });

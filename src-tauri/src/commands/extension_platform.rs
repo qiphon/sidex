@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use tauri::{AppHandle, Manager};
+use sidex_lsp::js_runtime::{JsRuntimeKind, probe_runtime};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +21,7 @@ pub struct NodeRuntimeInfo {
     pub version: Option<String>,
     pub source: String,
     pub bundled: bool,
+    pub engine: String,
 }
 
 #[allow(dead_code)]
@@ -30,6 +31,7 @@ pub struct ResolvedNode {
     pub version: Option<String>,
     pub source: &'static str,
     pub bundled: bool,
+    pub kind: JsRuntimeKind,
 }
 
 #[allow(dead_code)]
@@ -40,6 +42,7 @@ impl ResolvedNode {
             version: self.version.clone(),
             source: self.source.to_string(),
             bundled: self.bundled,
+            engine: self.kind.as_str().to_string(),
         }
     }
 }
@@ -266,7 +269,7 @@ pub fn global_storage_dir() -> PathBuf {
     sidex_extensions::paths::global_storage_dir()
 }
 
-fn user_data_dir() -> PathBuf {
+pub fn user_data_dir() -> PathBuf {
     sidex_extensions::paths::user_data_dir()
 }
 
@@ -303,27 +306,6 @@ pub fn resolve_builtin_extensions_dir(app: &AppHandle) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("extensions")
-}
-
-fn read_node_version(binary: &str) -> Option<String> {
-    Command::new(binary)
-        .arg("--version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-}
-
-fn is_usable_node(binary: &str) -> bool {
-    Command::new(binary)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
 }
 
 /// Resource target is the installed executable's target, not the CI build host.
@@ -384,12 +366,13 @@ pub fn bundled_node_candidates(app: &AppHandle) -> Vec<PathBuf> {
 pub fn resolve_node_runtime(app: &AppHandle) -> Result<ResolvedNode, String> {
     for candidate in bundled_node_candidates(app) {
         if let Some(path) = candidate.to_str() {
-            if candidate.exists() && is_usable_node(path) {
+            if let Some(version) = probe_runtime(&candidate, JsRuntimeKind::Node) {
                 return Ok(ResolvedNode {
                     path: path.to_string(),
-                    version: read_node_version(path),
+                    version: Some(version),
                     source: "bundled",
                     bundled: true,
+                    kind: JsRuntimeKind::Node,
                 });
             }
         }
@@ -407,12 +390,13 @@ pub fn resolve_node_runtime(app: &AppHandle) -> Result<ResolvedNode, String> {
     };
 
     for candidate in candidates {
-        if is_usable_node(candidate) {
+        if let Some(version) = probe_runtime(Path::new(candidate), JsRuntimeKind::Node) {
             return Ok(ResolvedNode {
                 path: candidate.to_string(),
-                version: read_node_version(candidate),
+                version: Some(version),
                 source: "system",
                 bundled: false,
+                kind: JsRuntimeKind::Node,
             });
         }
     }
@@ -421,12 +405,13 @@ pub fn resolve_node_runtime(app: &AppHandle) -> Result<ResolvedNode, String> {
     // volta, asdf) from their PATH; probe their well-known locations.
     for candidate in sidex_extensions::paths::discoverable_node_candidates() {
         if let Some(path) = candidate.to_str() {
-            if candidate.exists() && is_usable_node(path) {
+            if let Some(version) = probe_runtime(&candidate, JsRuntimeKind::Node) {
                 return Ok(ResolvedNode {
                     path: path.to_string(),
-                    version: read_node_version(path),
+                    version: Some(version),
                     source: "discovered",
                     bundled: false,
+                    kind: JsRuntimeKind::Node,
                 });
             }
         }
@@ -438,6 +423,41 @@ pub fn resolve_node_runtime(app: &AppHandle) -> Result<ResolvedNode, String> {
          (>=18) executable, or install Node.js."
             .into(),
     )
+}
+
+fn resolve_bun_runtime(app: &AppHandle) -> Option<ResolvedNode> {
+    let executable = if cfg!(windows) { "bun.exe" } else { "bun" };
+    let mut candidates = Vec::new();
+    if let Some(binary) = std::env::var_os("SIDEX_BUN_BINARY") {
+        candidates.push((PathBuf::from(binary), "configured", false));
+    }
+    if let Some(runtime) = desktop_runtime_dir(app) {
+        candidates.push((runtime.join("bun/bin").join(executable), "bundled", true));
+    }
+    candidates.push((PathBuf::from(executable), "system", false));
+    for (candidate, source, bundled) in candidates {
+        if let (Some(path), Some(version)) = (candidate.to_str(), probe_runtime(&candidate, JsRuntimeKind::Bun)) {
+            return Some(ResolvedNode { path: path.to_owned(), version: Some(version), source, bundled, kind: JsRuntimeKind::Bun });
+        }
+    }
+    None
+}
+
+fn resolve_preferred_runtime(app: &AppHandle, role: &str) -> Result<ResolvedNode, String> {
+    let preference = std::env::var(role).ok().or_else(|| std::env::var("SIDEX_JS_RUNTIME").ok());
+    if JsRuntimeKind::from_preference(preference.as_deref()) == JsRuntimeKind::Bun {
+        if let Some(runtime) = resolve_bun_runtime(app) { return Ok(runtime); }
+        log::warn!("[SideX-JS] Bun requested for {role} but unavailable; falling back to Node");
+    }
+    resolve_node_runtime(app)
+}
+
+pub fn resolve_extension_runtime(app: &AppHandle) -> Result<ResolvedNode, String> {
+    resolve_preferred_runtime(app, "SIDEX_EXTENSION_RUNTIME")
+}
+
+fn resolve_ts_runtime(app: &AppHandle) -> Result<ResolvedNode, String> {
+    resolve_preferred_runtime(app, "SIDEX_TS_RUNTIME")
 }
 
 fn extension_source(app: &AppHandle, path: &Path) -> (String, bool) {
@@ -830,9 +850,13 @@ pub async fn extension_platform_bootstrap(
     let manifests = scan_extensions(&app, &paths);
     let native_binary = resolve_native_tsrs(&app);
     let backend = selected_typescript_backend(&manifests, native_binary.as_deref());
-    let node = match resolve_node_runtime(&app) {
+    let node = match resolve_extension_runtime(&app) {
         Ok(node) => Some(node),
-        Err(error) => { log::warn!("[SideX-TS] Node runtime unavailable: {error}"); None }
+        Err(error) => { log::warn!("[SideX-JS] Extension runtime unavailable: {error}"); None }
+    };
+    let ts_runtime = match resolve_ts_runtime(&app) {
+        Ok(runtime) => Some(runtime),
+        Err(error) => { log::warn!("[SideX-TS] JS runtime unavailable: {error}"); None }
     };
     let bundled_tsserver = app.path().resolve(
         "extension-host/typescript/lib/tsserver.js", tauri::path::BaseDirectory::Resource,
@@ -844,9 +868,10 @@ pub async fn extension_platform_bootstrap(
             root.join("../node_modules/typescript/lib/tsserver.js"),
         ].into_iter().find(|p| p.is_file())
     });
-    let node_path = node.as_ref().map(|n|PathBuf::from(&n.path));
+    let node_path = ts_runtime.as_ref().map(|n|PathBuf::from(&n.path));
+    let ts_kind = ts_runtime.as_ref().map(|n|n.kind).unwrap_or_default();
     let tsserver_ready = node_path.is_some() && bundled_tsserver.is_some();
-    wasm_runtime.configure_typescript(node_path, bundled_tsserver, backend, native_binary);
+    wasm_runtime.configure_typescript(node_path, bundled_tsserver, backend, native_binary, ts_kind);
     // Do not suppress the Node TS extension until the native component truly
     // loaded. Only this component is awaited; other WASM loads stay deferred.
     let mut typescript_loaded = false;
@@ -920,7 +945,8 @@ pub async fn extension_platform_bootstrap(
 
     Ok(serde_json::json!({
         "transport": { "kind": if port.is_some() { "websocket" } else { "none" }, "endpoint": port.map(|port| format!("ws://127.0.0.1:{port}/")).unwrap_or_default() },
-        "runtime": { "path": node.as_ref().map(|n| n.path.clone()).unwrap_or_default(), "version": node.as_ref().and_then(|n| n.version.clone()), "source": node.as_ref().map(|n| n.source).unwrap_or("unavailable"), "bundled": node.as_ref().is_some_and(|n| n.bundled) },
+        "runtime": { "path": node.as_ref().map(|n| n.path.clone()).unwrap_or_default(), "version": node.as_ref().and_then(|n| n.version.clone()), "source": node.as_ref().map(|n| n.source).unwrap_or("unavailable"), "bundled": node.as_ref().is_some_and(|n| n.bundled), "engine": node.as_ref().map(|n| n.kind.as_str()).unwrap_or("unavailable") },
+        "typescriptRuntime": ts_runtime.as_ref().map(|n| n.kind.as_str()).unwrap_or("unavailable"),
         "typescriptBackend": if typescript_loaded { if backend == "tsserver" { "tsserver" } else { "tsrs" } } else { "legacy" },
         "typescriptEngine": backend,
         "paths": {

@@ -16,6 +16,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 // ---------------------------------------------------------------------------
 
 use sidex_lsp::tsserver::{change_arguments, decode_file_uri, open_arguments, parse_request, project_root, TsServerProcess};
+use sidex_lsp::js_runtime::JsRuntimeKind;
 
 /// Locate a JavaScript entry point rather than passing a Windows .cmd shim to Node.
 fn find_tsserver(workspace_folders: &[String], bundled: Option<&Path>) -> Option<std::path::PathBuf> {
@@ -353,6 +354,7 @@ struct WasmHostState {
     output_channels: HashMap<String, Vec<String>>,
     tsserver: Option<TsServerProcess>,
     tsserver_node: Option<std::path::PathBuf>,
+    tsserver_kind: JsRuntimeKind,
     tsserver_script: Option<std::path::PathBuf>,
     tsserver_open_files: std::collections::HashSet<String>,
     tsrs: Option<sidex_lsp::tsrs::TsrsSession>,
@@ -479,6 +481,7 @@ impl WasmHostState {
             output_channels: HashMap::new(),
             tsserver: None,
             tsserver_node: None,
+            tsserver_kind: JsRuntimeKind::Node,
             tsserver_script: None,
             tsserver_open_files: std::collections::HashSet::new(),
             tsrs: None,
@@ -1628,8 +1631,8 @@ impl WasmHostState {
                 .ok_or("tsserver JavaScript runtime not found")?;
             let node = self.tsserver_node.clone().or_else(|| std::env::var_os("SIDEX_NODE_BINARY").map(std::path::PathBuf::from))
                 .unwrap_or_else(|| std::path::PathBuf::from("node"));
-            self.tsserver = Some(TsServerProcess::start(&node, &script)?);
-            log::info!("[SideX-TS] tsserver process started");
+            self.tsserver = Some(TsServerProcess::start_with_runtime(&node, &script, self.tsserver_kind)?);
+            log::info!("[SideX-TS] tsserver process started with {}", self.tsserver_kind.as_str());
         }
         self.tsserver.as_mut().ok_or("tsserver unavailable".into())
     }
@@ -1947,6 +1950,7 @@ struct WasmRuntimeState {
     shared_documents: HashMap<String, DocumentData>,
     shared_workspace_folders: Vec<String>,
     tsserver_node: Option<std::path::PathBuf>,
+    tsserver_kind: JsRuntimeKind,
     tsserver_script: Option<std::path::PathBuf>,
     tsrs_binary: Option<std::path::PathBuf>,
     ts_backend: &'static str,
@@ -1975,6 +1979,7 @@ impl WasmExtensionRuntime {
                 shared_documents: HashMap::new(),
                 shared_workspace_folders: Vec::new(),
                 tsserver_node: None,
+                tsserver_kind: JsRuntimeKind::Node,
                 tsserver_script: None,
                 tsrs_binary: None,
                 ts_backend: "tsserver",
@@ -2018,6 +2023,7 @@ impl WasmExtensionRuntime {
                 .workspace_folders
                 .clone_from(&guard.shared_workspace_folders);
             host_state.tsserver_node.clone_from(&guard.tsserver_node);
+            host_state.tsserver_kind = guard.tsserver_kind;
             host_state.tsserver_script.clone_from(&guard.tsserver_script);
             host_state.tsrs_binary.clone_from(&guard.tsrs_binary);
             host_state.ts_backend = guard.ts_backend;
@@ -2046,17 +2052,19 @@ impl WasmExtensionRuntime {
         Ok(())
     }
 
-    pub fn configure_typescript(&self, node: Option<std::path::PathBuf>, script: Option<std::path::PathBuf>, backend: &'static str, native_binary: Option<std::path::PathBuf>) {
+    pub fn configure_typescript(&self, node: Option<std::path::PathBuf>, script: Option<std::path::PathBuf>, backend: &'static str, native_binary: Option<std::path::PathBuf>, kind: JsRuntimeKind) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.tsserver_node = node.clone();
+            guard.tsserver_kind = kind;
             guard.tsserver_script = script.clone();
             guard.tsrs_binary = native_binary.clone();
             guard.ts_backend = backend;
             for ext in guard.extensions.values_mut() {
                 let state = ext.store.data_mut();
-                if state.tsserver_node != node || state.tsserver_script != script {
+                if state.tsserver_node != node || state.tsserver_script != script || state.tsserver_kind != kind {
                     state.reset_tsserver();
                     state.tsserver_node.clone_from(&node);
+                    state.tsserver_kind = kind;
                     state.tsserver_script.clone_from(&script);
                 }
                 if state.ts_backend != backend || state.tsrs_binary != native_binary {

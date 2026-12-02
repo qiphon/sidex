@@ -1,6 +1,6 @@
 use crate::commands::extension_platform::{
     build_extension_descriptions, build_init_data, extension_search_paths, global_storage_dir,
-    resolve_builtin_extensions_dir, resolve_node_runtime, resolve_server_script, scan_extensions,
+    resolve_builtin_extensions_dir, resolve_extension_runtime, resolve_server_script, scan_extensions,
     user_extensions_dir, ExtensionHostInitData, ExtensionKind, ExtensionManifest, NodeRuntimeInfo,
 };
 use serde::{Deserialize, Serialize};
@@ -219,7 +219,7 @@ fn spawn_host_process(
     app: &AppHandle,
     workspace_folders: &[String],
 ) -> Result<StartedSession, String> {
-    let runtime = resolve_node_runtime(app)?;
+    let runtime = resolve_extension_runtime(app)?;
     let server_js = normalize_for_node(resolve_server_script(app));
 
     if !server_js.exists() {
@@ -268,11 +268,12 @@ fn spawn_host_process(
 
     let mut child_cmd = Command::new(&runtime.path);
     child_cmd
-        .arg("--max-old-space-size=3072")
+        .args(runtime.kind.extension_host_args())
         .arg(&server_js)
         .env("SIDEX_EXTENSIONS_DIR", &user_ext_dir)
         .env("SIDEX_BUILTIN_EXTENSIONS_DIR", &builtin_ext_dir)
         .env("SIDEX_GLOBAL_STORAGE_DIR", &global_store_dir)
+        .env("SIDEX_USER_DATA_DIR", crate::commands::extension_platform::user_data_dir())
         .env("SIDEX_EXTENSION_SEARCH_PATHS", &search_paths_json)
         .env("SIDEX_INIT_DATA_FILE", &init_data_file)
         .env("SIDEX_SESSION_ID", &session_id)

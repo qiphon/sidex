@@ -14,6 +14,7 @@ export interface INodeRuntimeInfo {
   version?: string;
   source: string;
   bundled: boolean;
+  engine?: 'node' | 'bun' | 'unavailable';
 }
 
 export interface IExtensionPathsInfo {
@@ -45,6 +46,7 @@ export interface IExtensionPlatformBootstrap {
   initDataJson: string;
   typescriptBackend?: 'tsrs' | 'tsserver' | 'legacy';
   typescriptEngine?: 'auto' | 'tsrs' | 'tsserver';
+  typescriptRuntime?: 'node' | 'bun' | 'unavailable';
 }
 
 export function wasmTypescriptDiagnostics(uri: string, languageId: string, version: number): Promise<any[]> {

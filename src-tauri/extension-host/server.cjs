@@ -86,7 +86,7 @@ function encodeFrame(opcode, data) {
 
 const SIDEX_DATA_DIR = path.join(os.homedir(), '.sidex');
 const EXTENSIONS_DIR = process.env.SIDEX_EXTENSIONS_DIR || path.join(SIDEX_DATA_DIR, 'extensions');
-const USER_DATA_DIR = path.join(SIDEX_DATA_DIR, 'data');
+const USER_DATA_DIR = process.env.SIDEX_USER_DATA_DIR || path.join(SIDEX_DATA_DIR, 'data');
 const GLOBAL_STORAGE_DIR = process.env.SIDEX_GLOBAL_STORAGE_DIR || path.join(USER_DATA_DIR, 'User', 'globalStorage');
 
 [EXTENSIONS_DIR, USER_DATA_DIR, GLOBAL_STORAGE_DIR].forEach((d) => {
@@ -187,20 +187,40 @@ class ExtensionHostManager {
     }
 
     const hostPath = path.join(__dirname, 'host.cjs');
-    const child = cp.fork(hostPath, ['--type=extensionHost'], {
+    const bunShim = process.versions.bun ? require('./bun-vscode-shim.cjs').prepareBunVscodeShim() : null;
+    const cleanup = () => {
+      try { fs.unlinkSync(initDataFile); } catch {}
+      if (bunShim) {
+        try { fs.rmSync(bunShim.root, { recursive: true, force: true }); } catch {}
+      }
+    };
+    let child;
+    try {
+      child = cp.fork(hostPath, ['--type=extensionHost'], {
       silent: true,
+      // Bun needs its own CLI flags; Node's --max-old-space-size is not portable.
+      ...(bunShim ? { execArgv: ['--no-install'], serialization: 'json' } : {}),
       env: {
         ...process.env,
         VSCODE_HANDLES_UNCAUGHT_ERRORS: 'true',
         SIDEX_EXTENSION_HOST: 'true',
         SIDEX_INIT_DATA_FILE: initDataFile,
+        ...(bunShim ? {
+          SIDEX_BUN_SHIM_DIR: bunShim.root,
+          NODE_PATH: [bunShim.modules, process.env.NODE_PATH].filter(Boolean).join(path.delimiter),
+        } : {}),
       },
-    });
+      });
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
 
-    const entry = { child, reconnectionToken, initData };
+    const entry = { child, reconnectionToken, initData, cleanup };
     this._sharedEntry = entry;
 
     child.on('exit', (code, signal) => {
+      cleanup();
       log(`ext-host process <${child.pid}> exited: code=${code} signal=${signal}`);
       if (this._sharedEntry === entry) {
         this._sharedEntry = null;
@@ -208,6 +228,7 @@ class ExtensionHostManager {
     });
 
     child.on('error', (err) => {
+      cleanup();
       log(`ext-host process error: ${err.message}`);
       if (this._sharedEntry === entry) {
         this._sharedEntry = null;
@@ -256,6 +277,7 @@ class ExtensionHostManager {
       try {
         this._sharedEntry.child.kill();
       } catch {}
+      this._sharedEntry.cleanup();
       this._sharedEntry = null;
     }
     this._listeners.clear();

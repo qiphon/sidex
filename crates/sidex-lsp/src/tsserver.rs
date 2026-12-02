@@ -105,8 +105,13 @@ pub struct TsServerProcess {
 }
 impl TsServerProcess {
     pub fn start(node: &Path, script: &Path) -> Result<Self, String> {
-        let mut command = Command::new(node);
+        Self::start_with_runtime(node, script, crate::js_runtime::JsRuntimeKind::Node)
+    }
+
+    pub fn start_with_runtime(runtime: &Path, script: &Path, kind: crate::js_runtime::JsRuntimeKind) -> Result<Self, String> {
+        let mut command = Command::new(runtime);
         command
+            .args(kind.tsserver_args())
             .arg(script)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

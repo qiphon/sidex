@@ -51,6 +51,7 @@ pub mod format;
 pub mod go_to;
 pub mod hover_engine;
 pub mod inlay_hints;
+pub mod js_runtime;
 pub mod progress;
 pub mod registry;
 pub mod rename_engine;
