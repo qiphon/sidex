@@ -47,6 +47,8 @@ export interface IExtensionPlatformBootstrap {
   typescriptBackend?: 'tsrs' | 'tsserver' | 'legacy';
   typescriptEngine?: 'auto' | 'tsrs' | 'tsserver';
   typescriptRuntime?: 'node' | 'bun' | 'unavailable';
+  typescriptComponentLoaded?: boolean;
+  typescriptDefinitionFallback?: boolean;
 }
 
 export function wasmTypescriptDiagnostics(uri: string, languageId: string, version: number): Promise<any[]> {

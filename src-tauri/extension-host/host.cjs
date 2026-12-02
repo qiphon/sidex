@@ -982,6 +982,7 @@ class ExtensionHost extends EventEmitter {
   }
 
   _handleGetProviderCapabilities(id) {
+    const started = Date.now();
     const capabilities = {};
     for (const [kind, providers] of Object.entries(this._providers)) {
       if (providers.length > 0) {
@@ -992,6 +993,7 @@ class ExtensionHost extends EventEmitter {
         }));
       }
     }
+    log(`[SideX-JS] provider capabilities kinds=${Object.keys(capabilities).length} elapsed_ms=${Date.now() - started}`);
     return { id, result: capabilities };
   }
 
@@ -5178,24 +5180,42 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
 
   process.on('message', (msg) => {
     if (!msg || typeof msg !== 'object') return;
-    host.emit('inbound', msg);
-    const reply = host.handleMessage(msg);
-    if (reply && typeof reply.then === 'function') {
-      reply.then((r) => {
-        if (r && process.send) process.send({ type: 'sidex:host-reply', reply: r });
-      }).catch(() => {});
-    } else if (reply && process.send) {
-      process.send({ type: 'sidex:host-reply', reply });
-    }
+    const send = reply => { if (reply && process.connected && process.send) process.send({ type: 'sidex:host-reply', reply }); };
+    const fail = () => {
+      log('[SideX-JS] host request failed');
+      if (msg.id != null) send({ id: msg.id, error: 'extension host request failed' });
+    };
+    try {
+      host.emit('inbound', msg);
+      const reply = host.handleMessage(msg);
+      if (reply && typeof reply.then === 'function') reply.then(send, fail);
+      else send(reply);
+    } catch { fail(); }
   });
 
-  // The supervisor can be terminated directly by the desktop application.
-  // Dispose the host when its IPC parent exits, even with open file watchers.
-  process.once('disconnect', () => {
+  // Windows may not deliver disconnect promptly when the supervisor is
+  // terminated by TerminateProcess. Check the actual parent as a backstop.
+  let shuttingDown = false;
+  const shutdown = reason => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    clearInterval(parentWatch);
+    log(`[SideX-JS] extension host shutdown: ${reason}`);
     host.shutdown();
     if (process.versions.bun) require('./bun-vscode-shim.cjs').cleanupBunVscodeShim(process.env.SIDEX_BUN_SHIM_DIR);
     process.exit(0);
-  });
+  };
+  const parentPid = Number(process.env.SIDEX_SUPERVISOR_PID);
+  const parentWatch = setInterval(() => {
+    if (!Number.isSafeInteger(parentPid) || parentPid <= 0) return;
+    try { process.kill(parentPid, 0); }
+    catch (error) {
+      if (error?.code === 'ESRCH') shutdown('supervisor exited');
+    }
+  }, 250);
+  parentWatch.unref?.();
+  process.once('disconnect', () => shutdown('IPC disconnected'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
 
   process.send({ type: 'VSCODE_EXTHOST_IPC_READY' });
   log('extension host process running in IPC mode');

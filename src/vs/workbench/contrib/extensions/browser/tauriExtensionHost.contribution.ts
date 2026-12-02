@@ -67,6 +67,7 @@ import {
 	type IExtensionPlatformBootstrap,
 	type IExtensionManifestSummary,
 } from './extensionPlatformClient.js';
+import { ProviderRequestQueue } from './providerRequestQueue.js';
 import { listen } from '@tauri-apps/api/event';
 import { ITerminalService, ITerminalGroupService } from '../../terminal/browser/terminal.js';
 import { INotificationService, Severity as _Severity } from '../../../../platform/notification/common/notification.js';
@@ -161,6 +162,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _connected = false;
 	private _handshakeSeen = false;
 	private _providerRegistrations: IDisposable[] = [];
+	private readonly _providerRequestQueue = new ProviderRequestQueue();
 	private _documentsSyncInitialized = false;
 	private _activeEditorSyncInitialized = false;
 	private _editorTrackingInitialized = false;
@@ -227,8 +229,14 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._removeUninstalledExtension(event);
 			}
 		}));
+		// Navigation must not wait for the JS extension host to start.
+		this._syncDocumentsToWasm();
+		this._registerWasmProviders();
 		try {
+			const started = Date.now();
+			this.logService.info('[SideX-TS] platform bootstrap started');
 			const bootstrap = await bootstrapExtensionPlatform();
+			this.logService.info(`[SideX-TS] platform bootstrap completed elapsed_ms=${Date.now() - started}`);
 			this._applyBootstrap(bootstrap);
 			if (bootstrap.transport.endpoint) {
 				this._connect(bootstrap.transport.endpoint);
@@ -293,6 +301,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	private _applyBootstrap(bootstrap: IExtensionPlatformBootstrap): void {
 		this._nativeTsEnabled = bootstrap.typescriptBackend === 'tsrs' || bootstrap.typescriptBackend === 'tsserver';
+		this.logService.info(`[SideX-TS] component_loaded=${bootstrap.typescriptComponentLoaded} direct_fallback_ready=${bootstrap.typescriptDefinitionFallback}`);
 		this.logService.info(`[SideX-TS] Provider: ${bootstrap.typescriptBackend ?? 'unknown'}, engine: ${bootstrap.typescriptEngine ?? 'unknown'}, JS runtime: ${bootstrap.typescriptRuntime ?? 'unknown'}`);
 		this.logService.info(`[SideX-JS] Extension host: ${bootstrap.runtime.engine ?? 'unknown'}, bundled: ${bootstrap.runtime.bundled}`);
 		if (this._nativeTsEnabled) {
@@ -670,7 +679,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			this.languageFeatures.definitionProvider.register(wasmLanguages, {
 				provideDefinition: async (model, position, _token) => {
 					try {
+						const started = Date.now();
 						const version = model.getVersionId();
+						this.logService.info(`[SideX-TS] definition request language=${model.getLanguageId()} version=${version} line=${position.lineNumber} column=${position.column}`);
 						await this._syncWasmModel(model);
 						const result = await wasmProvideDefinitionAll(
 							model.uri.toString(),
@@ -680,8 +691,10 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 							position.column - 1,
 						);
 						if (_token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId() || !Array.isArray(result) || !result.length) {
+							this.logService.info(`[SideX-TS] definition discarded or empty cancelled=${_token.isCancellationRequested} count=${Array.isArray(result) ? result.length : 0} elapsed_ms=${Date.now() - started}`);
 							return null;
 						}
+						this.logService.info(`[SideX-TS] definition success count=${result.length} elapsed_ms=${Date.now() - started}`);
 						return result.map((l: any) => this._convertLocation(l));
 					} catch (error) {
 						this.logService.warn('[SideX-TS] WASM definition request failed', error);
@@ -752,7 +765,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			})
 		);
 
-		this.logService.info(`[ExtHost] WASM providers registered for: ${(wasmLanguages as string[]).join(', ')}`);
+		this.logService.info(`[ExtHost] WASM provider routes registered (not component readiness) for: ${(wasmLanguages as string[]).join(', ')}`);
 		this._registerTsNavigationProviders();
 		if (this._nativeTsEnabled) {
 			this._registerNativeTsProviders();
@@ -1442,9 +1455,18 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		);
 	}
 
-	private async _queryAndRegisterProviders(): Promise<void> {
+	private _queryAndRegisterProviders(): Promise<void> {
+		return this._providerRequestQueue.run(() => this._queryProvidersOnce());
+	}
+
+	private async _queryProvidersOnce(): Promise<void> {
+		if (!this._connected || !this._handshakeSeen) { return; }
+		const socket = this._ws;
+		const started = Date.now();
 		try {
 			const caps = await this._request<ProviderCapabilities>('getProviderCapabilities');
+			if (socket !== this._ws || !this._handshakeSeen) { return; }
+			this.logService.info(`[SideX-JS] provider capabilities kinds=${Object.keys(caps ?? {}).length} elapsed_ms=${Date.now() - started}`);
 			if (!caps || Object.keys(caps).length === 0) {
 				if (!this._capabilitiesQueried && this._connected && this._capabilityRetryCount < 5) {
 					this._capabilityRetryCount++;
@@ -1464,7 +1486,14 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			this._capabilityRetryTimer = undefined;
 			this._registerProviders(caps);
 		} catch (e) {
-			this.logService.warn('[ExtHost] Could not get provider capabilities:', e);
+			this.logService.warn(`[ExtHost] Could not get provider capabilities elapsed_ms=${Date.now() - started}:`, e);
+			if (socket === this._ws && this._connected && this._handshakeSeen && !this._capabilityRetryTimer && this._capabilityRetryCount < 5) {
+				this._capabilityRetryCount++;
+				this._capabilityRetryTimer = setTimeout(() => {
+					this._capabilityRetryTimer = undefined;
+					this._queryAndRegisterProviders();
+				}, 1000);
+			}
 		}
 	}
 

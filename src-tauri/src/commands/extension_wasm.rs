@@ -15,7 +15,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 // tsserver process manager
 // ---------------------------------------------------------------------------
 
-use sidex_lsp::tsserver::{change_arguments, decode_file_uri, open_arguments, parse_request, project_root, TsServerProcess};
+use sidex_lsp::tsserver::{change_arguments, decode_file_uri, open_arguments, parse_request, project_root, DirectTsNavigation, TsServerProcess};
 use sidex_lsp::js_runtime::JsRuntimeKind;
 
 /// Locate a JavaScript entry point rather than passing a Windows .cmd shim to Node.
@@ -1632,7 +1632,7 @@ impl WasmHostState {
             let node = self.tsserver_node.clone().or_else(|| std::env::var_os("SIDEX_NODE_BINARY").map(std::path::PathBuf::from))
                 .unwrap_or_else(|| std::path::PathBuf::from("node"));
             self.tsserver = Some(TsServerProcess::start_with_runtime(&node, &script, self.tsserver_kind)?);
-            log::info!("[SideX-TS] tsserver process started with {}", self.tsserver_kind.as_str());
+            log::info!(target: "sidex_navigation", "[SideX-TS] tsserver process started with {}", self.tsserver_kind.as_str());
         }
         self.tsserver.as_mut().ok_or("tsserver unavailable".into())
     }
@@ -1816,7 +1816,7 @@ impl WasmHostState {
                 if matches!(command.as_str(), "definition" | "references" | "definitionAndBoundSpan") {
                     let body = &response["body"];
                     let count = body.as_array().or_else(||body["refs"].as_array()).or_else(||body["definitions"].as_array()).map_or(0, Vec::len);
-                    log::info!("[SideX-TS] {command} success={} locations={count}", response["success"]);
+                    log::info!(target: "sidex_navigation", "[SideX-TS] {command} success={} locations={count}", response["success"]);
                 }
                 serde_json::to_string(&response).map_err(|e|e.to_string())
             }
@@ -1944,6 +1944,7 @@ pub struct WasmExtensionRuntime {
 }
 
 struct WasmRuntimeState {
+    direct_navigation: Option<DirectTsNavigation>,
     engine: Engine,
     linker: Linker<WasmHostState>,
     extensions: HashMap<String, LoadedWasmExtension>,
@@ -1973,6 +1974,7 @@ impl WasmExtensionRuntime {
 
         Ok(Self {
             inner: Mutex::new(WasmRuntimeState {
+                direct_navigation: None,
                 engine,
                 linker,
                 extensions: HashMap::new(),
@@ -2000,10 +2002,10 @@ impl WasmExtensionRuntime {
             wasm_path.display()
         );
 
-        let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
-
-        let component = Component::from_file(&guard.engine, &wasm_path)
+        let engine = self.inner.lock().map_err(|e| e.to_string())?.engine.clone();
+        let component = Component::from_file(&engine, &wasm_path)
             .map_err(|e| format!("failed to load wasm component {}: {e}", wasm_path.display()))?;
+        let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
 
         let mut store = Store::new(&guard.engine, WasmHostState::new());
 
@@ -2054,6 +2056,9 @@ impl WasmExtensionRuntime {
 
     pub fn configure_typescript(&self, node: Option<std::path::PathBuf>, script: Option<std::path::PathBuf>, backend: &'static str, native_binary: Option<std::path::PathBuf>, kind: JsRuntimeKind) {
         if let Ok(mut guard) = self.inner.lock() {
+            if guard.tsserver_node != node || guard.tsserver_script != script || guard.tsserver_kind != kind {
+                guard.direct_navigation = node.clone().zip(script.clone()).map(|(runtime, script)| DirectTsNavigation::new(runtime, script, kind));
+            }
             guard.tsserver_node = node.clone();
             guard.tsserver_kind = kind;
             guard.tsserver_script = script.clone();
@@ -2144,6 +2149,7 @@ impl WasmExtensionRuntime {
     pub fn close_document(&self, uri: &str) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.shared_documents.remove(uri);
+            if let Some(nav) = guard.direct_navigation.as_mut() { let _ = nav.close_document(uri); }
             for ext in guard.extensions.values_mut() {
                 let state = ext.store.data_mut();
                 state.documents.remove(uri);
@@ -2168,6 +2174,9 @@ impl WasmExtensionRuntime {
 
     pub fn sync_workspace_folders(&self, folders: &[String]) {
         if let Ok(mut guard) = self.inner.lock() {
+            if guard.shared_workspace_folders != folders {
+                if let Some(nav) = guard.direct_navigation.as_mut() { nav.reset(); }
+            }
             guard.shared_workspace_folders = folders.to_vec();
             for ext in guard.extensions.values_mut() {
                 let state = ext.store.data_mut();
@@ -2607,7 +2616,18 @@ pub async fn wasm_provide_definition_all(
     character: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let runtime = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+    let started = std::time::Instant::now();
+    let mut guard = runtime.inner.lock().map_err(|e| e.to_string())?;
+    let is_ts = sidex_lsp::tsrs::is_typescript_language(&language_id);
+    if is_ts {
+        log::info!(target: "sidex_navigation", "[SideX-TS] definition start version={version} line={line} column={character} component_loaded={} fallback_ready={} lock_wait_ms={}", guard.extensions.contains_key("sidex.typescript-language"), guard.direct_navigation.is_some(), started.elapsed().as_millis());
+        if !guard.shared_documents.get(&uri).is_some_and(|d| d.version == version) {
+            log::warn!(target: "sidex_navigation", "[SideX-TS] definition skipped: stale or missing document");
+            return Ok(vec![]);
+        }
+    }
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let pos = make_position(line, character);
 
@@ -2631,7 +2651,29 @@ pub async fn wasm_provide_definition_all(
             }
         }
     }
+    if is_ts && all_locs.is_empty() && guard.ts_backend != "tsrs" {
+        let WasmRuntimeState { direct_navigation, shared_documents, shared_workspace_folders, .. } = &mut *guard;
+        if let Some(nav) = direct_navigation {
+            log::info!(target: "sidex_navigation", "[SideX-TS] definition trying direct tsserver");
+            let fallback = (|| {
+                for (doc_uri, doc) in shared_documents.iter() {
+                    if sidex_lsp::tsrs::is_typescript_language(&doc.language_id) && decode_file_uri(doc_uri).is_ok() {
+                        nav.sync_document(doc_uri, &doc.text, &doc.language_id, shared_workspace_folders)?;
+                    }
+                }
+                nav.definition(&uri, line, character)
+            })();
+            match fallback {
+                Ok(locations) => all_locs = locations,
+                Err(error) => log::warn!(target: "sidex_navigation", "[SideX-TS] direct tsserver definition failed: {error}"),
+            }
+        } else {
+            log::warn!(target: "sidex_navigation", "[SideX-TS] direct tsserver unavailable: runtime or script missing");
+        }
+    }
+    if is_ts { log::info!(target: "sidex_navigation", "[SideX-TS] definition finished count={} elapsed_ms={}", all_locs.len(), started.elapsed().as_millis()); }
     Ok(all_locs)
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// Broadcast references request to all loaded WASM extensions.

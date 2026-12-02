@@ -14,7 +14,10 @@ export const runtimes = [
   { name: 'bun', binary: bun, args: ['--no-install'], available: hasBun },
 ];
 export function fixture(prefix) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  // tsserver resolves dependency paths through realpath; on Darwin /var
+  // is an alias for /private/var and on Windows TEMP may use 8.3 names.
+  // Canonicalize the fixture, keeping every definition assertion intact.
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   return {
     root,
     write(name, content) {

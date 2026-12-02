@@ -2,6 +2,7 @@
 //! process receives native filesystem paths and structured protocol messages.
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
@@ -94,6 +95,65 @@ pub fn change_arguments(file: &Path, old: &str, new: &str) -> Result<Vec<Value>,
         let one=|n:u32|n.checked_add(1).ok_or("position exceeds tsserver limits");
         Ok(json!({"file":file,"line":one(range.start.line)?,"offset":one(range.start.character)?,"endLine":one(range.end.line)?,"endOffset":one(range.end.character)?,"insertString":change.text}))
     }).collect()
+}
+
+/// Independent navigation session for installations without a working WASM guest.
+pub struct DirectTsNavigation {
+    runtime: PathBuf,
+    script: PathBuf,
+    kind: crate::js_runtime::JsRuntimeKind,
+    process: Option<TsServerProcess>,
+    documents: HashMap<PathBuf, String>,
+}
+impl DirectTsNavigation {
+    pub fn new(runtime: PathBuf, script: PathBuf, kind: crate::js_runtime::JsRuntimeKind) -> Self {
+        Self { runtime, script, kind, process: None, documents: HashMap::new() }
+    }
+    pub fn reset(&mut self) { self.process = None; self.documents.clear(); }
+    pub fn sync_document(&mut self, uri: &str, text: &str, language: &str, folders: &[String]) -> Result<(), String> {
+        let file = decode_file_uri(uri)?;
+        let result = (|| {
+            if self.process.is_none() {
+                self.process = Some(TsServerProcess::start_with_runtime(&self.runtime, &self.script, self.kind)?);
+            }
+            let server = self.process.as_mut().unwrap();
+            if let Some(old) = self.documents.get(&file) {
+                for change in change_arguments(&file, old, text)? { server.notify("change", &change)?; }
+            } else {
+                server.notify("open", &open_arguments(&file, text, language, folders)?)?;
+            }
+            self.documents.insert(file, text.to_owned());
+            Ok(())
+        })();
+        if result.is_err() { self.reset(); }
+        result
+    }
+    pub fn close_document(&mut self, uri: &str) -> Result<(), String> {
+        let file = decode_file_uri(uri)?;
+        if self.documents.remove(&file).is_some() {
+            if let Some(server) = self.process.as_mut() {
+                if let Err(error) = server.notify("close", &json!({"file":file})) { self.reset(); return Err(error); }
+            }
+        }
+        Ok(())
+    }
+    pub fn definition(&mut self, uri: &str, line: u32, character: u32) -> Result<Vec<Value>, String> {
+        let file = decode_file_uri(uri)?;
+        if !self.documents.contains_key(&file) { return Err("document not synchronized".into()); }
+        let line = line.checked_add(1).ok_or("invalid line")?;
+        let offset = character.checked_add(1).ok_or("invalid offset")?;
+        let result = self.process.as_mut().ok_or("missing tsserver process")?.request("definition", &json!({"file":file,"line":line,"offset":offset}));
+        let response = match result { Ok(response) => response, Err(error) => { self.reset(); return Err(error); } };
+        if response["success"] != true {
+            log::warn!(target: "sidex_navigation", "[SideX-TS] direct tsserver reported unsuccessful definition response");
+            return Ok(vec![]);
+        }
+        Ok(response["body"].as_array().into_iter().flatten().filter_map(|location| {
+            let uri = url::Url::from_file_path(location["file"].as_str()?).ok()?;
+            let position = |p: &Value| Some(json!({"line":p["line"].as_u64()?.checked_sub(1)?,"character":p["offset"].as_u64()?.checked_sub(1)?}));
+            Some(json!({"uri":uri.to_string(),"range":{"start":position(&location["start"])?,"end":position(&location["end"])?}}))
+        }).collect())
+    }
 }
 
 pub struct TsServerProcess {

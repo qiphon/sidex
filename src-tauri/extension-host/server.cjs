@@ -204,6 +204,7 @@ class ExtensionHostManager {
         ...process.env,
         VSCODE_HANDLES_UNCAUGHT_ERRORS: 'true',
         SIDEX_EXTENSION_HOST: 'true',
+        SIDEX_SUPERVISOR_PID: String(process.pid),
         SIDEX_INIT_DATA_FILE: initDataFile,
         ...(bunShim ? {
           SIDEX_BUN_SHIM_DIR: bunShim.root,

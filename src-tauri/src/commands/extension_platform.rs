@@ -873,6 +873,7 @@ pub async fn extension_platform_bootstrap(
     let node_path = ts_runtime.as_ref().map(|n|PathBuf::from(&n.path));
     let ts_kind = ts_runtime.as_ref().map(|n|n.kind).unwrap_or_default();
     let tsserver_ready = node_path.is_some() && bundled_tsserver.is_some();
+    log::info!(target: "sidex_navigation", "[SideX-TS] bootstrap runtime={} tsserver_script_present={} component_manifest_present={} backend={backend}", ts_kind.as_str(), bundled_tsserver.is_some(), manifests.iter().any(|m| m.id == "sidex.typescript-language"));
     wasm_runtime.configure_typescript(node_path, bundled_tsserver, backend, native_binary, ts_kind);
     // Do not suppress the Node TS extension until the native component truly
     // loaded. Only this component is awaited; other WASM loads stay deferred.
@@ -898,9 +899,9 @@ pub async fn extension_platform_bootstrap(
         },
         None => None,
     };
-    log::info!("[SideX-TS] selected backend={backend} component_loaded={typescript_loaded} tsserver_ready={tsserver_ready} node_available={}",node.is_some());
+    log::info!(target: "sidex_navigation", "[SideX-TS] selected backend={backend} component_loaded={typescript_loaded} tsserver_ready={tsserver_ready} node_available={}",node.is_some());
     if !typescript_loaded {
-        log::warn!("[SideX-TS] TypeScript component unavailable; using legacy extension only if installed");
+        log::warn!(target: "sidex_navigation", "[SideX-TS] TypeScript component unavailable; direct fallback ready={}", tsserver_ready && backend != "tsrs");
     }
 
     let wasm_manifests: Vec<ExtensionManifest> = manifests
@@ -951,6 +952,8 @@ pub async fn extension_platform_bootstrap(
         "typescriptRuntime": ts_runtime.as_ref().map(|n| n.kind.as_str()).unwrap_or("unavailable"),
         "typescriptBackend": if typescript_loaded { if backend == "tsserver" { "tsserver" } else { "tsrs" } } else { "legacy" },
         "typescriptEngine": backend,
+        "typescriptComponentLoaded": typescript_loaded,
+        "typescriptDefinitionFallback": tsserver_ready && backend != "tsrs",
         "paths": {
             "serverScript": dunce::simplified(&resolve_server_script(&app)).to_string_lossy(),
             "builtinExtensionsDir": dunce::simplified(&resolve_builtin_extensions_dir(&app)).to_string_lossy(),

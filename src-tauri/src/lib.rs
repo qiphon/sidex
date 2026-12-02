@@ -668,6 +668,16 @@ pub fn run() {
                         .level(log::LevelFilter::Info)
                         .build(),
                 )?;
+            } else {
+                app.handle().plugin(
+                    tauri_plugin_log::Builder::default()
+                        .level(log::LevelFilter::Info)
+                        .filter(|metadata| metadata.target() == "sidex_navigation")
+                        .targets([tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
+                            file_name: Some("sidex-navigation".into()),
+                        })])
+                        .build(),
+                )?;
             }
 
             #[allow(unexpected_cfgs)]
