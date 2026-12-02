@@ -13,6 +13,15 @@ impl JsRuntimeKind {
         if value.is_some_and(|v| v.eq_ignore_ascii_case("bun")) { Self::Bun } else { Self::Node }
     }
 
+    /// Desktop defaults to Bun, with Node as its compatible fallback.
+    /// A role-specific choice overrides the shared preference.
+    pub fn desktop_runtime_order(role: Option<&str>, shared: Option<&str>) -> &'static [Self] {
+        match Self::from_preference(role.or(shared).or(Some("bun"))) {
+            Self::Bun => &[Self::Bun, Self::Node],
+            Self::Node => &[Self::Node],
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self { Self::Node => "node", Self::Bun => "bun" }
     }

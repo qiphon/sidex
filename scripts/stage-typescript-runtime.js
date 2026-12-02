@@ -111,8 +111,8 @@ export async function stageDesktopLanguageResources({ root = process.cwd(), plat
   console.log(`Desktop language resources staged (${platform}, Node ${NODE_VERSION}, TSRS ${TSRS_VERSION})`);
 }
 
-// Preview installers can carry Bun alongside Node until the release matrix
-// and extension compatibility tests justify removing the fallback.
+// Desktop installers carry Bun alongside Node to provide an offline default
+// runtime and a compatibility fallback.
 export async function stageBunRuntimeResources({ root = process.cwd(), platform = process.platform, unpack = unpackNpmPackage } = {}) {
   if (!['darwin', 'win32', 'linux'].includes(platform)) throw new Error(`Unsupported desktop platform: ${platform}`);
   const host = path.join(root, 'src-tauri', 'extension-host');
@@ -140,19 +140,34 @@ export async function stageBunRuntimeResources({ root = process.cwd(), platform 
       fs.rmSync(temp, { recursive: true, force: true });
     }
   }
-  console.log(`Optional desktop Bun runtime staged (${platform}, Bun ${BUN_VERSION})`);
+  console.log(`Desktop Bun runtime staged (${platform}, Bun ${BUN_VERSION})`);
+}
+
+function verifyPackagedBun(binary, root) {
+  const tests = fs.readdirSync(path.join(root, 'tests/bun-migration')).filter(name => name.endsWith('.test.mjs'))
+    .map(name => path.join(root, 'tests/bun-migration', name));
+  execFileSync(process.execPath, ['--test', ...tests], {
+    cwd: root,
+    stdio: 'inherit',
+    env: { ...process.env, SIDEX_TEST_BUN_BINARY: binary, SIDEX_REQUIRE_BUN_TESTS: '1' },
+  });
+}
+
+// The ordinary Tauri build invokes this path. Do not silently ship a
+// Node-only installer when Bun staging or its compatibility suite fails.
+export async function stageDesktopRuntimeResources({
+  root = process.cwd(), platform = process.platform, arch = process.arch,
+  unpack = unpackNpmPackage, verify = verifyPackagedBun,
+} = {}) {
+  if (!['x64','arm64'].includes(arch)) throw new Error(`Unsupported desktop architecture: ${arch}`);
+  await stageDesktopLanguageResources({ root, platform, unpack });
+  await stageBunRuntimeResources({ root, platform, unpack });
+  const executable = platform === 'win32' ? 'bun.exe' : 'bun';
+  const binary = path.resolve(root, 'src-tauri', 'extension-host', 'runtime', `${platform}-${arch}`, 'bun/bin', executable);
+  requireFile(binary, 'Bun executable for build host');
+  await verify(binary, root);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  await stageDesktopLanguageResources();
-  if (process.env.SIDEX_BUNDLE_BUN === '1') {
-    await stageBunRuntimeResources();
-    const executable = process.platform === 'win32' ? 'bun.exe' : 'bun';
-    const binary = path.resolve('src-tauri', 'extension-host', 'runtime', `${process.platform}-${process.arch}`, 'bun/bin', executable);
-    const tests = fs.readdirSync('tests/bun-migration').filter(name => name.endsWith('.test.mjs'))
-      .map(name => path.join('tests/bun-migration', name));
-    execFileSync(process.execPath, ['--test', ...tests], {
-      stdio: 'inherit', env: { ...process.env, SIDEX_TEST_BUN_BINARY: binary, SIDEX_REQUIRE_BUN_TESTS: '1' },
-    });
-  }
+  await stageDesktopRuntimeResources();
 }

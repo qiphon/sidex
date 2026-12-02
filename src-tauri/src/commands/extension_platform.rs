@@ -444,10 +444,12 @@ fn resolve_bun_runtime(app: &AppHandle) -> Option<ResolvedNode> {
 }
 
 fn resolve_preferred_runtime(app: &AppHandle, role: &str) -> Result<ResolvedNode, String> {
-    let preference = std::env::var(role).ok().or_else(|| std::env::var("SIDEX_JS_RUNTIME").ok());
-    if JsRuntimeKind::from_preference(preference.as_deref()) == JsRuntimeKind::Bun {
+    let preference = std::env::var(role).ok();
+    let shared = std::env::var("SIDEX_JS_RUNTIME").ok();
+    let order = JsRuntimeKind::desktop_runtime_order(preference.as_deref(), shared.as_deref());
+    if order.contains(&JsRuntimeKind::Bun) {
         if let Some(runtime) = resolve_bun_runtime(app) { return Ok(runtime); }
-        log::warn!("[SideX-JS] Bun requested for {role} but unavailable; falling back to Node");
+        log::warn!("[SideX-JS] Preferred Bun runtime for {role} unavailable; falling back to Node");
     }
     resolve_node_runtime(app)
 }

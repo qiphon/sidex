@@ -1,8 +1,9 @@
 # Oxc / TSRS native TypeScript backend
 
 Implementation milestone: initial native TS/JS language service integration.
-Desktop builds ship the WASM language component, TSRS and a Node/tsserver
-fallback. The default auto mode prefers TSRS but does not claim complete VS
+Desktop builds ship the WASM language component, TSRS and a tsserver
+fallback that runs on Bun by default (Node is retained for compatibility).
+The default auto mode prefers TSRS but does not claim complete VS
 Code extension parity.
 
 ## Run the preview
@@ -33,8 +34,9 @@ an actual executable file. If not set, the backend searches the app's
 architecture-specific runtime resource and then PATH for `tsrs`.
 No language-server binary is downloaded automatically at runtime.
 
-Set `SIDEX_TS_BACKEND=tsserver` to force the existing tsserver/Node route through
-the same WASM component. Without an override, auto mode falls back to tsserver
+Set `SIDEX_TS_BACKEND=tsserver` to force the tsserver route through
+the same WASM component. Set `SIDEX_TS_RUNTIME=node` to select Node instead
+of the default Bun runtime for tsserver. Without a backend override, auto mode falls back to tsserver
 when TSRS fails or returns no navigation locations. The platform suppresses
 the equivalent Node TypeScript language extension only after the WASM component
 loads successfully. Other third-party extensions
@@ -46,9 +48,11 @@ documents.
 
 Tauri's before-build command runs `npm run build:desktop`. This builds the
 frontend, stages the npm TypeScript runtime, copies built WASM components with
-self-contained manifests, and stages pinned Node 24.22.3 and TSRS 7.1.0-beta.tsrs5
+self-contained manifests, and stages pinned Bun 1.4.5, Node 24.22.3 and TSRS 7.1.0-beta.tsrs5
 runtimes for x64 and arm64 on the build platform. The application resolves
 resources relative to its installed bundle instead of the build machine.
+Every desktop build runs the Bun compatibility suite using the staged host
+architecture executable before bundling.
 
 Build the TypeScript WASM component first using the command above. Missing
 required TypeScript resources fail the desktop build rather than silently

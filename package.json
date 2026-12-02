@@ -9,7 +9,7 @@
     "dev": "npm run setup && node --max-old-space-size=8192 node_modules/vite/bin/vite.js",
     "build": "npm run setup && npm run test:release && node --max-old-space-size=12288 node_modules/vite/bin/vite.js build",
     "build:desktop": "npm run build && node scripts/stage-typescript-runtime.js",
-    "build:desktop:bun": "cross-env SIDEX_BUNDLE_BUN=1 npm run build:desktop",
+    "build:desktop:bun": "npm run build:desktop",
     "postbuild": "node scripts/postbuild.js && node scripts/verify-build-resources.js",
     "preview": "vite preview",
     "tauri": "cross-env PATH=\"$PWD/scripts/bin:$PATH\" tauri",

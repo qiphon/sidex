@@ -1,22 +1,24 @@
-# SideX Bun runtime migration (opt-in preview)
+# SideX Bun runtime migration (Bun by default)
 
-The desktop default remains Node.js. Bun is an experimentally selectable
-runtime for the extension host and tsserver (the native Oxc/TSRS engine is
-unchanged). Do not remove Node until the cross-platform acceptance gates pass.
+Bun is the desktop default for the extension host and tsserver. The native
+Oxc/TSRS engine is unchanged. Node.js remains bundled as a compatibility
+fallback until the cross-platform acceptance gates pass.
 
 ## Try it
 
 Install Bun 1.4.5 or point SideX at its executable. From a development shell:
 
 ```sh
-SIDEX_BUN_BINARY=/absolute/path/to/bun SIDEX_JS_RUNTIME=bun npm run tauri dev
+SIDEX_BUN_BINARY=/absolute/path/to/bun npm run tauri dev
 ```
 
 Use separate overrides to isolate regressions:
 
 | Setting | Meaning |
 | --- | --- |
+| No override | Prefer Bun for both roles, fall back to Node |
 | `SIDEX_JS_RUNTIME=bun` | Request Bun for both roles |
+| `SIDEX_JS_RUNTIME=node` | Use Node for both roles |
 | `SIDEX_TS_RUNTIME=bun` | Request Bun only for tsserver |
 | `SIDEX_EXTENSION_RUNTIME=bun` | Request Bun only for the extension host |
 | `SIDEX_TS_RUNTIME=node` or `SIDEX_EXTENSION_RUNTIME=node` | Override shared preference for one role |
@@ -53,21 +55,22 @@ SIDEX_TEST_BUN_BINARY=/absolute/path/to/bun npm run test:bun
 SIDEX_TEST_BUN_BINARY=/absolute/path/to/bun cargo test -p sidex-lsp --locked --test js_runtime
 ```
 
-Normal release tests also run the Node baseline and run Bun cases when Bun is
-available. The explicit Bun test command fails if Bun is missing. The preview
+Normal frontend release tests run the Node baseline and run Bun cases when Bun is
+available. The explicit Bun test command fails if Bun is missing. Every
 desktop build stages pinned Bun for the target OS's x64 and arm64 variants
 alongside Node and TSRS, and runs the same tests with the staged host-arch
 Bun executable before bundling:
 
 ```sh
 # Build WASM components first as described in OXC_MIGRATION.md.
-npm run build:desktop:bun
+npm run build:desktop
 # For an actual Tauri installer:
-SIDEX_BUNDLE_BUN=1 npx tauri build
+npx tauri build
 ```
 
-The normal release does not download Bun by default. This avoids increasing
-the shipped installer size until the runtime replacement is approved.
+If Bun cannot be staged or tested, desktop packaging fails rather than
+silently producing a Node-only installer. Node and Bun are both included
+for now, so the installer will be larger until the fallback is removed.
 
 ## Acceptance matrix
 
@@ -84,5 +87,5 @@ the shipped installer size until the runtime replacement is approved.
 
 The counts reported by the test runner include both engines and nested checks;
 they are not a claim that all 80 distinct product acceptance cases are closed.
-Keep Node as the default until the remaining gates and full existing
+Keep Node available as the fallback until the remaining gates and full existing
 regression suite pass.

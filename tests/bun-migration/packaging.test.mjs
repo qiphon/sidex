@@ -5,6 +5,43 @@ import path from 'node:path';
 import { fixture } from './helpers.mjs';
 import * as staging from '../../scripts/stage-typescript-runtime.js';
 
+test('normal desktop build always stages Bun and verifies its actual host architecture, while retaining Node fallback', async () => {
+  const f = fixture('sidex-default-bun-');
+  try {
+    const component = 'typescript_language_extension.wasm';
+    f.write('extensions-rust/typescript-language-extension/sidex.toml',
+      `[extension]\nid = "sidex.typescript-language"\nwasm = "../target/wasm32-wasip2/release/${component}"\n`);
+    f.write('extensions-rust/target/wasm32-wasip2/release/' + component, Buffer.from([0,97,115,109,13,0,1,0]));
+    f.write('src-tauri/extension-host/typescript/lib/tsserver.js', 'server');
+    const packages = [];
+    const unpack = async (spec, dest) => {
+      packages.push(spec);
+      fs.mkdirSync(dest,{recursive:true});
+      if (spec.startsWith('@tsrs/')) {
+        fs.writeFileSync(path.join(dest,'tsrs'),'binary');
+        fs.writeFileSync(path.join(dest,'lib.d.ts'),'library');
+      } else {
+        fs.mkdirSync(path.join(dest,'bin'),{recursive:true});
+        fs.writeFileSync(path.join(dest,'bin',spec.startsWith('@oven/')?'bun':'node'),'binary');
+      }
+    };
+    const verified = [];
+    await staging.stageDesktopRuntimeResources({root:f.root,platform:'linux',arch:'arm64',unpack,verify:async (binary,root)=>{
+      assert.equal(root,f.root);
+      assert.ok(fs.existsSync(binary));
+      verified.push(binary);
+    }});
+    assert.deepEqual(verified,[path.join(f.root,'src-tauri/extension-host/runtime/linux-arm64/bun/bin/bun')]);
+    for(const arch of ['x64','arm64']){
+      for(const binary of ['bun/bin/bun','node/bin/node','tsrs/tsrs']){
+        assert.ok(fs.existsSync(path.join(f.root,'src-tauri/extension-host/runtime/linux-'+arch,binary)),binary);
+      }
+    }
+    assert.equal(packages.length,6);
+    await assert.rejects(staging.stageDesktopRuntimeResources({root:f.root,platform:'linux',arch:'x64',unpack,verify:async()=>{throw new Error('Bun verification failed');}}),/Bun verification failed/);
+  } finally {f.dispose();}
+});
+
 for (const platform of ['linux','darwin','win32']) {
   test(`Bun packaging: ${platform} x64 and arm64, reuse and missing executable`,async t=>{
     const f=fixture('sidex-bun-packaging-');
