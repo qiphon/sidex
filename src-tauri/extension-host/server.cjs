@@ -281,15 +281,26 @@ class ExtensionHostManager {
     return false;
   }
 
-  shutdown() {
-    if (this._sharedEntry) {
-      try {
-        this._sharedEntry.child.kill();
-      } catch {}
-      this._sharedEntry.cleanup();
-      this._sharedEntry = null;
-    }
+  async shutdown() {
+    const entry = this._sharedEntry;
+    this._sharedEntry = null;
     this._listeners.clear();
+    if (!entry) return;
+    const child = entry.child;
+    try {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      await new Promise(resolve => {
+        let timer;
+        const finish = () => { clearTimeout(timer); child.removeListener('exit', finish); child.removeListener('error', finish); resolve(); };
+        child.once('exit', finish);
+        child.once('error', finish);
+        timer = setTimeout(() => { try { child.kill(); } catch { finish(); } }, 4000);
+        try {
+          if (child.connected) child.send({ type: 'sidex:supervisor-shutdown' }, () => {});
+          else child.kill();
+        } catch { try { child.kill(); } catch { finish(); } }
+      });
+    } finally { entry.cleanup(); }
   }
 }
 
@@ -708,11 +719,14 @@ async function main() {
     log(`listening on 127.0.0.1:${port} (session=${process.env.SIDEX_SESSION_ID || 'unknown'})`);
   });
 
-  const shutdown = () => {
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     log('shutting down');
-    hostManager.shutdown();
     server.close();
-    process.exit(0);
+    try { await hostManager.shutdown(); }
+    finally { process.exit(0); }
   };
 
   process.on('SIGTERM', shutdown);

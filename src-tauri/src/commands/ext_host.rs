@@ -102,8 +102,7 @@ impl ExtensionPlatformSupervisor {
     pub fn stop(&self) -> Result<(), String> {
         let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
         if let Some(mut session) = guard.session.take() {
-            let _ = session.child.kill();
-            let _ = session.child.wait();
+            kill_session(&mut session);
             log::info!("[ext-host] stopped");
         }
         Ok(())
@@ -398,8 +397,17 @@ fn ensure_session(guard: &mut SupervisorState, app: &AppHandle) -> Result<(), St
 
 #[allow(dead_code)]
 fn kill_session(session: &mut ExtHostSession) {
-    let _ = session.child.kill();
-    let _ = session.child.wait();
+    // Closing the supervisor's stdin requests graceful shutdown on every OS;
+    // Windows signals are forceful and cannot promise plugin deactivation.
+    drop(session.child.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        match session.child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            _ => { let _ = session.child.kill(); let _ = session.child.wait(); break; }
+        }
+    }
     log::info!(
         "extension host stopped (session={}, uptime={}s)",
         session.session_id,

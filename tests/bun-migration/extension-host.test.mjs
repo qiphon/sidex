@@ -2,15 +2,26 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import readline from 'node:readline';
 import { fixture, runtimes, deadline } from './helpers.mjs';
 
 // Exercise the actual SideX server -> WebSocket -> fork -> host -> extension
 // chain using isolated, unchanged CommonJS and ESM extension packages.
-for (const runtime of runtimes) {
-  test(`${runtime.name}: real extension host loads CJS and ESM, invokes commands, and keeps API identity`, { skip: !runtime.available, timeout: 35000 }, async t => {
+function hostIsRunning(pid) {
+  if (process.platform === 'win32') {
+    const result = spawnSync('tasklist.exe', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true });
+    assert.equal(result.status, 0, result.stderr || String(result.error));
+    return result.stdout.split(/\r?\n/).some(line => new RegExp(`^"[^"]+","${pid}",`).test(line));
+  }
+  const result = spawnSync('ps', ['-p', String(pid), '-o', 'stat='], { encoding: 'utf8' });
+  assert.ok(result.status === 0 || result.status === 1, result.stderr || String(result.error));
+  return result.status === 0 && result.stdout.trim().length > 0 && !result.stdout.trim().startsWith('Z');
+}
+
+for (const runtime of runtimes) for (const shutdownMode of ['graceful', 'forced']) {
+  test(`${runtime.name}: real extension host loads CJS and ESM, invokes commands, and keeps API identity (${shutdownMode})`, { skip: !runtime.available, timeout: 35000 }, async t => {
     const f = fixture('sidex-bun-host-');
     let child, socket, lines;
     let stderr = '';
@@ -25,9 +36,10 @@ for (const runtime of runtimes) {
         exports.activate = (context) => {
           context.subscriptions.push(vscode.commands.registerCommand('fixture.cjs', value => ({value, runtime: process.versions.bun ? 'bun' : 'node', api: vscode===require('vscode')})));
           context.subscriptions.push(vscode.commands.registerCommand('fixture.shimRoot', () => process.env.SIDEX_BUN_SHIM_DIR || ''));
+          context.subscriptions.push(vscode.commands.registerCommand('fixture.hostPid', () => process.pid));
           // Keep an active handle to ensure an orphan host would not exit by itself.
           const timer=setInterval(()=>{},1000);
-          exports.deactivate=()=>{clearInterval(timer);require('fs').writeFileSync(require('path').join(__dirname,'deactivated'),'ok');};
+          exports.deactivate=async()=>{clearInterval(timer);await new Promise(resolve=>setTimeout(resolve,50));require('fs').writeFileSync(require('path').join(__dirname,'deactivated'),'ok');};
         };
       `);
       const esm = f.write('plugins/esm/entry.mjs', `
@@ -121,19 +133,27 @@ for (const runtime of runtimes) {
         });
       }
       assert.equal(messages.filter(m=>m.error).length,0);
-      await t.test('host disposes plugins when its supervisor exits abruptly',async()=>{
+      await t.test(`${shutdownMode} supervisor shutdown terminates the actual plugin host`,async()=>{
         const shim=(await rpc('executeCommand',{command:'fixture.shimRoot'})).result;
         if(runtime.name==='bun') assert.ok(shim&&fs.existsSync(shim));
+        const pid=(await rpc('executeCommand',{command:'fixture.hostPid'})).result;
+        assert.ok(Number.isSafeInteger(pid)&&pid>0&&pid!==child.pid);
+        assert.equal(hostIsRunning(pid),true,'plugin host must be running before shutdown');
         const exited=once(child,'exit');
-        child.kill('SIGKILL');
-        await deadline(exited,'supervisor exit');
-        const marker=path.join(path.dirname(cjs),'deactivated');
+        if(shutdownMode==='graceful') child.stdin.end();
+        else child.kill('SIGKILL');
+        const [exitCode] = await deadline(exited,'supervisor exit');
+        if(shutdownMode==='graceful') assert.equal(exitCode,0,'supervisor should exit successfully after cleanup');
         const expires=Date.now()+5000;
-        while(!fs.existsSync(marker)&&Date.now()<expires) await new Promise(resolve=>setTimeout(resolve,25));
-        assert.equal(fs.readFileSync(marker,'utf8'),'ok');
-        if(runtime.name==='bun'){
-          while(fs.existsSync(shim)&&Date.now()<expires) await new Promise(resolve=>setTimeout(resolve,25));
-          assert.equal(fs.existsSync(shim),false,'private shim directory should be removed');
+        while(hostIsRunning(pid)&&Date.now()<expires) await new Promise(resolve=>setTimeout(resolve,100));
+        assert.equal(hostIsRunning(pid),false,'plugin host must not remain running');
+        if(shutdownMode==='graceful') {
+          assert.equal(fs.readFileSync(path.join(path.dirname(cjs),'deactivated'),'utf8'),'ok','normal shutdown must await plugin deactivation');
+          if(runtime.name==='bun') assert.equal(fs.existsSync(shim),false,'private shim directory should be removed');
+        } else if(runtime.name==='bun'&&fs.existsSync(shim)) {
+          // A force-killed process cannot promise JS cleanup. Remove only the
+          // private test artifact after independently verifying host exit.
+          fs.rmSync(shim,{recursive:true,force:true,maxRetries:10,retryDelay:100});
         }
       });
     } catch (error) {

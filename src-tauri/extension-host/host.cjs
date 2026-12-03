@@ -171,19 +171,25 @@ class ExtensionHost extends EventEmitter {
     log('host initialized');
   }
 
-  shutdown() {
+  async shutdown() {
+    const pending = [];
     for (const [id, ext] of this._extensions) {
       try {
         if (ext.exports && typeof ext.exports.deactivate === 'function') {
           const result = ext.exports.deactivate();
           if (result && typeof result.then === 'function') {
-            result.catch((e) => log(`deactivate error (${id}): ${e.message}`));
+            pending.push(Promise.resolve(result).catch((e) => log(`deactivate error (${id}): ${e.message}`)));
           }
         }
       } catch (e) {
         log(`deactivate error (${id}): ${e.message}`);
       }
     }
+    // A misbehaving extension must not keep the editor or orphan host alive.
+    let timer;
+    try {
+      await Promise.race([Promise.allSettled(pending), new Promise(resolve => { timer = setTimeout(resolve, 2500); })]);
+    } finally { clearTimeout(timer); }
     this._extensions.clear();
     log('host shut down');
   }
@@ -5126,6 +5132,7 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
   process.on('message', (msg) => {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'sidex:supervisor-heartbeat') { supervisorWatch.heartbeat(); return; }
+    if (msg.type === 'sidex:supervisor-shutdown') { void shutdown('supervisor requested shutdown'); return; }
     const send = reply => { if (reply && process.connected && process.send) process.send({ type: 'sidex:host-reply', reply }); };
     const fail = () => {
       log('[SideX-JS] host request failed');
@@ -5142,12 +5149,12 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
   // Windows may not deliver disconnect promptly when the supervisor is
   // terminated by TerminateProcess. Check the actual parent as a backstop.
   let shuttingDown = false;
-  const shutdown = reason => {
+  const shutdown = async reason => {
     if (shuttingDown) return;
     shuttingDown = true;
     clearInterval(parentWatch);
     log(`[SideX-JS] extension host shutdown: ${reason}`);
-    try { host.shutdown(); }
+    try { await host.shutdown(); }
     finally {
       try { require('./bun-vscode-shim.cjs').cleanupBunVscodeShim(process.env.SIDEX_BUN_SHIM_DIR); }
       finally { process.exit(0); }
