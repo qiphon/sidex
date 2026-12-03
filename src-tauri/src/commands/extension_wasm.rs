@@ -481,7 +481,7 @@ impl WasmHostState {
             output_channels: HashMap::new(),
             tsserver: None,
             tsserver_node: None,
-            tsserver_kind: JsRuntimeKind::Node,
+            tsserver_kind: JsRuntimeKind::Bun,
             tsserver_script: None,
             tsserver_open_files: std::collections::HashSet::new(),
             tsrs: None,
@@ -1629,8 +1629,8 @@ impl WasmHostState {
         if self.tsserver.is_none() {
             let script = find_tsserver(&self.workspace_folders, self.tsserver_script.as_deref())
                 .ok_or("tsserver JavaScript runtime not found")?;
-            let node = self.tsserver_node.clone().or_else(|| std::env::var_os("SIDEX_NODE_BINARY").map(std::path::PathBuf::from))
-                .unwrap_or_else(|| std::path::PathBuf::from("node"));
+            let node = self.tsserver_node.clone().or_else(|| std::env::var_os("SIDEX_BUN_BINARY").map(std::path::PathBuf::from))
+                .unwrap_or_else(|| std::path::PathBuf::from("bun"));
             self.tsserver = Some(TsServerProcess::start_with_runtime(&node, &script, self.tsserver_kind)?);
             log::info!(target: "sidex_navigation", "[SideX-TS] tsserver process started with {}", self.tsserver_kind.as_str());
         }
@@ -1981,7 +1981,7 @@ impl WasmExtensionRuntime {
                 shared_documents: HashMap::new(),
                 shared_workspace_folders: Vec::new(),
                 tsserver_node: None,
-                tsserver_kind: JsRuntimeKind::Node,
+                tsserver_kind: JsRuntimeKind::Bun,
                 tsserver_script: None,
                 tsrs_binary: None,
                 ts_backend: "tsserver",
@@ -2104,6 +2104,20 @@ impl WasmExtensionRuntime {
 
     pub fn sync_document(&self, uri: &str, language_id: &str, text: &str, version: u32) {
         if let Ok(mut guard) = self.inner.lock() {
+            Self::sync_document_locked(&mut guard, uri, language_id, text, version);
+        }
+    }
+
+    pub fn apply_document_changes(&self, uri: &str, language_id: &str, previous_version: u32, version: u32, changes: &[sidex_lsp::document_sync::ChangeEvent]) -> Result<(), String> {
+        let mut guard = self.inner.lock().map_err(|_| "document state unavailable")?;
+        let doc = guard.shared_documents.get(uri).ok_or("document is not open")?;
+        if doc.version != previous_version || version <= previous_version || doc.language_id != language_id { return Err("stale document version".into()); }
+        let text = sidex_lsp::document_sync::apply_document_changes(&doc.text, changes)?;
+        Self::sync_document_locked(&mut guard, uri, language_id, &text, version);
+        Ok(())
+    }
+
+    fn sync_document_locked(guard: &mut WasmRuntimeState, uri: &str, language_id: &str, text: &str, version: u32) {
             if version != 0 && guard.shared_documents.get(uri).is_some_and(|doc| doc.version > version) {
                 return;
             }
@@ -2143,7 +2157,6 @@ impl WasmExtensionRuntime {
                     }
                 }
             }
-        }
     }
 
     pub fn close_document(&self, uri: &str) {
@@ -2499,6 +2512,11 @@ pub async fn wasm_close_document(
 ) -> Result<(), String> {
     state.close_document(&uri);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn wasm_apply_document_changes(uri: String, language_id: String, previous_version: u32, version: u32, changes: Vec<sidex_lsp::document_sync::ChangeEvent>, state: State<'_, Arc<WasmExtensionRuntime>>) -> Result<(), String> {
+    state.apply_document_changes(&uri, &language_id, previous_version, version, &changes)
 }
 
 #[tauri::command]

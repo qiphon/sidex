@@ -23,7 +23,7 @@ fn direct_definition_resolves_dependencies_and_unsaved_documents_without_wasm() 
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../node_modules/typescript/lib/tsserver.js");
     let roots = [root.to_string_lossy().into_owned()];
     let runtime = std::env::var_os("SIDEX_TEST_BUN_BINARY");
-    let (binary, kind) = runtime.map(|p| (PathBuf::from(p), JsRuntimeKind::Bun)).unwrap_or((PathBuf::from("node"), JsRuntimeKind::Node));
+    let (binary, kind) = (runtime.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("bun")), JsRuntimeKind::Bun);
     let mut nav = DirectTsNavigation::new(binary, script, kind);
     let text = fs::read_to_string(&main).unwrap();
     nav.sync_document(&uri, &text, "typescript", &roots).unwrap();

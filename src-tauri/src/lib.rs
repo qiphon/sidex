@@ -752,8 +752,11 @@ pub fn run() {
             commands::read_file,
             commands::get_cwd,
             commands::read_file_bytes,
+            commands::read_file_binary,
+            commands::read_file_chunk,
             commands::write_file,
             commands::write_file_bytes,
+            commands::write_file_binary,
             commands::read_dir,
             commands::stat,
             commands::mkdir,
@@ -991,6 +994,7 @@ pub fn run() {
             commands::wasm_unload_extension,
             commands::wasm_list_extensions,
             commands::wasm_sync_document,
+            commands::wasm_apply_document_changes,
             commands::wasm_close_document,
             commands::wasm_sync_workspace_folders,
             commands::wasm_provide_completion,
@@ -1034,6 +1038,7 @@ pub fn run() {
             commands::extension_bisect_state,
             // Index search
             commands::index_build,
+            commands::index_refresh,
             commands::index_stats,
             commands::index_clear,
             // LSP management

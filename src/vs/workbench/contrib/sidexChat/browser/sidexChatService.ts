@@ -15,6 +15,7 @@ import { LocalToolExecutor, ILocalToolRequest, LOCAL_TOOLS_SUPPORTED } from './l
 import { SubagentRegistry, SubagentType, SUBAGENT_CONFIGS, getAllowedTools, buildSubagentPrompt } from './subagentTypes.js';
 import { IExplorerService } from '../../files/browser/files.js';
 import { resolveServerEndpoint, serverWsUrl, SERVER_RESTARTED_EVENT } from './localServer.js';
+import { IndexRefreshController } from './indexRefreshController.js';
 import { IProductService } from '../../../../platform/product/common/productService.js';
 import { IUpdateService } from '../../../../platform/update/common/update.js';
 import { IRecentEditTracker } from '../../sidexComplete/browser/recentEditTracker.js';
@@ -203,6 +204,10 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	private _indexDirty = false;
 	private _reindexTimer: ReturnType<typeof setTimeout> | undefined;
 	private _reindexInterval: ReturnType<typeof setInterval> | undefined;
+	private readonly _indexRefresh = new IndexRefreshController({
+		build: root => SidexChatService._getTauriInvoke()!('index_build', { root }),
+		refresh: root => SidexChatService._getTauriInvoke()!('index_refresh', { root }),
+	});
 	private _contextIndexing = false;
 	private _cachedSessions: Array<{ id: string; title: string; date: string; messageCount: number; pinned?: boolean; archived?: boolean }> = [];
 	private _dbSessionCreated = false;
@@ -1859,6 +1864,7 @@ ${prompt}`,
 	}
 
 	override dispose(): void {
+		this._indexRefresh.dispose();
 		if (this._reindexTimer) { clearTimeout(this._reindexTimer); }
 		if (this._reindexInterval) { clearInterval(this._reindexInterval); }
 		this.disconnect();
@@ -1913,7 +1919,7 @@ ${prompt}`,
 				detail: { status: 'indexing', path: wsPath }
 			}));
 
-			invoke('index_build', { root: wsPath }).then(() => {
+			this._indexRefresh.activate(wsPath).then(() => {
 				if (!autoIndexOff) {
 					// Keep the index fresh: periodic incremental
 					// re-sync (Merkle diff makes unchanged syncs ~free).
@@ -1927,7 +1933,7 @@ ${prompt}`,
 			});
 		}).catch(() => {
 			// Setting store unavailable — still build the local index.
-			invoke('index_build', { root: wsPath }).catch(() => { /* logged in Rust */ });
+			this._indexRefresh.activate(wsPath).catch(() => { /* logged in Rust */ });
 		});
 	}
 
@@ -1950,7 +1956,7 @@ ${prompt}`,
 		const invoke = SidexChatService._getTauriInvoke();
 		const wsPath = this.workspacePath;
 		if (!invoke || !wsPath || wsPath === '.') { return; }
-		invoke('index_build', { root: wsPath }).catch(() => {
+		this._indexRefresh.activate(wsPath).then(() => this._indexRefresh.refresh()).catch(() => {
 			// Non-fatal: the next interval/edit will retry.
 		});
 	}

@@ -75,10 +75,10 @@ jobs:
       - name: test key
         run: echo ${{secrets.TEST_KEY}}
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
         with:
-          node-version: 24
+          bun-version: 1.4.5
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -124,7 +124,7 @@ jobs:
             libxkbcommon-dev
 
       - name: Install frontend dependencies
-        run: npm ci
+        run: bun install --frozen-lockfile
 
       # - name: Import Apple signing certificate
       #   if: runner.os == 'macOS' && !contains(matrix.platform, 'self-hosted')
@@ -178,9 +178,7 @@ jobs:
           fi
 
       - name: Build frontend
-        env:
-          NODE_OPTIONS: "--max-old-space-size=12288"
-        run: npm run build
+        run: bun run build
 
       - name: Ensure Tauri bundle resources exist
         shell: bash
@@ -213,7 +211,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npx tauri build --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
+        run: bun run tauri build --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
 
       - name: Collect macOS artifacts
         if: runner.os == 'macOS'

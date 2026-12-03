@@ -3,23 +3,19 @@ use std::{path::Path, process::{Command, Stdio}};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum JsRuntimeKind {
-    #[default]
     Node,
+    #[default]
     Bun,
 }
 
 impl JsRuntimeKind {
-    pub fn from_preference(value: Option<&str>) -> Self {
-        if value.is_some_and(|v| v.eq_ignore_ascii_case("bun")) { Self::Bun } else { Self::Node }
+    pub fn from_preference(_value: Option<&str>) -> Self {
+        Self::Bun
     }
 
-    /// Desktop defaults to Bun, with Node as its compatible fallback.
-    /// A role-specific choice overrides the shared preference.
-    pub fn desktop_runtime_order(role: Option<&str>, shared: Option<&str>) -> &'static [Self] {
-        match Self::from_preference(role.or(shared).or(Some("bun"))) {
-            Self::Bun => &[Self::Bun, Self::Node],
-            Self::Node => &[Self::Node],
-        }
+    /// There is no Node fallback, including for legacy preference values.
+    pub fn desktop_runtime_order(_role: Option<&str>, _shared: Option<&str>) -> &'static [Self] {
+        &[Self::Bun]
     }
 
     pub fn as_str(self) -> &'static str {
@@ -27,17 +23,18 @@ impl JsRuntimeKind {
     }
 
     pub fn extension_host_args(self) -> &'static [&'static str] {
-        match self { Self::Node => &["--max-old-space-size=3072"], Self::Bun => &["--no-install"] }
+        &["--no-install"]
     }
 
     pub fn tsserver_args(self) -> &'static [&'static str] {
-        match self { Self::Node => &[], Self::Bun => &["--no-install"] }
+        &["--no-install"]
     }
 }
 
 /// A version string alone cannot distinguish Node and Bun. Do not pass
 /// Node-specific flags to an executable merely because it runs --version.
 pub fn probe_runtime(binary: &Path, kind: JsRuntimeKind) -> Option<String> {
+    if kind != JsRuntimeKind::Bun { return None; }
     let output = Command::new(binary)
         .args(kind.tsserver_args())
         .args(["-e", "if(process.versions.bun)console.log('bun:'+process.versions.bun);else if(process.versions.node)console.log('node:'+process.version);"])

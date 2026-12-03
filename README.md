@@ -100,9 +100,9 @@ cd sidexai/sidex-server
 go build -tags fts5 -o sidex-server ./cmd/server
 ```
 
-Desktop release builds (`npm run build:desktop`) build and stage the Go server automatically. A working CGO compiler is required (GCC on Linux/Windows, Clang on macOS). macOS bundles both Intel and Apple Silicon servers; Windows ARM64 packages built on x64 use the x64 server through Windows emulation. A missing or failed server build stops packaging instead of shipping an editor without chat.
+Desktop release builds (`bun run build:desktop`) build and stage the Go server automatically. A working CGO compiler is required (GCC on Linux/Windows, Clang on macOS). macOS bundles both Intel and Apple Silicon servers; Windows ARM64 packages built on x64 use the x64 server through Windows emulation. A missing or failed server build stops packaging instead of shipping an editor without chat.
 
-Desktop builds reuse a compatible Go 1.26+ SDK on PATH, or download the pinned official host SDK and verify its SHA-256 checksum before building. Set `SIDEX_GO_BINARY` to an existing Go executable to use a custom SDK. The development-only `npm run server:build` still requires Go on PATH.
+Desktop builds reuse a compatible Go 1.26+ SDK on PATH, or download the pinned official host SDK and verify its SHA-256 checksum before building. Set `SIDEX_GO_BINARY` to an existing Go executable to use a custom SDK. The development-only `bun run server:build` still requires Go on PATH.
 
 The app looks for a binary at that path automatically when running from a source checkout. Without it, everything except the chat panel works normally. See [`sidexai/sidex-server/.env.example`](./sidexai/sidex-server/.env.example) if you'd rather run the server yourself instead of letting the app manage it.
 
@@ -115,18 +115,18 @@ The app looks for a binary at that path automatically when running from a source
 ```bash
 git clone https://github.com/Sidenai/sidex.git
 cd sidex
-npm install
-npm run tauri dev
+bun install --frozen-lockfile
+bun run tauri dev
 ```
 
 ### Build from Source
 
 ```bash
-npm install
-npx tauri build
+bun install --frozen-lockfile
+bun run tauri build
 ```
 
-`npx tauri build` runs the frontend build for you (`npm run build`), which already raises Vite's Node heap limit to 12 GB internally — no `NODE_OPTIONS` needed on a normal machine. If you still hit an out-of-memory error, raise it further yourself with `NODE_OPTIONS="--max-old-space-size=16384"` before the command.
+SideX uses Bun 1.4.5 for its package manager, JavaScript build tools, extension host and TypeScript server. Node.js is not required or bundled. `bun run build` builds and verifies the frontend independently of Tauri; set `SIDEX_BUILD_SOURCEMAP=1` to opt into full build source maps.
 
 First build takes 5–10 minutes (Rust compile time). Pre-built binaries are not distributed yet.
 

@@ -287,7 +287,10 @@ export default defineConfig({
   build: {
     target: ['es2022', 'chrome100', 'safari15'],
     minify: 'esbuild',
-    sourcemap: true,
+    // Full Rollup source maps retain the entire workbench in memory. Release
+    // builds omit them; developers can opt in when diagnosing a bundle.
+    sourcemap: process.env.SIDEX_BUILD_SOURCEMAP === '1',
+    reportCompressedSize: false,
     cssCodeSplit: true,
     chunkSizeWarningLimit: 5000,
     rollupOptions: {

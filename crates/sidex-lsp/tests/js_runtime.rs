@@ -2,43 +2,38 @@ use sidex_lsp::js_runtime::{JsRuntimeKind, probe_runtime};
 use std::path::Path;
 
 #[test]
-fn desktop_defaults_to_bun_and_keeps_explicit_node_override() {
-    use JsRuntimeKind::{Bun, Node};
-    assert_eq!(JsRuntimeKind::desktop_runtime_order(None, None), &[Bun, Node]);
-    assert_eq!(JsRuntimeKind::desktop_runtime_order(None, Some("bun")), &[Bun, Node]);
-    assert_eq!(JsRuntimeKind::desktop_runtime_order(None, Some("node")), &[Node]);
-    assert_eq!(JsRuntimeKind::desktop_runtime_order(Some("node"), Some("bun")), &[Node]);
-    assert_eq!(JsRuntimeKind::desktop_runtime_order(Some("bun"), Some("node")), &[Bun, Node]);
-    assert_eq!(JsRuntimeKind::desktop_runtime_order(Some("invalid"), None), &[Node]);
+fn desktop_uses_bun_only_even_with_legacy_preferences() {
+    use JsRuntimeKind::Bun;
+    assert_eq!(JsRuntimeKind::desktop_runtime_order(None, None), &[Bun]);
+    assert_eq!(JsRuntimeKind::desktop_runtime_order(None, Some("bun")), &[Bun]);
+    assert_eq!(JsRuntimeKind::desktop_runtime_order(None, Some("node")), &[Bun]);
+    assert_eq!(JsRuntimeKind::desktop_runtime_order(Some("node"), Some("bun")), &[Bun]);
+    assert_eq!(JsRuntimeKind::desktop_runtime_order(Some("bun"), Some("node")), &[Bun]);
+    assert_eq!(JsRuntimeKind::desktop_runtime_order(Some("invalid"), None), &[Bun]);
     if let Some(bun) = std::env::var_os("SIDEX_TEST_BUN_BINARY") {
         let order = JsRuntimeKind::desktop_runtime_order(None, None);
         let select = |bun_binary: &Path| {
             order.iter().copied().find(|kind| {
-                let binary = if *kind == Bun { bun_binary } else { Path::new("node") };
-                probe_runtime(binary, *kind).is_some()
+                probe_runtime(bun_binary, *kind).is_some()
             })
         };
         assert_eq!(select(Path::new(&bun)), Some(Bun));
-        assert_eq!(select(Path::new("sidex-missing-bun")), Some(Node));
+        assert_eq!(select(Path::new("sidex-missing-bun")), None);
     }
 }
 
 #[test]
 fn runtime_preferences_and_cli_flags_are_distinct() {
-    assert_eq!(JsRuntimeKind::from_preference(None), JsRuntimeKind::Node);
+    assert_eq!(JsRuntimeKind::from_preference(None), JsRuntimeKind::Bun);
     assert_eq!(JsRuntimeKind::from_preference(Some("bun")), JsRuntimeKind::Bun);
-    assert_eq!(JsRuntimeKind::from_preference(Some("invalid")), JsRuntimeKind::Node);
-    assert_eq!(JsRuntimeKind::Node.extension_host_args(), &["--max-old-space-size=3072"]);
+    assert_eq!(JsRuntimeKind::from_preference(Some("invalid")), JsRuntimeKind::Bun);
     assert_eq!(JsRuntimeKind::Bun.extension_host_args(), &["--no-install"]);
-    assert!(JsRuntimeKind::Node.tsserver_args().is_empty());
     assert_eq!(JsRuntimeKind::Bun.tsserver_args(), &["--no-install"]);
 }
 
 #[test]
 fn runtime_probe_identifies_real_engines_not_just_version_output() {
-    assert!(probe_runtime(Path::new("node"), JsRuntimeKind::Node).is_some());
-    assert!(probe_runtime(Path::new("node"), JsRuntimeKind::Bun).is_none());
-    assert!(probe_runtime(Path::new("sidex-nonexistent-runtime"), JsRuntimeKind::Node).is_none());
+    assert!(probe_runtime(Path::new("sidex-nonexistent-runtime"), JsRuntimeKind::Bun).is_none());
     if let Some(bun) = std::env::var_os("SIDEX_TEST_BUN_BINARY") {
         assert!(probe_runtime(Path::new(&bun), JsRuntimeKind::Bun).is_some());
         assert!(probe_runtime(Path::new(&bun), JsRuntimeKind::Node).is_none());
@@ -89,7 +84,7 @@ fn packaged_bun_runs_the_staged_tsserver_without_system_node() {
     let script = host.join("typescript/lib/tsserver.js");
     if !bun.is_file() || !script.is_file() {
         assert!(std::env::var_os("SIDEX_TEST_PACKAGED_RUNTIME").is_none(),
-            "desktop Bun resources not staged; run npm run build:desktop");
+            "desktop Bun resources not staged; build desktop first");
         return;
     }
     assert!(probe_runtime(&bun, JsRuntimeKind::Bun).is_some());

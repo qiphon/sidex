@@ -45,6 +45,33 @@ impl ChangeEvent {
     }
 }
 
+/// Apply ordered LSP changes transactionally to a cloned snapshot. Reject
+/// out-of-range coordinates and positions inside a UTF-16 surrogate pair.
+pub fn apply_document_changes(text: &str, changes: &[ChangeEvent]) -> Result<String, String> {
+    fn offset(text: &str, position: lsp_types::Position) -> Option<usize> {
+        let mut start = 0;
+        for _ in 0..position.line { start += text.get(start..)?.find('\n')? + 1; }
+        let line = text.get(start..)?.split('\n').next()?.trim_end_matches('\r');
+        let mut units = 0u32;
+        for (byte, ch) in line.char_indices() {
+            if units == position.character { return Some(start + byte); }
+            units += ch.len_utf16() as u32;
+            if units > position.character { return None; }
+        }
+        (units == position.character).then_some(start + line.len())
+    }
+    let mut result = text.to_owned();
+    for change in changes {
+        if let Some(range) = change.range {
+            let start = offset(&result, range.start).ok_or("invalid change start")?;
+            let end = offset(&result, range.end).ok_or("invalid change end")?;
+            if start > end { return Err("reversed change range".into()); }
+            result.replace_range(start..end, &change.text);
+        } else { result.clone_from(&change.text); }
+    }
+    Ok(result)
+}
+
 /// Computes minimal incremental changes between two document snapshots.
 ///
 /// Returns a `Vec<ChangeEvent>` suitable for `textDocument/didChange`. If the

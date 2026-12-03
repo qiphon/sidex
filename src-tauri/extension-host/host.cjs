@@ -1,5 +1,7 @@
 'use strict';
 
+if (!process.versions.bun) throw new Error('SideX extension host requires Bun');
+
 const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
@@ -5000,70 +5002,10 @@ function createVscodeShim() {
   });
 }
 
-function installVscodeShim() {
-  const Module = require('module');
-  const original = Module._resolveFilename;
-  Module._resolveFilename = function (request, parent, isMain, options) {
-    if (request === 'vscode') return '__sidex_vscode_shim__';
-    return original.call(this, request, parent, isMain, options);
-  };
-  require.cache['__sidex_vscode_shim__'] = {
-    id: '__sidex_vscode_shim__',
-    filename: '__sidex_vscode_shim__',
-    loaded: true,
-    exports: null,
-  };
-  const hostDir = __dirname;
-  const vscDir = path.join(hostDir, 'node_modules', 'vscode');
-  try {
-    fs.mkdirSync(vscDir, { recursive: true });
-    fs.writeFileSync(path.join(vscDir, 'package.json'), JSON.stringify({
-      name: 'vscode',
-      version: '1.110.0',
-      main: 'index.cjs',
-    }));
-    fs.writeFileSync(path.join(vscDir, 'index.cjs'), "module.exports = globalThis.__sidex_vscode_shim__ || require('__sidex_vscode_shim__');");
-  } catch {}
-}
-
-if (!process.versions.bun) installVscodeShim();
 hostInstance = new ExtensionHost();
 const _vscodeShim = createVscodeShim();
 globalThis.__sidex_vscode_shim__ = _vscodeShim;
-if (process.versions.bun) {
-  require('./bun-vscode-shim.cjs').initializeBunVscodeShim(process.env.SIDEX_BUN_SHIM_DIR, _vscodeShim);
-} else {
-  require.cache['__sidex_vscode_shim__'].exports = _vscodeShim;
-}
-
-try {
-  const { register } = require('module');
-  if (!process.versions.bun && typeof register === 'function') {
-    const hostCjsPath = path.resolve(__dirname, 'host.cjs');
-    const shimExports = require.cache['__sidex_vscode_shim__']?.exports;
-    const namedKeys = shimExports ? Object.keys(shimExports).filter(k => k !== 'default' && k !== '__esModule') : [];
-    const esmLines = [
-      `import { createRequire } from 'node:module';`,
-      `import { fileURLToPath } from 'node:url';`,
-      `const _require = createRequire(${JSON.stringify(hostCjsPath)});`,
-      `const _shim = globalThis.__sidex_vscode_shim__ || _require('__sidex_vscode_shim__');`,
-      `export default _shim;`,
-      ...namedKeys.map(k => `export const ${k} = _shim.${k};`),
-    ];
-    const esmPath = path.join(__dirname, 'node_modules', 'vscode', 'index.mjs');
-    fs.writeFileSync(esmPath, esmLines.join('\n'));
-    const esmUrl = `file://${esmPath.replace(/\\/g, '/')}`;
-
-    const loaderSrc = [
-      `const ESM_URL = ${JSON.stringify(esmUrl)};`,
-      `export async function resolve(specifier, context, nextResolve) {`,
-      `  if (specifier === 'vscode') return { url: ESM_URL, shortCircuit: true };`,
-      `  return nextResolve(specifier, context);`,
-      `}`,
-    ].join('\n');
-    register(`data:text/javascript,${encodeURIComponent(loaderSrc)}`);
-  }
-} catch {}
+require('./bun-vscode-shim.cjs').initializeBunVscodeShim(process.env.SIDEX_BUN_SHIM_DIR, _vscodeShim);
 
 
 if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {

@@ -9,6 +9,9 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { URI } from '../../../base/common/uri.js';
 import { Emitter, Event } from '../../../base/common/event.js';
 import { Disposable, IDisposable, toDisposable } from '../../../base/common/lifecycle.js';
+import { CancellationToken } from '../../../base/common/cancellation.js';
+import { newWriteableStream, ReadableStreamEvents } from '../../../base/common/stream.js';
+import { VSBuffer } from '../../../base/common/buffer.js';
 import {
 	FileChangeType,
 	FileSystemProviderCapabilities,
@@ -22,6 +25,8 @@ import {
 	IStat,
 	IWatchOptions,
 	IFileSystemProviderWithFileReadWriteCapability,
+	IFileSystemProviderWithFileReadStreamCapability,
+	IFileReadStreamOptions,
 	FilePermission
 } from '../common/files.js';
 
@@ -56,9 +61,9 @@ interface TauriWatchBatch {
 	events: TauriWatchEvent[];
 }
 
-export class TauriFileSystemProvider extends Disposable implements IFileSystemProviderWithFileReadWriteCapability {
+export class TauriFileSystemProvider extends Disposable implements IFileSystemProviderWithFileReadWriteCapability, IFileSystemProviderWithFileReadStreamCapability {
 	readonly capabilities: FileSystemProviderCapabilities =
-		FileSystemProviderCapabilities.FileReadWrite | FileSystemProviderCapabilities.PathCaseSensitive;
+		FileSystemProviderCapabilities.FileReadWrite | FileSystemProviderCapabilities.FileReadStream | FileSystemProviderCapabilities.PathCaseSensitive;
 
 	readonly onDidChangeCapabilities = Event.None;
 
@@ -182,19 +187,44 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 
 	async readFile(resource: URI): Promise<Uint8Array> {
 		const path = TauriFileSystemProvider.toPath(resource);
-		let bytes: number[];
+		let bytes: number[] | ArrayBuffer;
 		try {
-			bytes = await invoke<number[]>('read_file_bytes', { path });
+			bytes = await invoke<number[] | ArrayBuffer>('read_file_binary', { path });
 		} catch (err) {
 			throw TauriFileSystemProvider.toError(err, resource, FileSystemProviderErrorCode.FileNotFound);
 		}
-		return new Uint8Array(bytes);
+		return bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : Uint8Array.from(bytes);
+	}
+
+	readFileStream(resource: URI, options: IFileReadStreamOptions, token: CancellationToken): ReadableStreamEvents<Uint8Array> {
+		const stream = newWriteableStream<Uint8Array>(chunks => VSBuffer.concat(chunks.map(chunk => VSBuffer.wrap(chunk))).buffer, { highWaterMark: 4 });
+		const path = TauriFileSystemProvider.toPath(resource);
+		void (async () => {
+			let offset = options.position ?? 0;
+			let remaining = options.length ?? Number.POSITIVE_INFINITY;
+			let total = 0;
+			try {
+				while (remaining > 0 && !token.isCancellationRequested) {
+					const length = Math.min(1024 * 1024, remaining);
+					const raw = await invoke<ArrayBuffer>('read_file_chunk', { path, offset, length });
+					const chunk = new Uint8Array(raw);
+					if (token.isCancellationRequested || !chunk.length) { break; }
+					total += chunk.length;
+					if (options.limits?.size !== undefined && total > options.limits.size) { throw new Error('File exceeds read limit'); }
+					await stream.write(chunk);
+					offset += chunk.length; remaining -= chunk.length;
+					if (chunk.length < length) { break; }
+				}
+				stream.end();
+			} catch (error) { stream.error(TauriFileSystemProvider.toError(error, resource, FileSystemProviderErrorCode.Unknown)); stream.end(); }
+		})();
+		return stream;
 	}
 
 	async writeFile(resource: URI, content: Uint8Array, _opts: IFileWriteOptions): Promise<void> {
 		const path = TauriFileSystemProvider.toPath(resource);
 		try {
-			await invoke('write_file_bytes', { path, content: Array.from(content) });
+			await invoke('write_file_binary', content, { headers: { 'x-sidex-path': encodeURIComponent(path) } });
 		} catch (err) {
 			throw TauriFileSystemProvider.toError(err, resource, FileSystemProviderErrorCode.Unknown);
 		}

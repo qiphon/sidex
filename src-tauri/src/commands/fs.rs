@@ -53,6 +53,34 @@ pub fn read_file_bytes(path: String) -> Result<Vec<u8>, String> {
     ws::read_file_bytes(Path::new(&path)).map_err(|e| io_err(&path, &e))
 }
 
+#[tauri::command]
+pub fn read_file_binary(path: String) -> Result<tauri::ipc::Response, String> {
+    read_file_bytes(path).map(tauri::ipc::Response::new)
+}
+
+#[tauri::command]
+pub fn read_file_chunk(path: String, offset: u64, length: usize) -> Result<tauri::ipc::Response, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    validate_path(&path)?;
+    if length > 1024 * 1024 { return Err("read chunk exceeds 1 MiB".into()); }
+    let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(length);
+    file.take(length as u64).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub fn write_file_binary(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let encoded = request.headers().get("x-sidex-path").ok_or("missing file path")?.to_str().map_err(|e| e.to_string())?;
+    let path = urlencoding::decode(encoded).map_err(|e| e.to_string())?;
+    validate_path(&path)?;
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => ws::write_file_bytes(Path::new(path.as_ref()), bytes).map_err(|e| io_err(&path, &e)),
+        _ => Err("expected binary file body".into()),
+    }
+}
+
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub fn write_file(path: String, content: String) -> Result<(), String> {

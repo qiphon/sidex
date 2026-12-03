@@ -4,7 +4,7 @@ use std::time::Instant;
 use anyhow::Result;
 
 use super::merkle::{self, MerkleNode};
-use super::watcher::{FileWatcher, IndexEvent};
+use super::watcher::FileWatcher;
 use crate::chunker::{self, Chunk};
 use crate::search::bm25::Bm25Index;
 
@@ -92,32 +92,14 @@ impl IncrementalIndexer {
         let start = Instant::now();
         let mut stats = IndexStats::default();
 
-        let events = match &self.watcher {
-            Some(w) => w.poll_changes(),
-            None => return Ok(stats),
-        };
-
-        if events.is_empty() {
-            return Ok(stats);
-        }
-
-        let mut changed_files: Vec<String> = Vec::new();
-        let mut deleted_files: Vec<String> = Vec::new();
-
-        for event in events {
-            match event {
-                IndexEvent::FileChanged(path) | IndexEvent::FileCreated(path) => {
-                    if !changed_files.contains(&path) {
-                        changed_files.push(path);
-                    }
-                }
-                IndexEvent::FileDeleted(path) => {
-                    if !deleted_files.contains(&path) {
-                        deleted_files.push(path);
-                    }
-                }
-            }
-        }
+        // Watcher notifications are hints; a periodic content-hash snapshot
+        // also catches missed events, renames and edits without a watcher.
+        if let Some(w) = &self.watcher { let _ = w.poll_changes(); }
+        let next = merkle::build_tree(&self.workspace_root)?;
+        let old = self.merkle_tree.as_ref().map(merkle::flatten).unwrap_or_default();
+        let new = merkle::flatten(&next);
+        let changed_files: Vec<_> = new.iter().filter(|(p, hash)| old.get(*p) != Some(*hash)).map(|(p, _)| p.to_string_lossy().replace('\\', "/")).collect();
+        let deleted_files: Vec<_> = old.keys().filter(|p| !new.contains_key(*p)).map(|p| p.to_string_lossy().replace('\\', "/")).collect();
 
         for path in &deleted_files {
             self.bm25.remove_file(path);
@@ -145,10 +127,9 @@ impl IncrementalIndexer {
             }
         }
 
-        if stats.files_updated > 0 || stats.files_removed > 0 {
-            // Skip full merkle rebuild on incremental updates — the file watcher
-            // already provides change detection. Only rebuild on full_index().
-        }
+        self.merkle_tree = Some(next);
+        self.total_file_count = self.bm25.chunks().iter().map(|c| c.file_path.as_str()).collect::<std::collections::HashSet<_>>().len();
+        stats.files_indexed = self.total_file_count;
 
         stats.chunks_indexed = self.bm25.chunk_count();
         stats.elapsed_ms = start.elapsed().as_millis() as u64;

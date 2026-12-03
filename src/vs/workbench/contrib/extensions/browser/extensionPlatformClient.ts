@@ -245,6 +245,10 @@ export async function wasmSyncDocument(uri: string, languageId: string, text: st
   return invoke<void>('wasm_sync_document', { uri, languageId, text, version });
 }
 
+export async function wasmApplyDocumentChanges(uri: string, languageId: string, previousVersion: number, version: number, changes: import('./documentSyncQueue.js').DocumentEdit[]): Promise<void> {
+  return invoke<void>('wasm_apply_document_changes', { uri, languageId, previousVersion, version, changes });
+}
+
 export async function wasmCloseDocument(uri: string): Promise<void> {
   return invoke<void>('wasm_close_document', { uri });
 }

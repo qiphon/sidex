@@ -19,26 +19,36 @@ fn source_type(language: &str, uri: &str) -> SourceType {
     )
 }
 
-fn byte_position(text: &str, offset: usize) -> Position {
-    let mut offset = offset.min(text.len());
-    while !text.is_char_boundary(offset) {
-        offset -= 1;
+// Build coordinates once per parse rather than rescanning the source prefix
+// for every symbol. Interior UTF-8 bytes map to the preceding code point.
+struct Positions {
+    offsets: Vec<u32>,
+    lines: Vec<usize>,
+}
+impl Positions {
+    fn new(text: &str) -> Self {
+        let mut offsets = vec![0; text.len() + 1];
+        let mut lines = vec![0];
+        let mut units = 0u32;
+        for (start, ch) in text.char_indices() {
+            let end = start + ch.len_utf8();
+            offsets[start..end].fill(units);
+            units = units.saturating_add(ch.len_utf16() as u32);
+            if ch == '\n' { lines.push(end); }
+        }
+        offsets[text.len()] = units;
+        Self { offsets, lines }
     }
-    let prefix = &text[..offset];
-    let line = prefix.bytes().filter(|b| *b == b'\n').count();
-    let column = prefix
-        .rsplit('\n')
-        .next()
-        .unwrap_or("")
-        .encode_utf16()
-        .count();
-    Position {
-        line: u32::try_from(line).unwrap_or(u32::MAX),
-        character: u32::try_from(column).unwrap_or(u32::MAX),
+    fn at(&self, offset: usize) -> Position {
+        let offset = offset.min(self.offsets.len() - 1);
+        let line = self.lines.partition_point(|&start| start <= offset) - 1;
+        Position { line: line as u32, character: self.offsets[offset] - self.offsets[self.lines[line]] }
     }
 }
+#[cfg(test)]
+fn byte_position(text: &str, offset: usize) -> Position { Positions::new(text).at(offset) }
 
-fn diagnostic(text: &str, error: &OxcDiagnostic) -> Diagnostic {
+fn diagnostic(positions: &Positions, error: &OxcDiagnostic) -> Diagnostic {
     let (start, end) = error
         .labels
         .as_ref()
@@ -48,8 +58,8 @@ fn diagnostic(text: &str, error: &OxcDiagnostic) -> Diagnostic {
         });
     Diagnostic {
         range: Range {
-            start: byte_position(text, start),
-            end: byte_position(text, end),
+            start: positions.at(start),
+            end: positions.at(end),
         },
         message: error.message.to_string(),
         severity: DiagnosticSeverity::Error,
@@ -64,11 +74,12 @@ pub(super) fn analyze(
     uri: &str,
 ) -> (Vec<Diagnostic>, Vec<DocumentSymbol>) {
     let allocator = Allocator::default();
+    let positions = Positions::new(text);
     let parsed = Parser::new(&allocator, text, source_type(language, uri)).parse();
     let mut diagnostics: Vec<_> = parsed
         .errors
         .iter()
-        .map(|error| diagnostic(text, error))
+        .map(|error| diagnostic(&positions, error))
         .collect();
     if parsed.panicked {
         return (diagnostics, Vec::new());
@@ -76,7 +87,7 @@ pub(super) fn analyze(
     let analysis = SemanticBuilder::new()
         .with_check_syntax_error(true)
         .build(&parsed.program);
-    diagnostics.extend(analysis.errors.iter().map(|error| diagnostic(text, error)));
+    diagnostics.extend(analysis.errors.iter().map(|error| diagnostic(&positions, error)));
     let scopes = analysis.semantic.scoping();
     let symbols = scopes
         .symbol_ids()
@@ -101,12 +112,17 @@ pub(super) fn analyze(
                 12
             };
             let span = scopes.symbol_span(id);
+            let name = scopes.symbol_name(id);
+            let start = span.start as usize;
+            let end = if text.get(start..).is_some_and(|source| source.starts_with(name)) {
+                start + name.len()
+            } else { span.end as usize };
             let range = Range {
-                start: byte_position(text, span.start as usize),
-                end: byte_position(text, span.end as usize),
+                start: positions.at(start),
+                end: positions.at(end),
             };
             Some(DocumentSymbol {
-                name: scopes.symbol_name(id).to_owned(),
+                name: name.to_owned(),
                 detail: None,
                 kind,
                 selection_range: range.clone(),

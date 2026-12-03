@@ -164,11 +164,14 @@ pub struct TsServerProcess {
     seq: u32,
 }
 impl TsServerProcess {
-    pub fn start(node: &Path, script: &Path) -> Result<Self, String> {
-        Self::start_with_runtime(node, script, crate::js_runtime::JsRuntimeKind::Node)
+    pub fn start(bun: &Path, script: &Path) -> Result<Self, String> {
+        Self::start_with_runtime(bun, script, crate::js_runtime::JsRuntimeKind::Bun)
     }
 
     pub fn start_with_runtime(runtime: &Path, script: &Path, kind: crate::js_runtime::JsRuntimeKind) -> Result<Self, String> {
+        if crate::js_runtime::probe_runtime(runtime, kind).is_none() {
+            return Err(format!("Bun runtime unavailable or invalid: {}", runtime.display()));
+        }
         let mut command = Command::new(runtime);
         command
             .args(kind.tsserver_args())

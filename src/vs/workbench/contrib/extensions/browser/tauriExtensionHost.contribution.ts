@@ -54,6 +54,7 @@ import { Range } from '../../../../editor/common/core/range.js';
 import {
 	bootstrapExtensionPlatform,
 	wasmSyncDocument,
+	wasmApplyDocumentChanges,
 	wasmCloseDocument,
 	wasmSyncWorkspaceFolders,
 	wasmProvideCompletionAll,
@@ -68,6 +69,7 @@ import {
 	type IExtensionManifestSummary,
 } from './extensionPlatformClient.js';
 import { ProviderRequestQueue } from './providerRequestQueue.js';
+import { DocumentSyncQueue } from './documentSyncQueue.js';
 import { listen } from '@tauri-apps/api/event';
 import { ITerminalService, ITerminalGroupService } from '../../terminal/browser/terminal.js';
 import { INotificationService, Severity as _Severity } from '../../../../platform/notification/common/notification.js';
@@ -344,6 +346,12 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _wasmDocSyncInitialized = false;
 	private _nativeTsEnabled = false;
 	private readonly _wasmSyncQueue = new Map<string, Promise<void>>();
+	private readonly _nativeDocumentVersions = new Map<string, number>();
+	private readonly _documentSyncQueue = new DocumentSyncQueue({
+		open: doc => wasmSyncDocument(doc.uri, doc.languageId, doc.text, doc.version),
+		change: batch => wasmApplyDocumentChanges(batch.uri, batch.languageId, batch.previousVersion, batch.version, batch.changes),
+		close: uri => wasmCloseDocument(uri),
+	});
 	private readonly _nativeDiagnosticTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 	private _queueWasmSync(uri: string, operation: () => Promise<void>): Promise<void> {
@@ -362,7 +370,18 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		const uri = model.uri.toString();
 		const language = model.getLanguageId();
 		const version = model.getVersionId();
-		const text = isTypeScriptModel(model) ? model.getValue() : sanitizeForExtHost(model.getValue());
+		if (isTypeScriptModel(model)) {
+			return this._queueWasmSync(uri, async () => {
+				if (model.isDisposed()) { return; }
+				if (this._nativeDocumentVersions.get(uri) === version) {
+					try { await this._documentSyncQueue.flush(uri); return; } catch { /* resync full snapshot below */ }
+				}
+				const currentVersion = model.getVersionId();
+				await this._documentSyncQueue.open({ uri, languageId: model.getLanguageId(), version: currentVersion, text: model.getValue() });
+				this._nativeDocumentVersions.set(uri, currentVersion);
+			});
+		}
+		const text = sanitizeForExtHost(model.getValue());
 		return this._queueWasmSync(uri, () => wasmSyncDocument(uri, language, text, version));
 	}
 
@@ -418,7 +437,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				if (timer !== undefined) { clearTimeout(timer); }
 				this._nativeDiagnosticTimers.delete(uri);
 				this.markerService.changeOne('sidex.typescript', model.uri, []);
-				this._queueWasmSync(uri, () => wasmCloseDocument(uri)).catch(() => {});
+				const native = this._nativeDocumentVersions.delete(uri) || isTypeScriptModel(model);
+				this._queueWasmSync(uri, () => native ? this._documentSyncQueue.close(uri) : wasmCloseDocument(uri)).catch(() => {});
 			}
 		}));
 
@@ -431,9 +451,18 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				return;
 			}
 			let debounceTimer: ReturnType<typeof setTimeout> | undefined;
-			const disposable = model.onDidChangeContent(() => {
+			const disposable = model.onDidChangeContent(event => {
 				if (isTypeScriptModel(model)) {
-					this._syncWasmModel(model).catch(() => {});
+					const uri = model.uri.toString();
+					const previousVersion = this._nativeDocumentVersions.get(uri);
+					if (previousVersion !== undefined && event.versionId > previousVersion && !event.isFlush && !event.isEolChange) {
+						this._nativeDocumentVersions.set(uri, event.versionId);
+						const changes = event.changes.map(change => ({ range: { start: { line: change.range.startLineNumber - 1, character: change.range.startColumn - 1 }, end: { line: change.range.endLineNumber - 1, character: change.range.endColumn - 1 } }, text: change.text }));
+						this._documentSyncQueue.change({ uri, languageId: model.getLanguageId(), previousVersion, version: event.versionId, changes }).catch(() => {
+							this._nativeDocumentVersions.delete(uri);
+							if (!model.isDisposed()) { this._syncWasmModel(model).catch(() => {}); }
+						});
+					} else { this._syncWasmModel(model).catch(() => {}); }
 					this._scheduleNativeDiagnostics(model);
 					return;
 				}

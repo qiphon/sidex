@@ -3,7 +3,8 @@ import { spawnSync } from 'node:child_process';
 // Run both groups even if one fails; the TDD red baseline must include every test.
 const suites = [
   ['cargo', ['build', '-p', 'sidex-settings', '--example', 'backup_v2_driver', '--locked']],
-  [process.execPath, ['--test', 'tests/backup-v2/ui.test.mjs', 'tests/backup-v2/restore-transaction.test.mjs']],
+  // Debug Rust encryption/restore can legitimately exceed Bun's 5s default.
+  [process.execPath, ['test', '--timeout', '120000', 'tests/backup-v2/ui.test.mjs', 'tests/backup-v2/restore-transaction.test.mjs']],
   ['cargo', ['test', '-p', 'sidex-settings', '--test', 'backup_v2_contract', '--locked']],
 ];
 let failed = false;

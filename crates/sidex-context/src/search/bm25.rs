@@ -20,6 +20,8 @@ pub struct Bm25Index {
     avg_dl: f64,
     /// Number of documents
     n: usize,
+    lengths: Vec<usize>,
+    total_len: usize,
 }
 
 impl Bm25Index {
@@ -29,6 +31,8 @@ impl Bm25Index {
             inverted: HashMap::new(),
             avg_dl: 0.0,
             n: 0,
+            lengths: Vec::new(),
+            total_len: 0,
         }
     }
 
@@ -44,6 +48,7 @@ impl Bm25Index {
 
         let mut inverted: HashMap<String, Vec<(usize, f64)>> = HashMap::new();
         let mut total_len = 0usize;
+        let mut lengths = Vec::with_capacity(n);
 
         for (idx, chunk) in chunks.iter().enumerate() {
             let tokens = tokenize(
@@ -59,6 +64,7 @@ impl Bm25Index {
                 doc_len
             };
             total_len += effective_len;
+            lengths.push(effective_len);
 
             let mut term_freq: HashMap<String, usize> = HashMap::new();
             for token in &tokens {
@@ -78,6 +84,8 @@ impl Bm25Index {
             inverted,
             avg_dl,
             n,
+            lengths,
+            total_len,
         }
     }
 
@@ -135,8 +143,24 @@ impl Bm25Index {
         if !had_any {
             return;
         }
+        let mut remap = Vec::with_capacity(self.chunks.len());
+        let mut next = 0;
+        for chunk in &self.chunks {
+            if chunk.file_path == file_path { remap.push(None); }
+            else { remap.push(Some(next)); next += 1; }
+        }
         self.chunks.retain(|c| c.file_path != file_path);
-        *self = Self::build(std::mem::take(&mut self.chunks));
+        let mut i = 0;
+        self.lengths.retain(|_| { let keep = remap[i].is_some(); i += 1; keep });
+        self.inverted.retain(|_, postings| {
+            postings.retain_mut(|(idx, _)| match remap[*idx] {
+                Some(new) => { *idx = new; true }, None => false,
+            });
+            !postings.is_empty()
+        });
+        self.n = self.chunks.len();
+        self.total_len = self.lengths.iter().sum();
+        self.avg_dl = if self.n == 0 { 0.0 } else { self.total_len as f64 / self.n as f64 };
     }
 
     /// Add new chunks incrementally without a full index rebuild.
@@ -172,6 +196,8 @@ impl Bm25Index {
             } else {
                 doc_len
             };
+            self.lengths.push(effective_len);
+            self.total_len += effective_len;
 
             let mut term_freq: HashMap<String, usize> = HashMap::new();
             for token in &tokens {
@@ -187,23 +213,7 @@ impl Bm25Index {
         self.chunks.extend(new_chunks);
         self.n = self.chunks.len();
         if self.n > 0 {
-            let total_len: usize = self
-                .chunks
-                .iter()
-                .map(|c| {
-                    let toks = c
-                        .content
-                        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
-                        .filter(|w| w.len() >= 2)
-                        .count();
-                    if matches!(c.kind, ChunkKind::Module | ChunkKind::Import) {
-                        toks.max(30)
-                    } else {
-                        toks
-                    }
-                })
-                .sum();
-            self.avg_dl = total_len as f64 / self.n as f64;
+            self.avg_dl = self.total_len as f64 / self.n as f64;
         }
     }
 }

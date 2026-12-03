@@ -1,5 +1,7 @@
 'use strict';
 
+if (!process.versions.bun) throw new Error('SideX extension server requires Bun');
+
 const http = require('http');
 const net = require('net');
 const path = require('path');
@@ -187,7 +189,7 @@ class ExtensionHostManager {
     }
 
     const hostPath = path.join(__dirname, 'host.cjs');
-    const bunShim = process.versions.bun ? require('./bun-vscode-shim.cjs').prepareBunVscodeShim() : null;
+    const bunShim = require('./bun-vscode-shim.cjs').prepareBunVscodeShim();
     const cleanup = () => {
       try { fs.unlinkSync(initDataFile); } catch {}
       if (bunShim) {
@@ -198,8 +200,7 @@ class ExtensionHostManager {
     try {
       child = cp.fork(hostPath, ['--type=extensionHost'], {
       silent: true,
-      // Bun needs its own CLI flags; Node's --max-old-space-size is not portable.
-      ...(bunShim ? { execArgv: ['--no-install'], serialization: 'json' } : {}),
+      execArgv: ['--no-install'], serialization: 'json',
       env: {
         ...process.env,
         VSCODE_HANDLES_UNCAUGHT_ERRORS: 'true',

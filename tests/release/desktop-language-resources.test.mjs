@@ -39,18 +39,16 @@ test(`desktop packaging stages a self-contained TS component and both ${platform
     assert.match(fs.readFileSync(path.join(wasm, 'sidex.toml'), 'utf8'), /wasm = "\.\/typescript_language_extension\.wasm"/);
     assert.ok(fs.existsSync(path.join(wasm, component)));
     for (const arch of ['x64', 'arm64']) {
-      assert.ok(fs.existsSync(path.join(host, 'runtime', platform + '-' + arch, 'node/bin/node' + exe)));
+      assert.equal(fs.existsSync(path.join(host, 'runtime', platform + '-' + arch, 'node')), false);
       assert.ok(fs.existsSync(path.join(host, 'runtime', platform + '-' + arch, 'tsrs/tsrs' + exe)));
-      const node = platform === 'win32' ? `node-win-${arch}` : platform === 'darwin' && arch === 'arm64' ? 'node-bin-darwin-arm64' : `node-${platform}-${arch}`;
-      assert.ok(packages.some(name => name.startsWith(node + '@')));
       assert.ok(packages.some(name => name.startsWith(`@tsrs/${platform}-${arch}${platform === 'linux' ? '-gnu' : ''}@`)));
     }
     await stageDesktopLanguageResources({ root, platform, unpack });
-    assert.equal(packages.length, 4, 'a second packaging pass reuses complete pinned runtimes');
+    assert.equal(packages.length, 2, 'a second packaging pass reuses complete pinned runtimes without Node');
     const config = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8'));
     assert.ok(config.bundle.resources.includes('extension-host/wasm-extensions/**/*'));
     assert.ok(config.bundle.resources.includes('extension-host/runtime/**/*'));
-    assert.equal(config.build.beforeBuildCommand, 'npm run build:desktop');
+    assert.match(config.build.beforeBuildCommand, /^(?:npm|bun) run build:desktop$/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

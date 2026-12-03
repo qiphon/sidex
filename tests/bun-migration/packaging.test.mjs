@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fixture } from './helpers.mjs';
 import * as staging from '../../scripts/stage-typescript-runtime.js';
 
-test('normal desktop build always stages Bun and verifies its actual host architecture, while retaining Node fallback', async () => {
+test('normal desktop build stages Bun and verifies its actual host architecture without Node fallback', async () => {
   const f = fixture('sidex-default-bun-');
   try {
     const component = 'typescript_language_extension.wasm';
@@ -33,11 +33,12 @@ test('normal desktop build always stages Bun and verifies its actual host archit
     }});
     assert.deepEqual(verified,[path.join(f.root,'src-tauri/extension-host/runtime/linux-arm64/bun/bin/bun')]);
     for(const arch of ['x64','arm64']){
-      for(const binary of ['bun/bin/bun','node/bin/node','tsrs/tsrs']){
+      for(const binary of ['bun/bin/bun','tsrs/tsrs']){
         assert.ok(fs.existsSync(path.join(f.root,'src-tauri/extension-host/runtime/linux-'+arch,binary)),binary);
       }
+      assert.equal(fs.existsSync(path.join(f.root,'src-tauri/extension-host/runtime/linux-'+arch,'node')),false);
     }
-    assert.equal(packages.length,6);
+    assert.equal(packages.length,4);
     await assert.rejects(staging.stageDesktopRuntimeResources({root:f.root,platform:'linux',arch:'x64',unpack,verify:async()=>{throw new Error('Bun verification failed');}}),/Bun verification failed/);
   } finally {f.dispose();}
 });

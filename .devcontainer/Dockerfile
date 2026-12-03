@@ -11,14 +11,14 @@ RUN apt-get update && apt-get install -y \
     patchelf \
     libfuse2 \
     curl \
+    unzip \
     build-essential \
     pkg-config \
     git \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
-    && apt-get install -y nodejs \
-    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL https://bun.sh/install | bash -s -- bun-v1.4.5
+ENV PATH="/root/.bun/bin:${PATH}"
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 ENV PATH="/root/.cargo/bin:${PATH}"

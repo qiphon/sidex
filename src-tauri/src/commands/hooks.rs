@@ -392,7 +392,7 @@ fn detect_interpreter(path: &str) -> String {
     match Path::new(path).extension().and_then(|e| e.to_str()) {
         Some("py") => "python3".into(),
         Some("rb") => "ruby".into(),
-        Some("js") => "node".into(),
+        Some("js") => "bun".into(),
         Some("ts") => "npx".into(),
         Some("sh") | Some("bash") => "bash".into(),
         Some("zsh") => "zsh".into(),

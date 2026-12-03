@@ -11,7 +11,6 @@ if (process.env.SIDEX_REQUIRE_BUN_TESTS === '1') {
   assert.ok(hasBun, 'Bun is required: set SIDEX_TEST_BUN_BINARY to its executable');
 }
 export const runtimes = [
-  { name: 'node', binary: process.execPath, args: [], available: true },
   { name: 'bun', binary: bun, args: ['--no-install'], available: hasBun },
 ];
 export function fixture(prefix) {

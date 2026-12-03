@@ -1,8 +1,8 @@
 use serde_json::json;
-use sidex_lsp::tsserver::{open_arguments, TsServerProcess};
+use sidex_lsp::{js_runtime::JsRuntimeKind, tsserver::{open_arguments, TsServerProcess}};
 use std::{fs, path::PathBuf};
 
-/// Run after npm run build:desktop. The process must use the staged Node AND
+/// Run after the desktop build. The process must use the staged Bun AND
 /// staged tsserver, not the developer's PATH or node_modules.
 #[test]
 fn packaged_tsserver_resolves_alias_and_dependency() {
@@ -18,10 +18,10 @@ fn packaged_tsserver_resolves_alias_and_dependency() {
         other => panic!("unsupported architecture: {other}"),
     };
     let host = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/extension-host");
-    let node = host.join(format!("runtime/{platform}-{arch}/node/bin/{}", if cfg!(windows) { "node.exe" } else { "node" }));
+    let bun = host.join(format!("runtime/{platform}-{arch}/bun/bin/{}", if cfg!(windows) { "bun.exe" } else { "bun" }));
     let script = host.join("typescript/lib/tsserver.js");
-    if !node.is_file() || !script.is_file() {
-        assert!(std::env::var_os("SIDEX_TEST_PACKAGED_RUNTIME").is_none(), "desktop build resources missing; run npm run build:desktop first");
+    if !bun.is_file() || !script.is_file() {
+        assert!(std::env::var_os("SIDEX_TEST_PACKAGED_RUNTIME").is_none(), "desktop Bun resources missing; build desktop first");
         eprintln!("Skipping packaged runtime smoke test until desktop resources are staged");
         return;
     }
@@ -46,7 +46,7 @@ fn packaged_tsserver_resolves_alias_and_dependency() {
     let d = write("node_modules/demo-dependency/index.d.ts", "export declare const external: string;\n");
     write("node_modules/demo-dependency/package.json", r#"{"name":"demo-dependency","types":"index.d.ts"}"#);
     write("tsconfig.json", r#"{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext","baseUrl":".","paths":{"@app/*":["src/*"]}},"include":["src/**/*.ts"]}"#);
-    let mut server = TsServerProcess::start(&node, &script).unwrap();
+    let mut server = TsServerProcess::start_with_runtime(&bun, &script, JsRuntimeKind::Bun).unwrap();
     let roots = vec![root.to_string_lossy().into_owned()];
     server.notify("open", &open_arguments(&b, text, "typescript", &roots).unwrap()).unwrap();
     for (line, target) in [(3, a), (4, d)] {

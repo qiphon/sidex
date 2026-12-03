@@ -327,104 +327,6 @@ fn desktop_runtime_dir(app: &AppHandle) -> Option<PathBuf> {
     ).ok()
 }
 
-pub fn bundled_node_candidates(app: &AppHandle) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-
-    if let Ok(path) = std::env::var("SIDEX_NODE_BINARY") {
-        candidates.push(PathBuf::from(path));
-    }
-    if let Some(runtime) = desktop_runtime_dir(app) {
-        let executable = if cfg!(windows) { "node.exe" } else { "node" };
-        candidates.push(runtime.join("node").join("bin").join(executable));
-    }
-
-    let resource_candidates = if cfg!(target_os = "windows") {
-        vec!["node/node.exe", "bin/node.exe", "node.exe"]
-    } else {
-        vec!["node/bin/node", "bin/node", "node"]
-    };
-
-    for relative in resource_candidates {
-        if let Ok(path) = app
-            .path()
-            .resolve(relative, tauri::path::BaseDirectory::Resource)
-        {
-            candidates.push(path);
-        }
-    }
-
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if cfg!(target_os = "windows") {
-        candidates.push(manifest_dir.join("bin").join("node.exe"));
-    } else {
-        candidates.push(manifest_dir.join("bin").join("node"));
-    }
-
-    candidates
-}
-
-pub fn resolve_node_runtime(app: &AppHandle) -> Result<ResolvedNode, String> {
-    for candidate in bundled_node_candidates(app) {
-        if let Some(path) = candidate.to_str() {
-            if let Some(version) = probe_runtime(&candidate, JsRuntimeKind::Node) {
-                return Ok(ResolvedNode {
-                    path: path.to_string(),
-                    version: Some(version),
-                    source: "bundled",
-                    bundled: true,
-                    kind: JsRuntimeKind::Node,
-                });
-            }
-        }
-    }
-
-    let candidates = if cfg!(target_os = "windows") {
-        vec!["node.exe", "node"]
-    } else {
-        vec![
-            "node",
-            "/usr/local/bin/node",
-            "/usr/bin/node",
-            "/opt/homebrew/bin/node",
-        ]
-    };
-
-    for candidate in candidates {
-        if let Some(version) = probe_runtime(Path::new(candidate), JsRuntimeKind::Node) {
-            return Ok(ResolvedNode {
-                path: candidate.to_string(),
-                version: Some(version),
-                source: "system",
-                bundled: false,
-                kind: JsRuntimeKind::Node,
-            });
-        }
-    }
-
-    // GUI-launched processes often miss version-manager shims (nvm, fnm,
-    // volta, asdf) from their PATH; probe their well-known locations.
-    for candidate in sidex_extensions::paths::discoverable_node_candidates() {
-        if let Some(path) = candidate.to_str() {
-            if let Some(version) = probe_runtime(&candidate, JsRuntimeKind::Node) {
-                return Ok(ResolvedNode {
-                    path: path.to_string(),
-                    version: Some(version),
-                    source: "discovered",
-                    bundled: false,
-                    kind: JsRuntimeKind::Node,
-                });
-            }
-        }
-    }
-
-    Err(
-        "Node runtime not found. Searched PATH and common install locations \
-         (nvm, fnm, volta, asdf, Homebrew). Set SIDEX_NODE_BINARY to a Node.js \
-         (>=18) executable, or install Node.js."
-            .into(),
-    )
-}
-
 fn resolve_bun_runtime(app: &AppHandle) -> Option<ResolvedNode> {
     let executable = if cfg!(windows) { "bun.exe" } else { "bun" };
     let mut candidates = Vec::new();
@@ -435,6 +337,10 @@ fn resolve_bun_runtime(app: &AppHandle) -> Option<ResolvedNode> {
         candidates.push((runtime.join("bun/bin").join(executable), "bundled", true));
     }
     candidates.push((PathBuf::from(executable), "system", false));
+    if let Some(home) = dirs::home_dir() {
+        candidates.push((home.join(".bun/bin").join(executable), "discovered", false));
+        candidates.push((home.join(".local/bin").join(executable), "discovered", false));
+    }
     for (candidate, source, bundled) in candidates {
         if let (Some(path), Some(version)) = (candidate.to_str(), probe_runtime(&candidate, JsRuntimeKind::Bun)) {
             return Some(ResolvedNode { path: path.to_owned(), version: Some(version), source, bundled, kind: JsRuntimeKind::Bun });
@@ -444,14 +350,7 @@ fn resolve_bun_runtime(app: &AppHandle) -> Option<ResolvedNode> {
 }
 
 fn resolve_preferred_runtime(app: &AppHandle, role: &str) -> Result<ResolvedNode, String> {
-    let preference = std::env::var(role).ok();
-    let shared = std::env::var("SIDEX_JS_RUNTIME").ok();
-    let order = JsRuntimeKind::desktop_runtime_order(preference.as_deref(), shared.as_deref());
-    if order.contains(&JsRuntimeKind::Bun) {
-        if let Some(runtime) = resolve_bun_runtime(app) { return Ok(runtime); }
-        log::warn!("[SideX-JS] Preferred Bun runtime for {role} unavailable; falling back to Node");
-    }
-    resolve_node_runtime(app)
+    resolve_bun_runtime(app).ok_or_else(|| format!("Bun runtime unavailable for {role}; set SIDEX_BUN_BINARY or reinstall SideX"))
 }
 
 pub fn resolve_extension_runtime(app: &AppHandle) -> Result<ResolvedNode, String> {

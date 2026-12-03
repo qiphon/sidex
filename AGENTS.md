@@ -1,29 +1,34 @@
 # AGENTS.md — SideX
 
+## Project skills (mandatory)
+
+At the beginning of every SideX task, read `.agents/skills/sidex-development/SKILL.md` in full before editing. It is the canonical project workflow for TDD, Bun-only verification, automatic commit and push. Apply relevant nested instructions as well. The legacy `.ai-skills/` files refer to this canonical skill; do not follow outdated commands that conflict with it. Finish verified modifications by committing and pushing automatically, including changes to project skills. Do not require a separate push request.
+
 ## Key Commands
 
 ```bash
 # Install and setup
-npm install
-npm run setup                    # Generate extension metadata (REQUIRED before dev/build)
+bun install --frozen-lockfile
+bun run setup                    # Generate extension metadata (REQUIRED before dev/build)
 
 # Development
-npm run dev                     # Start Vite dev server
-npm run tauri dev               # Full Tauri dev (includes Rust backend)
+bun run dev                     # Start Vite dev server
+bun run tauri dev               # Full Tauri dev (includes Rust backend)
 
 # Build
-npm run build                   # Build frontend
-npx tauri build                 # Build Tauri app
+bun run build                   # Build frontend
+bun run tauri build             # Build Tauri app
 
 # Testing
-npm run test                    # TypeScript tests (mocha)
-npm run test:git                # Run specific git tests
-npm run rust:test               # Rust tests
+bun run test                    # TypeScript tests
+bun run test:git                # Run specific git tests
+bun run test:node-free          # Bun-only migration contracts
+bun run rust:test               # Desktop Rust tests (requires Tauri system libs)
 
 # Code quality
-npm run lint && npm run lint:fix
-npm run format && npm run format:check
-npm run rust:check && npm run rust:clippy && npm run rust:fmt
+bun run lint && bun run lint:fix
+bun run format && bun run format:check
+bun run rust:check && bun run rust:clippy && bun run rust:fmt
 
 # Git workflow (auto-push after task completion)
 git status --porcelain=v1 -b   # Check if local is ahead of remote
@@ -33,16 +38,16 @@ git push                        # Push to remote when ahead
 ## Auto Push Rules
 
 After completing any code modification task, **must push to remote**:
-- Use skill: `.ai-skills/auto-push-after-task/SKILL.md`
+- Use project skill: `.agents/skills/sidex-development/SKILL.md`
 - Check `git status --porcelain=v1 -b` - if ahead of remote, auto push
 - Push command: `git push` or `git push -u origin <branch>`
-- **DO NOT push workflow file changes** (`.github/workflows/`)
+- Workflow changes (`.github/workflows/`) require explicit user approval; do not push a partial change when the matching workflow migration is necessary for CI.
 
 ## Important Constraints
 
 - **Test first (TDD)**: Before implementing or changing a feature, add executable acceptance/regression tests for its expected behavior and relevant edge cases. Run every newly added test and record the initial pass/fail results before changing production code. Preserve existing tests and their assertions; implement the feature, rerun the new tests, then run the full regression suite before pushing.
-- **Always run `npm run setup` before `npm run dev` or `npm run build`** — generates extension metadata from `extensions/` directory
-- Build requires high memory: `NODE_OPTIONS="--max-old-space-size=12288"`
+- **Always run `bun run setup` before `bun run dev` or `bun run build`** — generates extension metadata from `extensions/` directory
+- Bun is the only project JavaScript runtime. Use `SIDEX_BUILD_SOURCEMAP=1` only when full build source maps are required.
 - First Tauri build takes 5-10 minutes (Rust compilation)
 
 ## Project Structure

@@ -76,3 +76,6 @@ try {
   // Only remove the temporary directory created by this invocation.
   rmSync(temporary, { recursive: true, force: true });
 }
+// Mocha's callback has completed all tests. Some ported workbench fixtures
+// retain event-loop handles under Bun; don't leave the CI process hanging.
+process.exit(process.exitCode ?? 0);

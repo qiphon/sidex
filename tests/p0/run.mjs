@@ -8,7 +8,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const cargo = process.env.CARGO || 'cargo';
 const rust = ['--test-threads=1', '--nocapture'];
 const suites = [
-  ['P0.2 / P0.4 / P0.5 frontend contracts', process.execPath, ['--test', '--test-concurrency=1', 'tests/p0/frontend.test.mjs']],
+  ['P0.2 / P0.4 / P0.5 frontend contracts', process.execPath, ['test', '--max-concurrency', '1', 'tests/p0/frontend.test.mjs']],
   ['P0.1 Oxc', cargo, ['test', '--locked', '--manifest-path', 'extensions-rust/Cargo.toml', '-p', 'typescript-language-extension', '--test', 'p0_oxc', 'p0_oxc_', '--', ...rust]],
   ['P0.2 native document sync', cargo, ['test', '--locked', '-p', 'sidex-lsp', '--test', 'p0_document_sync', '--', ...rust]],
   ['P0.2 TSRS wire', cargo, ['test', '--locked', '-p', 'sidex-lsp', '--test', 'p0_tsrs_wire', '--', ...rust]],

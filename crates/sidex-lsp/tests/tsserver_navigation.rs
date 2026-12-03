@@ -1,5 +1,5 @@
 use serde_json::json;
-use sidex_lsp::tsserver::{decode_file_uri, open_arguments, parse_request, TsServerProcess};
+use sidex_lsp::{js_runtime::JsRuntimeKind, tsserver::{decode_file_uri, open_arguments, parse_request, TsServerProcess}};
 use std::{fs, path::{Path, PathBuf}};
 
 struct Fixture(PathBuf);
@@ -13,6 +13,11 @@ impl Fixture {
     fn write(&self, name:&str, text:&str)->PathBuf {let p=self.0.join(name);fs::create_dir_all(p.parent().unwrap()).unwrap();fs::write(&p,text).unwrap();p}
 }
 impl Drop for Fixture {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+
+fn start_bun_tsserver(script: &Path) -> TsServerProcess {
+    let bun = std::env::var_os("SIDEX_TEST_BUN_BINARY").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("bun"));
+    TsServerProcess::start_with_runtime(&bun, script, JsRuntimeKind::Bun).expect("Bun is required for tsserver navigation tests")
+}
 
 #[test]
 fn native_bridge_decodes_file_uri_and_serializes_project_root() {
@@ -42,8 +47,8 @@ fn actual_tsserver_cross_file_node_modules_alias_and_unsaved_document() {
     f.write("tsconfig.json",r#"{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext","baseUrl":".","paths":{"@app/*":["src/*"]}},"include":["src/**/*.ts"]}"#);
     f.write("node_modules/demo-dependency/package.json",r#"{"name":"demo-dependency","version":"1.0.0","exports":{".":{"types":"./index.d.ts"}},"types":"index.d.ts"}"#);
     let d=f.write("node_modules/demo-dependency/index.d.ts","export declare function externalThing(): string;\n");
-    let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules/typescript/lib/tsserver.js").canonicalize().expect("npm install required for actual tsserver test");
-    let mut server=TsServerProcess::start(Path::new("node"),&script).unwrap();
+    let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules/typescript/lib/tsserver.js").canonicalize().expect("dependency installation required for actual tsserver test");
+    let mut server=start_bun_tsserver(&script);
     let roots=vec![f.0.to_string_lossy().into_owned()];
     for p in [&a,&b,&c]{server.notify("open",&open_arguments(p,&fs::read_to_string(p).unwrap(),"typescript",&roots).unwrap()).unwrap();}
     let query=|line|json!({"file":b,"line":line,"offset":2});
@@ -95,7 +100,7 @@ fn actual_tsserver_resolves_pnpm_style_symlinks_and_at_types() {
     let link=f.0.join("packages/app/node_modules/demo-dependency");fs::create_dir_all(link.parent().unwrap()).unwrap();std::os::unix::fs::symlink(dep.parent().unwrap(),&link).unwrap();
     let types=f.write("packages/app/node_modules/@types/fixture/index.d.ts","interface NodeFixture { value: number; }\n");
     let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules/typescript/lib/tsserver.js").canonicalize().unwrap();
-    let mut server=TsServerProcess::start(Path::new("node"),&script).unwrap();
+    let mut server=start_bun_tsserver(&script);
     let roots=vec![f.0.join("packages/app").to_string_lossy().into_owned()];
     server.notify("open",&open_arguments(&b,&fs::read_to_string(&b).unwrap(),"typescript",&roots).unwrap()).unwrap();
     for (line,offset,target) in [(2,2,dep),(3,11,types)] {
@@ -135,7 +140,7 @@ fn actual_tsserver_incremental_unsaved_export_is_visible_from_other_file() {
     let b=f.write("src/b.ts","import { freshThing } from './a';\nfreshThing;\n");
     f.write("tsconfig.json",r#"{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"}}"#);
     let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules/typescript/lib/tsserver.js").canonicalize().unwrap();
-    let mut server=TsServerProcess::start(Path::new("node"),&script).unwrap();
+    let mut server=start_bun_tsserver(&script);
     let roots=vec![f.0.to_string_lossy().into_owned()];
     for p in [&a,&b]{server.notify("open",&open_arguments(p,&fs::read_to_string(p).unwrap(),"typescript",&roots).unwrap()).unwrap();}
     for change in change_arguments(&a,old,new).unwrap(){server.notify("change",&change).unwrap();}
@@ -152,7 +157,7 @@ fn actual_tsserver_type_definition_and_implementation_cross_file() {
     let b=f.write("src/b.ts","import { Shape, Circle } from './a';\nconst value: Shape = new Circle();\nvalue.area();\n");
     f.write("tsconfig.json",r#"{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"}}"#);
     let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules/typescript/lib/tsserver.js").canonicalize().unwrap();
-    let mut server=TsServerProcess::start(Path::new("node"),&script).unwrap();
+    let mut server=start_bun_tsserver(&script);
     let roots=vec![f.0.to_string_lossy().into_owned()];
     for p in [&a,&b]{server.notify("open",&open_arguments(p,&fs::read_to_string(p).unwrap(),"typescript",&roots).unwrap()).unwrap();}
     let type_def=server.request("typeDefinition",&json!({"file":b,"line":3,"offset":2})).unwrap();

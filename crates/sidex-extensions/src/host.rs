@@ -209,8 +209,12 @@ impl ExtensionHost {
         host_script: &Path,
         extensions_dir: &Path,
     ) -> Result<Self> {
+        if crate::paths::read_bun_version(node_path).is_none() {
+            anyhow::bail!("Bun runtime unavailable or invalid: {node_path}");
+        }
         let mut host_cmd = Command::new(node_path);
         host_cmd
+            .arg("--no-install")
             .arg(host_script)
             .arg("--extensions-dir")
             .arg(extensions_dir)
@@ -226,7 +230,7 @@ impl ExtensionHost {
 
         let mut child = host_cmd
             .spawn()
-            .context("failed to spawn Node.js extension host")?;
+            .context("failed to spawn Bun extension host")?;
 
         let stdout = child.stdout.take().context("missing stdout")?;
         let stdin = child.stdin.take().context("missing stdin")?;

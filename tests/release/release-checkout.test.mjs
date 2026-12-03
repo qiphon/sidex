@@ -14,7 +14,7 @@ test('release builds the exact triggering commit instead of another branch', () 
 test('release verifies the checked-out commit before any build step', () => {
 	const verification = workflow.indexOf('- name: Verify release checkout');
 	assert.ok(verification > workflow.indexOf('actions/checkout@v4'));
-	assert.ok(verification < workflow.indexOf('- name: Setup Node.js'));
+	assert.ok(verification < workflow.indexOf('- name: Setup Bun'));
 	assert.match(workflow, /git rev-parse HEAD/);
 	assert.match(workflow, /git rev-parse "\$\{GITHUB_SHA\}\^\{commit\}"/);
 	assert.match(workflow, /if \[ "\$actual" != "\$expected" \]; then[\s\S]*?exit 1/);

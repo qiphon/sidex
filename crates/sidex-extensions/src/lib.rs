@@ -45,6 +45,7 @@ pub mod registry;
 pub mod tree_view;
 pub mod vsix;
 pub mod webview_host;
+pub mod wasm_scheduler;
 
 pub use activation::{activate_by_event, eager_activation_ids, should_activate, ActivationEvent};
 pub use contribution_handler::{
@@ -76,8 +77,8 @@ pub use marketplace::{
     SearchFilters, SearchResult, SortOrder,
 };
 pub use paths::{
-    global_storage_dir, resolve_node_runtime, sidex_data_dir, user_data_dir, user_extensions_dir,
-    NodeRuntime,
+    global_storage_dir, resolve_bun_runtime, sidex_data_dir, user_data_dir, user_extensions_dir,
+    BunRuntime,
 };
 pub use protocol::{
     CodeActionContext, CompletionContext, ConfigurationTarget, DecorationData, DecorationRange,

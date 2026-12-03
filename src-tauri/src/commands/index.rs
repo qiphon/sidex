@@ -12,6 +12,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -109,6 +110,7 @@ struct WordLocation {
 struct FileInfo {
     path: String,
     words: HashSet<String>, // Words present in this file (for removal)
+    fingerprint: u64,
 }
 
 /// Inverted index for fast text search
@@ -192,16 +194,26 @@ impl InvertedIndex {
 
         let metadata = fs::metadata(file_path).map_err(|e| e.to_string())?;
         if metadata.len() > max_file_size {
+            self.remove_file(&path_str);
             return Ok(());
         }
 
         let content = fs::read(file_path).map_err(|e| e.to_string())?;
 
         if content[..content.len().min(8192)].contains(&0) {
+            self.remove_file(&path_str);
             return Ok(());
         }
 
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        content.hash(&mut hasher);
+        let fingerprint = hasher.finish();
+        if let Some(id) = self.path_to_id.get(&path_str) {
+            if self.files.get(id.value()).is_some_and(|file| file.fingerprint == fingerprint) { return Ok(()); }
+        }
+
         let Ok(text) = String::from_utf8(content) else {
+            self.remove_file(&path_str);
             return Ok(());
         };
 
@@ -242,6 +254,7 @@ impl InvertedIndex {
             FileInfo {
                 path: path_str.clone(),
                 words: file_words,
+                fingerprint,
             },
         );
 
@@ -671,12 +684,14 @@ fn collect_files(root: &Path, options: &IndexOptions) -> Result<Vec<std::path::P
 /// Shared index store for Tauri state
 pub struct IndexStore {
     index: InvertedIndex,
+    mutation: std::sync::Mutex<()>,
 }
 
 impl IndexStore {
     pub fn new(enable_trigram: bool) -> Self {
         Self {
             index: InvertedIndex::new(enable_trigram),
+            mutation: std::sync::Mutex::new(()),
         }
     }
 }
@@ -689,6 +704,7 @@ pub fn index_build(
     root: String,
     options: Option<IndexOptions>,
 ) -> Result<IndexStats, String> {
+    let _mutation = state.mutation.lock().map_err(|_| "index mutation unavailable")?;
     let options = options.unwrap_or_default();
     let root_path = Path::new(&root);
 
@@ -710,6 +726,20 @@ pub fn index_build(
         let _ = state.index.index_file(file_path, max_file_size);
     });
 
+    Ok(state.index.stats())
+}
+
+#[tauri::command]
+pub fn index_refresh(state: State<'_, Arc<IndexStore>>, root: String, options: Option<IndexOptions>) -> Result<IndexStats, String> {
+    let _mutation = state.mutation.lock().map_err(|_| "index mutation unavailable")?;
+    let options = options.unwrap_or_default();
+    let files = collect_files(Path::new(&root), &options)?;
+    if state.index.get_root() != root { state.index.clear(); state.index.set_root(root); }
+    let current: HashSet<_> = files.iter().map(|file| file.to_string_lossy().into_owned()).collect();
+    let deleted: Vec<_> = state.index.path_to_id.iter().filter(|entry| !current.contains(entry.key())).map(|entry| entry.key().clone()).collect();
+    for path in deleted { state.index.remove_file(&path); }
+    // Keep mutations serial: avoid races removing the last posting for a word.
+    for file in files { let _ = state.index.index_file(&file, options.max_file_size.unwrap_or(DEFAULT_MAX_FILE_SIZE)); }
     Ok(state.index.stats())
 }
 
@@ -744,6 +774,7 @@ pub fn index_update(
     state: State<'_, Arc<IndexStore>>,
     changes: Vec<FileChange>,
 ) -> Result<(), String> {
+    let _mutation = state.mutation.lock().map_err(|_| "index mutation unavailable")?;
     let max_file_size = DEFAULT_MAX_FILE_SIZE;
 
     for change in changes {
@@ -775,6 +806,7 @@ pub fn index_stats(state: State<'_, Arc<IndexStore>>) -> Result<IndexStats, Stri
 #[tauri::command]
 #[allow(clippy::unnecessary_wraps, clippy::needless_pass_by_value)]
 pub fn index_clear(state: State<'_, Arc<IndexStore>>) -> Result<(), String> {
+    let _mutation = state.mutation.lock().map_err(|_| "index mutation unavailable")?;
     state.index.clear();
     Ok(())
 }

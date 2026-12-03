@@ -7,10 +7,10 @@ the exact same suite again.
 
 ## Running locally
 
-From the repository root with Node, npm dependencies, Cargo, and Python 3:
+From the repository root with Bun, dependencies, Cargo, and Python 3:
 
 ```sh
-npm run test:p0
+bun run test:p0
 ```
 
 The runner attempts **every** suite even when a preceding suite fails. A test
@@ -116,3 +116,18 @@ desktop integration tests before each wiring change. Verify resource release,
 persistent-index reuse, full-text resync after a version mismatch, stream
 cancellation, and actual bytes over IPC end-to-end; the local unit/wire tests
 alone cannot prove the production desktop latency budget.
+
+## GREEN verification after Bun migration and P0 fixes
+
+The original seven test groups were re-run without changing their assertions:
+46 of 46 P0 acceptance cases passed, with no failed or compile-blocked targets.
+Two additional native tests validate transactional UTF-16 document edits and
+invalid-coordinate rejection. The Oxc benchmark measured 22.05 ms for 2,000
+declarations and 90.10 ms for 8,000 (4.09x, under the 7x budget). Removing a file
+from the BM25 index took 7.66 ms versus 425.61 ms for rebuilding (1.8%).
+
+The frontend now invokes incremental document IPC, binary file commands and
+the delta index refresh command. The native provider scheduler is implemented
+and its isolated concurrency tests pass, but migrating all Wasmtime dispatch
+calls away from the existing runtime-wide mutex and exercising the installed
+desktop app remain follow-up integration work. No local Tauri build was run.

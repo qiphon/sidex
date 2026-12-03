@@ -10,7 +10,7 @@ const ASSETS_DIR = path.join(DIST_DIR, 'assets');
 const tsRuntime = path.join('node_modules', 'typescript');
 const tsRuntimeDestination = path.join('src-tauri', 'extension-host', 'typescript');
 if (!fs.existsSync(path.join(tsRuntime, 'lib', 'tsserver.js'))) {
-  throw new Error('TypeScript runtime missing; run npm install before build');
+  throw new Error('TypeScript runtime missing; run bun install before build');
 }
 fs.mkdirSync(path.dirname(tsRuntimeDestination), { recursive: true });
 fs.cpSync(tsRuntime, tsRuntimeDestination, { recursive: true, force: true, dereference: true });
