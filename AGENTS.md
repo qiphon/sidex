@@ -2,7 +2,7 @@
 
 ## Project skills (mandatory)
 
-At the beginning of every SideX task, read `.agents/skills/sidex-development/SKILL.md` in full before editing. It is the canonical project workflow for TDD, Bun-only verification, automatic commit and push. Apply relevant nested instructions as well. The legacy `.ai-skills/` files refer to this canonical skill; do not follow outdated commands that conflict with it. Finish verified modifications by committing and pushing automatically, including changes to project skills. Do not require a separate push request.
+At the beginning of every SideX task, read `.agents/skills/sidex-development/SKILL.md` in full before editing. It is the canonical project workflow for TDD, Bun-only verification, automatic commit and push, post-push CI monitoring and repair. Apply relevant nested instructions as well. The legacy `.ai-skills/` files refer to this canonical skill; do not follow outdated commands that conflict with it. Finish verified modifications by committing and pushing automatically, including changes to project skills. Do not require a separate push request.
 
 ## Key Commands
 
@@ -41,6 +41,7 @@ After completing any code modification task, **must push to remote**:
 - Use project skill: `.agents/skills/sidex-development/SKILL.md`
 - Check `git status --porcelain=v1 -b` - if ahead of remote, auto push
 - Push command: `git push` or `git push -u origin <branch>`
+- After each successful push, check GitHub Actions for the exact remote SHA every 3 minutes until the required build jobs succeed. Diagnose and repair code-caused failures locally, re-test, re-commit and re-push, then monitor the repair SHA. Follow the canonical skill for blockers and cancellation.
 - Workflow changes (`.github/workflows/`) require explicit user approval; do not push a partial change when the matching workflow migration is necessary for CI.
 
 ## Important Constraints

@@ -1,6 +1,6 @@
 ---
 name: sidex-development
-description: Follow SideX's repository development, test-first verification, Bun-only build, automatic commit and remote push workflow. Read for every SideX code, test, configuration or documentation modification and for explicit commit/push requests.
+description: Follow SideX's repository development, test-first verification, Bun-only build, automatic commit and push, GitHub Actions monitoring and failed-build repair workflow. Read for every SideX code, test, configuration or documentation modification and for explicit commit/push requests.
 ---
 
 # SideX development and delivery
@@ -27,6 +27,16 @@ For completed, verified modifications, commit and push to the configured upstrea
 3. Use a descriptive Conventional Commit message. Skip empty commits. Check that the staged diff matches the verified task.
 4. Use configured Git credentials and `git push` (or `git push -u origin <branch>` for an explicitly requested new branch). Never embed tokens in a URL, print secrets, force-push, or change remote configuration without authorization.
 5. Verify the remote branch head matches the local commit (for example, with `git ls-remote --heads origin <branch>`). If push is rejected, report the precise blocker; do not rewrite history or silently rebase.
-6. In the final response report the verified test/build outcomes, actual remote branch and commit hash, and any remaining limitations. A local commit is not a successful push.
+6. Start the post-push GitHub Actions verification loop below. A local commit or successful push alone is not a successful build.
 
-This file is tracked with the project. Re-read it at the beginning of future SideX tasks; the current user request takes precedence over older project guidance.
+## Post-push CI verification and repair
+
+After every successful push, record the repository, branch, exact remote commit SHA and expected build workflows. Immediately query GitHub Actions for that SHA using the configured GitHub connection (or authenticated `gh` CLI). Check again every **180 seconds (3 minutes)** while the development task is active. Keep checking until all required build/packaging jobs for that commit succeed or a real blocker requires the user's decision.
+
+- Match runs by branch and `head_sha`; inspect all required matrix jobs, not only the aggregate workflow status. For a newly pushed SHA with no run yet, wait for dispatch; do not mistake an older green run for success. Treat `queued`, `in_progress`, `requested`, `waiting` and other nonterminal states as pending.
+- When a terminal job fails, inspect the failing step and available logs. Distinguish reproducible code/build failures from unavailable runners, infrastructure, permissions, missing secrets, cancellation or superseded commits. Do not expose credentials from logs or blindly rerun failures.
+- For code-caused failures, return to the local checkout, confirm the branch head and preserve unrelated edits, add a regression test where feasible, fix the source, run the applicable local tests and Bun build, commit and push the repair automatically. Restart monitoring against the new remote SHA. Repeat until the required CI jobs are green; never weaken assertions, skip required jobs or force-push just to obtain a green status.
+- Obtain separate, explicit user approval for every modification to `.github/workflows/`. Do not infer further workflow authorization from a previous approval or a CI failure. Stop and report an actionable blocker when logs, permissions, secrets, external runner issues, or user decisions prevent safe progress.
+- Report progress at each meaningful status change, including the run URL, platform, failed step or repair commit. Report final success only after all required jobs for the latest repair SHA have completed successfully. If the development session cannot keep the 3-minute watch active, report the last observed state and the monitoring limitation; do not claim unattended monitoring or future repair is guaranteed.
+
+In the final response report the verified local and CI outcomes, actual remote branch and commit hash, and any remaining limitations. This file is tracked with the project. Re-read it at the beginning of future SideX tasks; the current user request takes precedence over older project guidance.
