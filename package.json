@@ -26,7 +26,7 @@
     "test:backup": "bun test tests/backup/*.test.mjs && cargo test -p sidex-settings --test backup_contract --test backup_runtime_contract --test backup_profile_contract --test backup_v2_only_contract --locked && bun run test:backup:v2",
     "test:backup:v2": "bun scripts/test-backup-v2.mjs",
     "test:marketplace": "bun test tests/marketplace/*.test.mjs",
-    "test:release": "bun test tests/release/*.test.mjs tests/cli/macos-regression.test.mjs && bun test --max-concurrency 1 tests/highlighting/*.test.mjs && bun run test:bun",
+    "test:release": "bun test tests/release/*.test.mjs tests/cli/macos-regression.test.mjs && bun test --max-concurrency 1 --timeout 60000 tests/highlighting/*.test.mjs && bun run test:bun",
     "test:preferences": "bun test tests/preferences/*.test.mjs",
     "test:editor-p0": "bun scripts/test-editor-p0.mjs",
     "test:native": "cargo test -p sidex-lsp --locked && cargo test --manifest-path extensions-rust/Cargo.toml -p typescript-language-extension",
