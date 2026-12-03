@@ -1128,7 +1128,78 @@ fn fuzzy_score(pattern: &[u8], target: &str) -> Option<i64> {
     }
 }
 
-/// Fuzzy-search for files by name under `root`.
+/// One Quick Open term. Every term must match, in any order; terms themselves
+/// keep the existing subsequence matching semantics.
+struct FileSearchTerm {
+    pattern: String,
+    contiguous: bool,
+}
+
+fn file_search_terms(pattern: &str) -> Vec<FileSearchTerm> {
+    pattern.split_whitespace().filter_map(|piece| {
+        // Keep normalization aligned with the workbench's fuzzy scorer.
+        let normalized: String = piece.chars().filter_map(|c| match c {
+            '*' | '…' | '"' => None,
+            '\\' => Some('/'),
+            _ => Some(c),
+        }).collect();
+        let normalized = if normalized.len() > 1 {
+            normalized.strip_suffix('#').unwrap_or(&normalized).to_owned()
+        } else { normalized };
+        if normalized.is_empty() { return None; }
+        Some(FileSearchTerm { pattern: normalized, contiguous: piece.starts_with('"') && piece.ends_with('"') })
+    }).collect()
+}
+
+fn score_file_term(term: &FileSearchTerm, target: &str) -> Option<i64> {
+    if term.contiguous && !target.to_lowercase().contains(&term.pattern.to_lowercase()) {
+        return None;
+    }
+    // The existing ASCII scorer rewards exact casing. Fold non-ASCII terms
+    // for international filenames, while retaining the same scoring rules.
+    if term.pattern.is_ascii() {
+        fuzzy_score(term.pattern.as_bytes(), target)
+    } else {
+        // Match complete Unicode characters, never fragments of UTF-8 bytes.
+        let pattern: Vec<char> = term.pattern.to_lowercase().chars().collect();
+        let mut pos = 0;
+        let mut score = 0i64;
+        let mut consecutive = 0i64;
+        let mut previous_match = false;
+        let mut boundary = true;
+        let mut length = 0i64;
+        for ch in target.chars().flat_map(char::to_lowercase) {
+            length += 1;
+            if pattern.get(pos) == Some(&ch) {
+                score += if boundary { 7 } else { 2 };
+                consecutive = if previous_match { consecutive + 1 } else { 0 };
+                score += consecutive * 2;
+                pos += 1;
+                previous_match = true;
+            } else {
+                previous_match = false;
+            }
+            boundary = !ch.is_alphanumeric();
+        }
+        (pos == pattern.len()).then(|| score * 100 - (length - pos as i64).min(20))
+    }
+}
+
+fn score_file_path(terms: &[FileSearchTerm], name: &str, relative_path: &str) -> Option<i64> {
+    let mut total = 0i64;
+    for term in terms {
+        // Filename matches outrank directory-only matches; path-qualified
+        // terms still match against the entire workspace-relative path.
+        if let Some(score) = score_file_term(term, name) {
+            total = total.saturating_add(score.saturating_add(100_000));
+        } else {
+            total = total.saturating_add(score_file_term(term, relative_path)?);
+        }
+    }
+    Some(total)
+}
+
+/// Fuzzy-search for files by filename and workspace-relative path under `root`.
 pub fn search_files(
     root: &Path,
     pattern: &str,
@@ -1153,14 +1224,14 @@ pub fn search_files(
         }
     });
 
-    let pattern_bytes = pattern.as_bytes().to_vec();
+    let terms = file_search_terms(pattern);
     let mut scored: Vec<FileMatch> = Vec::with_capacity(max_results * 2);
 
     for entry in walkdir::WalkDir::new(root)
         .follow_links(false)
         .max_depth(20)
         .into_iter()
-        .filter_entry(|e| !should_skip_entry(e, include_hidden))
+        .filter_entry(|e| e.depth() == 0 || !should_skip_entry(e, include_hidden))
         .filter_map(std::result::Result::ok)
     {
         if entry.file_type().is_dir() {
@@ -1181,7 +1252,9 @@ pub fn search_files(
         }
 
         let name = entry.file_name().to_string_lossy();
-        let Some(score) = fuzzy_score(&pattern_bytes, &name) else {
+        let relative_path = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+        let relative_path = relative_path.replace('\\', "/");
+        let Some(score) = score_file_path(&terms, &name, &relative_path) else {
             continue;
         };
 
@@ -1192,7 +1265,7 @@ pub fn search_files(
         });
     }
 
-    scored.sort_unstable_by_key(|s| std::cmp::Reverse(s.score));
+    scored.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
     scored.truncate(max_results);
     scored
 }

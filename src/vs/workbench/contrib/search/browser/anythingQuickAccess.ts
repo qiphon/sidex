@@ -602,7 +602,7 @@ export class AnythingQuickAccessProvider extends PickerQuickAccessProvider<IAnyt
 		}
 
 		// Perform filtering
-		const editorHistoryScorerAccessor = query.containsPathSeparator
+		const editorHistoryScorerAccessor = query.containsPathSeparator || ((globalThis as any).__SIDEX_TAURI__ === true && (query.values?.length ?? 0) > 1)
 			? quickPickItemScorerAccessor
 			: this.labelOnlyEditorHistoryPickAccessor; // Only match on label of the editor unless the search includes path separators
 		const editorHistoryPicks: Array<IAnythingQuickPickItem> = [];
@@ -757,6 +757,13 @@ export class AnythingQuickAccessProvider extends PickerQuickAccessProvider<IAnyt
 	}
 
 	private async getFileSearchResults(query: IPreparedQuery, token: CancellationToken): Promise<URI[]> {
+		// Native file search understands all query pieces and scores relative
+		// paths, so filter before its result cap instead of losing candidates.
+		if ((globalThis as any).__SIDEX_TAURI__ === true) {
+			const result = await this.doGetFileSearchResults(query.original, token);
+			return token.isCancellationRequested ? [] : result.results.map(match => match.resource);
+		}
+
 		// filePattern for search depends on the number of queries in input:
 		// - with multiple: only take the first one and let the filter later drop non-matching results
 		// - with single: just take the original in full
