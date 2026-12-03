@@ -102,6 +102,8 @@ go build -tags fts5 -o sidex-server ./cmd/server
 
 Desktop release builds (`npm run build:desktop`) build and stage the Go server automatically. A working CGO compiler is required (GCC on Linux/Windows, Clang on macOS). macOS bundles both Intel and Apple Silicon servers; Windows ARM64 packages built on x64 use the x64 server through Windows emulation. A missing or failed server build stops packaging instead of shipping an editor without chat.
 
+Desktop builds reuse a compatible Go 1.26+ SDK on PATH, or download the pinned official host SDK and verify its SHA-256 checksum before building. Set `SIDEX_GO_BINARY` to an existing Go executable to use a custom SDK. The development-only `npm run server:build` still requires Go on PATH.
+
 The app looks for a binary at that path automatically when running from a source checkout. Without it, everything except the chat panel works normally. See [`sidexai/sidex-server/.env.example`](./sidexai/sidex-server/.env.example) if you'd rather run the server yourself instead of letting the app manage it.
 
 ---

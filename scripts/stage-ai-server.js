@@ -4,11 +4,12 @@ import os from 'node:os';
 import net from 'node:net';
 import { execFileSync, spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { resolveGoToolchain } from './go-toolchain.js';
 
 // SQLite and Tree-sitter require CGO. macOS clang supports both targets;
 // Windows ARM64 packages use the x64 sidecar on Windows' x64 emulation.
-export function stageAiServer({root = process.cwd(), platform = process.platform, arch = process.arch,
-  build = (args, options) => execFileSync('go', args, {...options, stdio: 'inherit'})} = {}) {
+export function stageAiServer({root = process.cwd(), platform = process.platform, arch = process.arch, goBinary = 'go',
+  build = (args, options) => execFileSync(goBinary, args, {...options, stdio: 'inherit'})} = {}) {
   const goos = {darwin:'darwin',win32:'windows',linux:'linux'}[platform];
   if (!goos || !['x64','arm64'].includes(arch)) throw new Error(`Unsupported AI server platform: ${platform}-${arch}`);
   const arches = platform === 'darwin' ? ['amd64','arm64'] : [arch === 'x64' ? 'amd64' : 'arm64'];
@@ -18,7 +19,8 @@ export function stageAiServer({root = process.cwd(), platform = process.platform
     const binary = path.join(dest,`sidex-server${platform === 'win32' ? '.exe' : ''}`);
     const pending = `${binary}.building`;
     if (fs.existsSync(pending)) fs.unlinkSync(pending);
-    const env = {...process.env, GOOS:goos, GOARCH:goarch, CGO_ENABLED:'1'};
+    const env = {...process.env, GOOS:goos, GOARCH:goarch, CGO_ENABLED:'1', GOTOOLCHAIN:'local'};
+    delete env.GOROOT;
     if (platform === 'darwin') {
       env.CC = 'clang';
       env.CXX = 'clang++';
@@ -71,11 +73,14 @@ async function smokeNativeServer(root = process.cwd()) {
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await stopped;
-    fs.rmSync(home,{recursive:true,force:true});
+    fs.rmSync(home,{recursive:true,force:true,maxRetries:10,retryDelay:100});
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  stageAiServer();
-  await smokeNativeServer();
+  const sdk = resolveGoToolchain();
+  try {
+    stageAiServer({goBinary:sdk.binary});
+    await smokeNativeServer();
+  } finally { sdk.dispose(); }
 }
