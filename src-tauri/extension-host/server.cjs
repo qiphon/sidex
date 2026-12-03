@@ -218,11 +218,17 @@ class ExtensionHostManager {
       throw error;
     }
 
-    const entry = { child, reconnectionToken, initData, cleanup };
+    const sendHeartbeat = () => {
+      if (!child.connected) return;
+      try { child.send({ type: 'sidex:supervisor-heartbeat' }, () => {}); } catch {}
+    };
+    const heartbeat = setInterval(sendHeartbeat, 250);
+    heartbeat.unref?.();
+    const entry = { child, reconnectionToken, initData, cleanup: () => { clearInterval(heartbeat); cleanup(); } };
     this._sharedEntry = entry;
 
     child.on('exit', (code, signal) => {
-      cleanup();
+      entry.cleanup();
       log(`ext-host process <${child.pid}> exited: code=${code} signal=${signal}`);
       if (this._sharedEntry === entry) {
         this._sharedEntry = null;
@@ -230,7 +236,7 @@ class ExtensionHostManager {
     });
 
     child.on('error', (err) => {
-      cleanup();
+      entry.cleanup();
       log(`ext-host process error: ${err.message}`);
       if (this._sharedEntry === entry) {
         this._sharedEntry = null;
@@ -238,6 +244,7 @@ class ExtensionHostManager {
     });
 
     child.on('message', (msg) => {
+      if (msg?.type === 'VSCODE_EXTHOST_IPC_READY') sendHeartbeat();
       for (const listener of this._listeners) {
         try {
           listener(msg);

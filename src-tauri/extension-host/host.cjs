@@ -1701,7 +1701,7 @@ class ExtensionHost extends EventEmitter {
 
 
 function log(msg) {
-  process.stderr.write(`[ext-host] ${msg}\n`);
+  try { process.stderr.write(`[ext-host] ${msg}\n`); } catch {}
 }
 
 const noopDisposable = { dispose() {} };
@@ -5010,6 +5010,8 @@ require('./bun-vscode-shim.cjs').initializeBunVscodeShim(process.env.SIDEX_BUN_S
 
 if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
   const host = hostInstance;
+  // The supervisor's stderr pipe can disappear before orphan cleanup runs.
+  process.stderr.on('error', () => {});
   host.initialize();
 
   let initData = null;
@@ -5120,8 +5122,10 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
     }
   });
 
+  const supervisorWatch = require('./supervisor-watch.cjs').createSupervisorWatch();
   process.on('message', (msg) => {
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'sidex:supervisor-heartbeat') { supervisorWatch.heartbeat(); return; }
     const send = reply => { if (reply && process.connected && process.send) process.send({ type: 'sidex:host-reply', reply }); };
     const fail = () => {
       log('[SideX-JS] host request failed');
@@ -5143,12 +5147,15 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
     shuttingDown = true;
     clearInterval(parentWatch);
     log(`[SideX-JS] extension host shutdown: ${reason}`);
-    host.shutdown();
-    if (process.versions.bun) require('./bun-vscode-shim.cjs').cleanupBunVscodeShim(process.env.SIDEX_BUN_SHIM_DIR);
-    process.exit(0);
+    try { host.shutdown(); }
+    finally {
+      try { require('./bun-vscode-shim.cjs').cleanupBunVscodeShim(process.env.SIDEX_BUN_SHIM_DIR); }
+      finally { process.exit(0); }
+    }
   };
   const parentPid = Number(process.env.SIDEX_SUPERVISOR_PID);
   const parentWatch = setInterval(() => {
+    if (supervisorWatch.expired()) { shutdown('supervisor heartbeat expired'); return; }
     if (!Number.isSafeInteger(parentPid) || parentPid <= 0) return;
     try { process.kill(parentPid, 0); }
     catch (error) {
