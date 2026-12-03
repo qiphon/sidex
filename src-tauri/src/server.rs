@@ -225,6 +225,16 @@ fn free_port() -> Result<u16, String> {
 /// `tauri dev` working without an install step.
 fn find_server_binary(app: &AppHandle) -> Option<PathBuf> {
     if let Ok(resource_dir) = app.path().resource_dir() {
+        let platform = if cfg!(target_os = "macos") { "darwin" } else if cfg!(windows) { "win32" } else { "linux" };
+        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+        let root = resource_dir.join("ai-server");
+        let bundled = root.join(format!("{platform}-{arch}")).join(SERVER_BIN);
+        if bundled.is_file() { return Some(bundled); }
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        {
+            let emulated = root.join("win32-x64").join(SERVER_BIN);
+            if emulated.is_file() { return Some(emulated); }
+        }
         let bundled = resource_dir.join(SERVER_BIN);
         if bundled.is_file() {
             return Some(bundled);
@@ -357,6 +367,8 @@ fn spawn_and_confirm(
         .env("SIDEX_NO_AUTH", "1")
         .env("SIDEX_BIND_ADDR", "127.0.0.1")
         .envs(provider_env)
+        .env_remove("POSTHOG_API_KEY")
+        .env_remove("SIDEX_DATABASE_URL")
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
@@ -474,7 +486,7 @@ fn run_supervised(
 
         match spawn_and_confirm(bin, port, provider_env, server, generation) {
             Ok(()) => {
-                log::info!("[sidex-server] ready on 127.0.0.1:{port}");
+                log::info!(target: "sidex_navigation", "[SideX-AI] local server healthy port={port}");
                 server.with_proc(|p| {
                     if p.generation == generation {
                         p.error = None;
@@ -485,6 +497,7 @@ fn run_supervised(
             }
             Err(e) => {
                 log::error!("[sidex-server] attempt {attempt}/{MAX_SPAWN_ATTEMPTS}: {e}");
+                log::warn!(target: "sidex_navigation", "[SideX-AI] local server startup failed attempt={attempt}/{MAX_SPAWN_ATTEMPTS}");
                 let superseded = server.with_proc(|p| p.generation) != generation;
                 if attempt == MAX_SPAWN_ATTEMPTS || superseded {
                     server.with_proc(|p| {
@@ -532,7 +545,7 @@ fn start(app: &AppHandle, server: &Arc<LocalServer>) {
                     go build -tags fts5 -o sidex-server ./cmd/server`, or set SIDEX_SERVER_BIN \
                     to point at an existing build."
             .to_string();
-        log::warn!("[sidex-server] {msg}");
+        log::warn!(target: "sidex_navigation", "[SideX-AI] local server binary missing");
         server.with_proc(|p| p.error = Some(msg));
         return;
     };
@@ -561,6 +574,7 @@ fn start(app: &AppHandle, server: &Arc<LocalServer>) {
         let store = app.state::<Arc<SecretsStore>>();
         providers::server_env(&store)
     };
+    log::info!(target: "sidex_navigation", "[SideX-AI] local server launching; openai_configured={} port={port}", provider_env.contains_key("SIDEX_PROVIDER_OPENAI_KEY"));
 
     let generation = server.bump_generation();
     let server = Arc::clone(server);

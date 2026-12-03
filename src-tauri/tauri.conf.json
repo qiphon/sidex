@@ -64,6 +64,7 @@
       "extension-host/typescript/**/*",
       "extension-host/wasm-extensions/**/*",
       "extension-host/runtime/**/*",
+      "ai-server/**/*",
       "shell-integration/*"
     ],
     "icon": [

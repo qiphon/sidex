@@ -263,3 +263,15 @@ test('restartServer is a no-op outside Tauri', async () => {
 	assert.deepEqual(result, mod.getServerEndpoint());
 	assert.equal(events.length, 0);
 });
+
+test('missing sidecar error survives port-zero resolution and clears stale running state', async () => {
+	const mod = await loadModule();
+	installWindow();
+	installInvoke(async cmd => cmd === 'server_restart' ? endpoint({ port: 0, running: false, error: 'sidex-server binary not found' }) : endpoint());
+	await mod.resolveServerEndpoint();
+	const stopped = await mod.restartServer();
+	assert.equal(stopped.running, false);
+	assert.equal(stopped.error, 'sidex-server binary not found');
+	assert.equal(stopped.port, 54321);
+	assert.equal((await mod.resolveServerEndpoint()).running, true);
+});

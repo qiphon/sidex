@@ -1,0 +1,1 @@
+Desktop builds generate the local Go AI server here before Tauri bundles resources.

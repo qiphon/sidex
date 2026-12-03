@@ -88,6 +88,9 @@ function applyEndpoint(value: unknown): void {
 	if (value.port > 0) {
 		cached = value;
 		settled = value.running;
+	} else {
+		cached = { ...cached, running: false, error: value.error };
+		settled = false;
 	}
 }
 

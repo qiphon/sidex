@@ -278,10 +278,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		// A restart we asked for is not an outage: drop the dead socket and
 		// reconnect straight away instead of backing off.
 		const onServerRestarted = () => {
-			this._reconnectAttempts = 0;
-			this._ws?.close();
-			this._ws = null;
-			this._setConnectionState('disconnected');
+			this.disconnect();
 			this.connect();
 		};
 		window.addEventListener(SERVER_RESTARTED_EVENT, onServerRestarted);
@@ -475,15 +472,18 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 
 		try {
 			const url = this._buildStreamUrl();
-			this._ws = new WebSocket(url);
+			const socket = new WebSocket(url);
+			this._ws = socket;
 
 			this._ws.onopen = () => {
+				if (this._ws !== socket) { return; }
 				this._reconnectAttempts = 0;
 				this._setConnectionState('connected');
 				this._fetchServerInfo();
 			};
 
 			this._ws.onmessage = (event) => {
+				if (this._ws !== socket) { return; }
 				try {
 					const raw = JSON.parse(event.data);
 					if (raw && raw.type === 'update_available') {
@@ -502,6 +502,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			};
 
 			this._ws.onclose = (event) => {
+				if (this._ws !== socket) { return; }
 				console.warn('[sidex-ws] CLOSED code:', event.code, 'reason:', event.reason, 'wasClean:', event.wasClean);
 				this._ws = null;
 				this._setConnectionState('disconnected');
@@ -512,6 +513,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			};
 
 			this._ws.onerror = (ev) => {
+				if (this._ws !== socket) { return; }
 				console.error('[sidex-ws] ERROR:', ev);
 				this._ws?.close();
 			};
@@ -564,7 +566,11 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		}
 
 		this._setStreaming(true);
-		void this._sendWithContext(text);
+		void this._sendWithContext(text).catch(() => {
+			console.warn('[SideX-AI] message send failed');
+			this._setStreaming(false);
+			this._onDidReceiveChunk.fire({ type: 'error', content: 'Unable to send your message to the AI server. Please reconnect and retry.' } as IStreamChunk);
+		});
 	}
 
 	/** Show the user's turn immediately, even if the socket is down. */
@@ -650,6 +656,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	}
 
 	private async _sendWithContext(text: string): Promise<void> {
+		const originalSocket = this._ws;
 		let contextPrefix = '';
 		const codebaseMatch = text.match(/@codebase\s*(.*)/);
 		if (LOCAL_TOOLS_SUPPORTED() && this._contextIndexed && (this._useDynamicContext || codebaseMatch)) {
@@ -673,7 +680,10 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		}
 
 		if (!this._ws || this._connectionState !== 'connected') {
-			return;
+			throw new Error('AI connection lost before sending');
+		}
+		if (this._ws !== originalSocket) {
+			throw new Error('AI connection changed before sending');
 		}
 
 		const ctx = this._gatherWorkspaceContext();
@@ -737,6 +747,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		}
 
 		this._ws.send(JSON.stringify(payload));
+		console.info('[SideX-AI] message sent to local server');
 	}
 
 	private _buildRecentEditContext(): string {
