@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
-import { fixture, runtimes, deadline } from './helpers.mjs';
+import { fixture, runtimes, deadline, stopChild } from './helpers.mjs';
 
 for (const runtime of runtimes) {
   test(`${runtime.name}: actual tsserver language features`,{skip:!runtime.available,timeout:30000},async t=>{
@@ -15,7 +15,9 @@ for (const runtime of runtimes) {
     const d=f.write('node_modules/demo-dependency/index.d.ts','export declare function external(): string;\n');
     f.write('node_modules/demo-dependency/package.json',JSON.stringify({name:'demo-dependency',types:'index.d.ts'}));
     f.write('tsconfig.json',JSON.stringify({compilerOptions:{strict:true,module:'NodeNext',moduleResolution:'NodeNext',baseUrl:'.',paths:{'@app/*':['src/*']}},include:['src/**/*.ts']}));
-    const child=spawn(runtime.binary,[...runtime.args,path.resolve('node_modules/typescript/lib/tsserver.js')],{cwd:f.root,stdio:['pipe','pipe','pipe']});
+    // All fixture typings are local; avoid an unrelated typings-installer
+    // subprocess retaining the fixture directory on Windows.
+    const child=spawn(runtime.binary,[...runtime.args,path.resolve('node_modules/typescript/lib/tsserver.js'),'--disableAutomaticTypingAcquisition'],{cwd:f.root,stdio:['pipe','pipe','pipe']});
     const lines=readline.createInterface({input:child.stdout});
     let seq=0;
     const waiters=new Map();
@@ -48,6 +50,6 @@ for (const runtime of runtimes) {
         send('close',{file:b});send('open',{file:b,fileContent:text+'value.',projectRootPath:f.root});
         assert.ok((await q('completions',7,7)).body.some(item=>item.name==='area'));
       });
-    } finally {child.kill();lines.close();f.dispose();}
+    } finally {lines.close();await stopChild(child);f.dispose();}
   });
 }

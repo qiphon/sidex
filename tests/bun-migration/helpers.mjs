@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 
 export const bun = process.env.SIDEX_TEST_BUN_BINARY || 'bun';
 export const hasBun = spawnSync(bun, ['--version'], { encoding: 'utf8' }).status === 0;
@@ -26,7 +27,9 @@ export function fixture(prefix) {
       fs.writeFileSync(file, content);
       return file;
     },
-    dispose() { fs.rmSync(root, { recursive: true, force: true }); },
+    // Windows can retain directory handles briefly after a process exits.
+    // Node retries EPERM, EBUSY and related transient removal errors.
+    dispose() { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); },
   };
 }
 export function deadline(promise, label, ms = 10000) {
@@ -34,4 +37,18 @@ export function deadline(promise, label, ms = 10000) {
   return Promise.race([promise, new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error(`Timed out: ${label}`)), ms);
   })]).finally(() => clearTimeout(timer));
+}
+
+// kill() only requests termination; Windows cannot remove a child's cwd
+// until the process has actually stopped and its handles are closed.
+export async function stopChild(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const closed = once(child, 'close');
+  child.kill();
+  try {
+    await deadline(closed, 'child close', 5000);
+  } catch (error) {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await deadline(closed, 'child close after forced termination', 5000);
+  }
 }
