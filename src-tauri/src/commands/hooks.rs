@@ -210,7 +210,7 @@ fn matches_any_glob(patterns: &[String], path: &str) -> bool {
 
 // ─── Execution ───────────────────────────────────────────────────────────────
 
-async fn execute_hook(hook: &Hook, ctx: &HookContext) -> HookResult {
+async fn execute_hook(app: &tauri::AppHandle, hook: &Hook, ctx: &HookContext) -> HookResult {
     match &hook.action {
         HookAction::Command {
             command,
@@ -230,7 +230,7 @@ async fn execute_hook(hook: &Hook, ctx: &HookContext) -> HookResult {
         }
 
         HookAction::Script { path, timeout_ms } => {
-            execute_script(hook, path, ctx, *timeout_ms).await
+            execute_script(app, hook, path, ctx, *timeout_ms).await
         }
 
         HookAction::InjectMessage { content, role } => HookResult {
@@ -314,6 +314,7 @@ async fn execute_command(
 }
 
 async fn execute_script(
+    app: &tauri::AppHandle,
     hook: &Hook,
     path: &str,
     ctx: &HookContext,
@@ -333,6 +334,17 @@ async fn execute_script(
     }
 
     let interpreter = detect_interpreter(path);
+    let interpreter = if interpreter == "bun" {
+        match super::extension_platform::resolve_extension_runtime(app) {
+            Ok(runtime) => runtime.path,
+            Err(error) => return HookResult {
+                hook_name: hook.name.clone(), success: false, output: None,
+                error: Some(error), action_taken: "ran script".into(),
+            },
+        }
+    } else {
+        interpreter
+    };
     let mut cmd = Command::new(&interpreter);
     cmd.arg(path);
     cmd.current_dir(&ctx.cwd);
@@ -392,8 +404,7 @@ fn detect_interpreter(path: &str) -> String {
     match Path::new(path).extension().and_then(|e| e.to_str()) {
         Some("py") => "python3".into(),
         Some("rb") => "ruby".into(),
-        Some("js") => "bun".into(),
-        Some("ts") => "npx".into(),
+        Some("js") | Some("ts") => "bun".into(),
         Some("sh") | Some("bash") => "bash".into(),
         Some("zsh") => "zsh".into(),
         _ => "sh".into(),
@@ -410,6 +421,7 @@ pub fn hooks_list(state: State<'_, HooksState>) -> Result<Vec<Hook>, String> {
 
 #[tauri::command]
 pub async fn hooks_trigger(
+    app: tauri::AppHandle,
     state: State<'_, HooksState>,
     request: HookTriggerRequest,
 ) -> Result<Vec<HookResult>, String> {
@@ -425,7 +437,7 @@ pub async fn hooks_trigger(
 
     let mut results = Vec::with_capacity(hooks.len());
     for hook in &hooks {
-        let result = execute_hook(hook, &request.context).await;
+        let result = execute_hook(&app, hook, &request.context).await;
 
         if matches!(hook.action, HookAction::Reject { .. }) && result.success {
             results.push(result);
@@ -493,6 +505,7 @@ pub fn hooks_toggle(
 
 #[tauri::command]
 pub async fn hooks_test(
+    app: tauri::AppHandle,
     state: State<'_, HooksState>,
     name: String,
     context: HookContext,
@@ -507,7 +520,7 @@ pub async fn hooks_test(
             .ok_or_else(|| format!("Hook '{name}' not found"))?
     };
 
-    Ok(execute_hook(&hook, &context).await)
+    Ok(execute_hook(&app, &hook, &context).await)
 }
 
 // ─── Persistence ─────────────────────────────────────────────────────────────

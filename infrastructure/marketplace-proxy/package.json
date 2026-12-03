@@ -2,11 +2,12 @@
 	"name": "sidex-marketplace-proxy",
 	"version": "0.1.0",
 	"private": true,
+	"packageManager": "bun@1.4.5",
 	"description": "Edge-cached dual-backend (Microsoft Marketplace + Open VSX) proxy for SideX.",
 	"scripts": {
-		"dev": "wrangler dev",
-		"deploy": "wrangler deploy",
-		"tail": "wrangler tail"
+		"dev": "bun --bun wrangler dev",
+		"deploy": "bun --bun wrangler deploy",
+		"tail": "bun --bun wrangler tail"
 	},
 	"devDependencies": {
 		"@cloudflare/workers-types": "^4.20250601.0",

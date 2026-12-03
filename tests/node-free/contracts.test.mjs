@@ -59,3 +59,40 @@ test('RUNTIME: extension and language host do not fall back to Node discovery', 
   const source = read('src-tauri/src/commands/extension_platform.rs');
   assert.doesNotMatch(source, /resolve_node_runtime\(app\)/);
 });
+
+test('HOOKS: JavaScript and TypeScript scripts use Bun', () => {
+  const source = read('src-tauri/src/commands/hooks.rs');
+  assert.match(source, /Some\("js"\)\s*\|\s*Some\("ts"\)\s*=>\s*"bun"/);
+});
+
+test('LSP: CSS language service uses Bun', () => {
+  assert.match(read('extensions-rust/css-language-extension/src/lib.rs'), /"server":"css-language-server","cmd":"bun"/);
+});
+
+test('TASKS: automatically discovered package scripts run with Bun', () => {
+  assert.match(read('crates/sidex-tasks/src/npm_task_provider.rs'), /task\.command = "bun"\.to_owned\(\)/);
+  assert.doesNotMatch(read('extensions-rust/npm-extension/src/lib.rs'), /command: Some\("npm"/);
+});
+
+test('TASKS: native Bun tasks resolve the installed application runtime', () => {
+  const source = read('src-tauri/src/commands/tasks.rs');
+  assert.match(source, /command == "bun"/);
+  assert.match(source, /resolve_extension_runtime\(&app\)/);
+});
+
+for (const name of ['typescript-basics', 'css', 'scss', 'html']) {
+  test(`GRAMMAR: ${name} maintenance scripts use Bun`, () => {
+    const manifest = JSON.parse(read(`resources/builtin-extensions/${name}/package.json`));
+    assert.match(manifest.scripts['update-grammar'], /^bun\s/);
+    assert.doesNotMatch(manifest.scripts['update-grammar'], nodeCommand);
+  });
+}
+
+test('MARKETPLACE: worker subproject has its own Bun lockfile and Bun CLI scripts', () => {
+  const dir = 'infrastructure/marketplace-proxy';
+  const manifest = JSON.parse(read(`${dir}/package.json`));
+  assert.match(manifest.packageManager, /^bun@/);
+  assert.ok(fs.existsSync(path.join(root, dir, 'bun.lock')));
+  assert.ok(!fs.existsSync(path.join(root, dir, 'package-lock.json')));
+  for (const command of Object.values(manifest.scripts)) assert.match(command, /^bun --bun /);
+});

@@ -41,11 +41,11 @@
 每次修改代码后，至少完成以下验证（按改动范围取子集）：
 
 - 前端
-  - `npm run lint`
-  - 启动验证：`npm run tauri dev`（能进入 workbench，核心视图正常）
+  - `bun run lint`
+  - 启动验证：`bun run tauri dev`（能进入 workbench，核心视图正常）
 - 扩展（若涉及 extensions/build/tauri resource）
-  - `npm run setup` 或 `npm run setup:full` 生成内置扩展元数据
-  - `npm run build` 后检查产物存在 `dist/extensions` 与 `dist/extensions-meta.json`
+  - `bun run setup` 生成内置扩展元数据
+  - `bun run build` 后检查产物存在 `dist/extensions` 与 `dist/extensions-meta.json`
   - 运行日志中能看到扩展扫描数量与宿主启动信息
 - Rust（若涉及 src-tauri/crates）
   - 在目标平台完成 `cargo check` / `cargo test`（系统依赖按平台补齐）

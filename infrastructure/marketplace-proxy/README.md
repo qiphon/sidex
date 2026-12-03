@@ -61,11 +61,11 @@ Liveness check. Returns `ok`.
 
 ```bash
 cd infrastructure/marketplace-proxy
-npm install
-npx wrangler kv namespace create MARKETPLACE_CACHE
-npx wrangler kv namespace create MARKETPLACE_CACHE --preview
+bun install --frozen-lockfile
+bun --bun wrangler kv namespace create MARKETPLACE_CACHE
+bun --bun wrangler kv namespace create MARKETPLACE_CACHE --preview
 # Paste the returned ids into wrangler.toml
-npx wrangler deploy
+bun run deploy
 ```
 
 The Worker route in `wrangler.toml` sends `marketplace.siden.ai/api/*`
@@ -101,8 +101,8 @@ After deploy, grab your worker URL (e.g.
 ## Local dev
 
 ```bash
-npm install
-npx wrangler dev
+bun install --frozen-lockfile
+bun run dev
 # Worker is served at http://localhost:8787
 curl 'http://localhost:8787/api/search?q=python&pageSize=10'
 ```

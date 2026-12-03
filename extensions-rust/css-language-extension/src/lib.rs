@@ -372,7 +372,7 @@ fn lsp_request(
         .unwrap_or_default();
     let sp = server_path();
     let payload = format!(
-        r#"{{"server":"css-language-server","cmd":"node","args":["{sp}","--stdio"],"method":"{method}","params":{{"textDocument":{{"uri":"{uri}"}}{pos_json}{extra}}}}}"#
+        r#"{{"server":"css-language-server","cmd":"bun","args":["{sp}","--stdio"],"method":"{method}","params":{{"textDocument":{{"uri":"{uri}"}}{pos_json}{extra}}}}}"#
     );
     host::execute_command("__sidex.lsp", &payload).ok()
 }

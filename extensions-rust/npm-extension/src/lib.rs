@@ -71,13 +71,13 @@ impl SidexExtension for NpmExtension {
                 }
                 let task = TaskExecution {
                     id: format!("npm-run-{script}"),
-                    name: format!("npm run {script}"),
+                    name: format!("bun run {script}"),
                     source: "npm".to_string(),
                     detail: Some(format!("Run NPM script: {script}")),
                     is_background: false,
                     kind: TaskKind::Shell,
-                    command: Some("npm".to_string()),
-                    args: vec!["run".to_string(), script.to_string()],
+                    command: Some("bun".to_string()),
+                    args: vec!["run".to_string(), "--bun".to_string(), script.to_string()],
                 };
                 match host::execute_task(&task) {
                     Ok(_) => Ok(format!("started: {script}")),
@@ -87,16 +87,16 @@ impl SidexExtension for NpmExtension {
             "npm.install" => {
                 let task = TaskExecution {
                     id: "npm-install".to_string(),
-                    name: "npm install".to_string(),
+                    name: "bun install".to_string(),
                     source: "npm".to_string(),
                     detail: Some("Install NPM dependencies".to_string()),
                     is_background: false,
                     kind: TaskKind::Shell,
-                    command: Some("npm".to_string()),
+                    command: Some("bun".to_string()),
                     args: vec!["install".to_string()],
                 };
                 match host::execute_task(&task) {
-                    Ok(_) => Ok("started: npm install".to_string()),
+                    Ok(_) => Ok("started: bun install".to_string()),
                     Err(e) => Err(e),
                 }
             }
@@ -384,13 +384,13 @@ fn get_scripts_from_workspace() -> Vec<TaskExecution> {
             for (name, _cmd) in scripts {
                 tasks.push(TaskExecution {
                     id: format!("npm:{name}"),
-                    name: format!("npm run {name}"),
+                    name: format!("bun run {name}"),
                     source: "npm".to_string(),
                     detail: Some(format!("NPM script: {name}")),
                     is_background: false,
                     kind: TaskKind::Shell,
-                    command: Some("npm".to_string()),
-                    args: vec!["run".to_string(), name.clone()],
+                    command: Some("bun".to_string()),
+                    args: vec!["run".to_string(), "--bun".to_string(), name.clone()],
                 });
             }
         }

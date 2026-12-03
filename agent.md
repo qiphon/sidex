@@ -61,10 +61,9 @@ VSCode/void Workbench（TS）+ Tauri（Rust）后端能力层 + 扩展体系（N
 
 ## 构建与运行（关键约束）
 
-- `npm run setup`：生成内置扩展元数据（依赖 `extensions/` 目录）
-- `npm run setup:full`：填充内置扩展（拷贝/下载 VSCode 版本扩展）并生成元数据
-- `npm run dev` / `npm run tauri dev`：开发模式
-- `npm run build`：构建前端产物，并把内置扩展复制进 `dist/extensions`（供 Tauri Resource 使用）
+- `bun run setup`：生成内置扩展元数据（依赖 `extensions/` 目录）
+- `bun run dev` / `bun run tauri dev`：开发模式
+- `bun run build`：构建前端产物，并把内置扩展复制进 `dist/extensions`（供 Tauri Resource 使用）
 
 ## 修改代码时的“兼容优先”原则
 

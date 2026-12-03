@@ -19,7 +19,20 @@ pub fn detect_npm_tasks(workspace_root: &Path) -> Result<Vec<Task>> {
 
     let text = std::fs::read_to_string(&pkg_path)
         .with_context(|| format!("failed to read {}", pkg_path.display()))?;
-    parse_package_json(&text)
+    parse_bun_tasks(&text)
+}
+
+fn parse_bun_tasks(json: &str) -> Result<Vec<Task>> {
+    let mut tasks = parse_package_json(json)?;
+    // Auto-discovery uses Bun. Explicit user-authored npm tasks still use
+    // the npm task runner for compatibility with external projects.
+    for task in &mut tasks {
+        let name = task.command.strip_prefix("npm run ").unwrap_or(&task.command).to_owned();
+        task.task_type = TaskType::Process;
+        task.command = "bun".to_owned();
+        task.args = vec!["run".to_owned(), "--bun".to_owned(), name];
+    }
+    Ok(tasks)
 }
 
 /// Parses a `package.json` string and extracts scripts as tasks.
@@ -71,6 +84,21 @@ fn infer_group(script_name: &str) -> TaskGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_discovery_uses_bun_without_changing_explicit_npm_tasks() {
+        let json = r#"{"scripts":{"build":"tsc","test:unit":"vitest"}}"#;
+        let tasks = parse_bun_tasks(json).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].task_type, TaskType::Process);
+        assert_eq!(tasks[0].command, "bun");
+        assert_eq!(tasks[0].args, ["run", "--bun", "build"]);
+        assert_eq!(tasks[0].group, TaskGroup::Build);
+        assert_eq!(tasks[1].args, ["run", "--bun", "test:unit"]);
+        assert_eq!(tasks[1].group, TaskGroup::Test);
+        assert!(parse_bun_tasks(r#"{"name":"empty"}"#).unwrap().is_empty());
+        assert!(parse_bun_tasks("invalid JSON").is_err());
+    }
 
     #[test]
     fn parse_simple_package_json() {

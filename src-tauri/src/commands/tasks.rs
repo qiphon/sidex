@@ -71,7 +71,15 @@ pub fn task_spawn(
     env: Option<HashMap<String, String>>,
     shell: Option<bool>,
 ) -> Result<u32, String> {
-    let use_shell = shell.unwrap_or(true);
+    // Auto-discovered package scripts execute the packaged Bun even on a
+    // machine with no JavaScript runtime installed on PATH.
+    let is_bun = command == "bun";
+    let command = if is_bun {
+        super::extension_platform::resolve_extension_runtime(&app)?.path
+    } else {
+        command
+    };
+    let use_shell = shell.unwrap_or(true) && !is_bun;
 
     let mut cmd = if use_shell {
         let shell_path = if cfg!(target_os = "windows") {
