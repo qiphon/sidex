@@ -142,8 +142,18 @@ impl DirectTsNavigation {
         if !self.documents.contains_key(&file) { return Err("document not synchronized".into()); }
         let line = line.checked_add(1).ok_or("invalid line")?;
         let offset = character.checked_add(1).ok_or("invalid offset")?;
-        let result = self.process.as_mut().ok_or("missing tsserver process")?.request("definition", &json!({"file":file,"line":line,"offset":offset}));
-        let response = match result { Ok(response) => response, Err(error) => { self.reset(); return Err(error); } };
+        let response = match self.process.as_mut().ok_or("missing tsserver process")?
+            .request_result("definition", &json!({"file":file,"line":line,"offset":offset}))
+        {
+            Ok(response) => response,
+            // A cold project can still be loading. Restarting here discards its
+            // progress and makes every subsequent definition query cold again.
+            Err(TsServerRequestError::Timeout) => return Err(TsServerRequestError::Timeout.message("definition")),
+            Err(error) => {
+                self.reset();
+                return Err(error.message("definition"));
+            }
+        };
         if response["success"] != true {
             log::warn!(target: "sidex_navigation", "[SideX-TS] direct tsserver reported unsuccessful definition response");
             return Ok(vec![]);
@@ -153,6 +163,20 @@ impl DirectTsNavigation {
             let position = |p: &Value| Some(json!({"line":p["line"].as_u64()?.checked_sub(1)?,"character":p["offset"].as_u64()?.checked_sub(1)?}));
             Some(json!({"uri":uri.to_string(),"range":{"start":position(&location["start"])?,"end":position(&location["end"])?}}))
         }).collect())
+    }
+}
+
+pub enum TsServerRequestError {
+    Timeout,
+    Connection(String),
+}
+
+impl TsServerRequestError {
+    pub fn message(self, command: &str) -> String {
+        match self {
+            Self::Timeout => format!("tsserver request {command}: timed out waiting on channel"),
+            Self::Connection(message) => message,
+        }
     }
 }
 
@@ -244,19 +268,26 @@ impl TsServerProcess {
         self.send(seq, command, args)
     }
     pub fn request(&mut self, command: &str, args: &Value) -> Result<Value, String> {
-        let seq = self.next()?;
+        self.request_result(command, args).map_err(|error| error.message(command))
+    }
+    pub fn request_result(&mut self, command: &str, args: &Value) -> Result<Value, TsServerRequestError> {
+        let seq = self.next().map_err(TsServerRequestError::Connection)?;
         self.expected.store(seq, Ordering::Release);
         let result = (|| {
-            self.send(seq, command, args)?;
+            self.send(seq, command, args).map_err(TsServerRequestError::Connection)?;
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let remaining = deadline
                     .checked_duration_since(Instant::now())
-                    .ok_or("tsserver request timed out")?;
+                    .ok_or(TsServerRequestError::Timeout)?;
                 let message = self
                     .reader
                     .recv_timeout(remaining)
-                    .map_err(|e| format!("tsserver request {command}: {e}"))??;
+                    .map_err(|error| match error {
+                        mpsc::RecvTimeoutError::Timeout => TsServerRequestError::Timeout,
+                        mpsc::RecvTimeoutError::Disconnected => TsServerRequestError::Connection(format!("tsserver request {command}: {error}")),
+                    })?
+                    .map_err(TsServerRequestError::Connection)?;
                 if message["request_seq"].as_u64() == Some(u64::from(seq)) {
                     break Ok(message);
                 }

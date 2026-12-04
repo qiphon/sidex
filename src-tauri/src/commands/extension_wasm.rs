@@ -1818,7 +1818,7 @@ impl WasmHostState {
                 return Err(error);
             }
         }
-        let result = self.tsserver_mut()?.request(&command, &arguments);
+        let result = self.tsserver_mut()?.request_result(&command, &arguments);
         match result {
             Ok(response) => {
                 if matches!(command.as_str(), "definition" | "references" | "definitionAndBoundSpan") {
@@ -1829,9 +1829,12 @@ impl WasmHostState {
                 serde_json::to_string(&response).map_err(|e|e.to_string())
             }
             Err(error) => {
-                log::warn!("[SideX-TS] tsserver {command} failed: {error}");
-                self.reset_tsserver();
-                Err(error)
+                if !matches!(error, sidex_lsp::tsserver::TsServerRequestError::Timeout) {
+                    self.reset_tsserver();
+                }
+                let message = error.message(&command);
+                log::warn!(target: "sidex_navigation", "[SideX-TS] tsserver {command} failed: {message}");
+                Err(message)
             }
         }
     }

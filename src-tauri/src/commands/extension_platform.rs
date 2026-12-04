@@ -782,7 +782,7 @@ pub async fn extension_platform_bootstrap(
             let runtime = wasm_runtime.inner().clone();
             match tauri::async_runtime::spawn_blocking(move ||runtime.load_extension(&manifest)).await {
                 Ok(Ok(())) => typescript_loaded = true,
-                failure => log::warn!("[SideX-TS] native component failed to load; keeping legacy provider: {failure:?}"),
+                failure => log::warn!(target: "sidex_navigation", "[SideX-TS] native component failed to load; keeping legacy provider: {failure:?}"),
             }
         }
     }

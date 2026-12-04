@@ -15,3 +15,10 @@ test('initial workspace folders reach native navigation before startup registers
   const startup = source.slice(source.indexOf('// Navigation must not wait'), source.indexOf('private async _hotLoadInstalledExtension'));
   assert.match(startup, /await this\._syncWasmWorkspaceFolders\(\)[\s\S]*?this\._registerWasmProviders\(\)[\s\S]*?await bootstrapExtensionPlatform\(\)/);
 });
+
+test('cancelled TypeScript definition requests are discarded before queued IPC', () => {
+  const source = fs.readFileSync('src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts', 'utf8');
+  const provider = source.slice(source.indexOf('this.languageFeatures.definitionProvider.register(wasmLanguages'), source.indexOf('this.languageFeatures.referenceProvider.register(wasmLanguages'));
+  assert.match(provider, /if \(_token\.isCancellationRequested \|\| model\.isDisposed\(\) \|\| version !== model\.getVersionId\(\)\) \{[\s\S]*?return null;[\s\S]*?await wasmProvideDefinitionAll\(/);
+  assert.match(provider, /this\._tsDefinitionRequests\.queue\(provideDefinition\)/);
+});

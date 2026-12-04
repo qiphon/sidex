@@ -1,3 +1,4 @@
+import { Sequencer } from '../../../../base/common/async.js';
 import { Disposable, IDisposable } from '../../../../base/common/lifecycle.js';
 import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import type { IWorkbenchContribution } from '../../../common/contributions.js';
@@ -341,6 +342,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _nativeTsEnabled = false;
 	private readonly _wasmSyncQueue = new Map<string, Promise<void>>();
 	private readonly _nativeDocumentVersions = new Map<string, number>();
+	private readonly _tsDefinitionRequests = new Sequencer();
 	private readonly _documentSyncQueue = new DocumentSyncQueue({
 		open: doc => wasmSyncDocument(doc.uri, doc.languageId, doc.text, doc.version),
 		change: batch => wasmApplyDocumentChanges(batch.uri, batch.languageId, batch.previousVersion, batch.version, batch.changes),
@@ -708,29 +710,38 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 		this._wasmProviderRegistrations.push(
 			this.languageFeatures.definitionProvider.register(wasmLanguages, {
-				provideDefinition: async (model, position, _token) => {
-					try {
-						const started = Date.now();
-						const version = model.getVersionId();
-						this.logService.info(`[SideX-TS] definition request language=${model.getLanguageId()} version=${version} line=${position.lineNumber} column=${position.column}`);
-						await this._syncWasmModel(model);
-						const result = await wasmProvideDefinitionAll(
-							model.uri.toString(),
-							model.getLanguageId(),
-							version,
-							position.lineNumber - 1,
-							position.column - 1,
-						);
-						if (_token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId() || !Array.isArray(result) || !result.length) {
-							this.logService.info(`[SideX-TS] definition discarded or empty cancelled=${_token.isCancellationRequested} count=${Array.isArray(result) ? result.length : 0} elapsed_ms=${Date.now() - started}`);
+				provideDefinition: (model, position, _token) => {
+					const version = model.getVersionId();
+					const provideDefinition = async () => {
+						if (_token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId()) {
 							return null;
 						}
-						this.logService.info(`[SideX-TS] definition success count=${result.length} elapsed_ms=${Date.now() - started}`);
-						return result.map((l: any) => this._convertLocation(l));
-					} catch (error) {
-						this.logService.warn('[SideX-TS] WASM definition request failed', error);
-						return null;
-					}
+						try {
+							const started = Date.now();
+							this.logService.info(`[SideX-TS] definition request language=${model.getLanguageId()} version=${version} line=${position.lineNumber} column=${position.column}`);
+							await this._syncWasmModel(model);
+							if (_token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId()) {
+								return null;
+							}
+							const result = await wasmProvideDefinitionAll(
+								model.uri.toString(),
+								model.getLanguageId(),
+								version,
+								position.lineNumber - 1,
+								position.column - 1,
+							);
+							if (_token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId() || !Array.isArray(result) || !result.length) {
+								this.logService.info(`[SideX-TS] definition discarded or empty cancelled=${_token.isCancellationRequested} count=${Array.isArray(result) ? result.length : 0} elapsed_ms=${Date.now() - started}`);
+								return null;
+							}
+							this.logService.info(`[SideX-TS] definition success count=${result.length} elapsed_ms=${Date.now() - started}`);
+							return result.map((l: any) => this._convertLocation(l));
+						} catch (error) {
+							this.logService.warn('[SideX-TS] WASM definition request failed', error);
+							return null;
+						}
+					};
+					return isTypeScriptModel(model) ? this._tsDefinitionRequests.queue(provideDefinition) : provideDefinition();
 				},
 			})
 		);

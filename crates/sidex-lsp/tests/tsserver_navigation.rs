@@ -165,3 +165,45 @@ fn actual_tsserver_type_definition_and_implementation_cross_file() {
     let impls=server.request("implementation",&json!({"file":a,"line":1,"offset":19})).unwrap();
     assert!(impls["body"].as_array().unwrap().iter().any(|l|l["file"]==a.to_str().unwrap() && l["start"]["line"]==2),"{impls}");
 }
+
+#[test]
+fn direct_navigation_keeps_a_warming_tsserver_after_a_timeout() {
+    use sidex_lsp::tsserver::DirectTsNavigation;
+
+    let fixture = Fixture::new();
+    let file = fixture.write("main.ts", "const value = 1;\nvalue;\n");
+    let uri = url::Url::from_file_path(file).unwrap().to_string();
+    let script = fixture.write("slow-tsserver.js", r#"
+import readline from 'node:readline';
+let first = true;
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const request = JSON.parse(line);
+  if (request.command !== 'definition') continue;
+  if (first) {
+    first = false;
+    await Bun.sleep(10500);
+  }
+  const data = JSON.stringify({
+    type: 'response', request_seq: request.seq, success: true,
+    body: [{
+      file: request.arguments.file,
+      start: { line: 1, offset: 7 },
+      end: { line: 1, offset: 12 },
+    }],
+  });
+  process.stdout.write('Content-Length: ' + Buffer.byteLength(data) + '\r\n\r\n' + data);
+}
+"#);
+
+    let bun = std::env::var_os("SIDEX_TEST_BUN_BINARY").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("bun"));
+    let mut navigation = DirectTsNavigation::new(bun, script, JsRuntimeKind::Bun);
+    let text = "const value = 1;\nvalue;\n";
+    navigation.sync_document(&uri, text, "typescript", &[]).unwrap();
+    assert!(navigation.definition(&uri, 1, 0).unwrap_err().contains("timed out"));
+    navigation.sync_document(&uri, text, "typescript", &[]).unwrap();
+
+    let locations = navigation.definition(&uri, 1, 0).unwrap();
+    assert_eq!(locations[0]["uri"], uri);
+    assert_eq!(locations[0]["range"]["start"], json!({"line": 0, "character": 6}));
+}
