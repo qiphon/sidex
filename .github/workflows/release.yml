@@ -204,7 +204,7 @@ jobs:
       #   run: security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
 
       - name: Build Tauri app
-        timeout-minutes: 40
+        timeout-minutes: 60
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
