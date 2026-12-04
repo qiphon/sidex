@@ -41,7 +41,7 @@ After completing any code modification task, **must push to remote**:
 - Use project skill: `.agents/skills/sidex-development/SKILL.md`
 - Check `git status --porcelain=v1 -b` - if ahead of remote, auto push
 - Push command: `git push` or `git push -u origin <branch>`
-- After each successful push, check GitHub Actions for the exact remote SHA every 3 minutes until the required build jobs succeed. Diagnose and repair code-caused failures locally, re-test, re-commit and re-push, then monitor the repair SHA. Follow the canonical skill for blockers and cancellation.
+- After each successful push, check GitHub Actions for the exact remote SHA every 3 minutes, with a maximum of 40 minutes of elapsed monitoring time per development task. Diagnose and repair code-caused failures while time remains, re-test, re-commit and re-push without resetting the deadline. At the deadline, report the last observed status and stop polling; do not cancel the remote build. Follow the canonical skill for blockers and cancellation.
 - Workflow changes (`.github/workflows/`) require explicit user approval; do not push a partial change when the matching workflow migration is necessary for CI.
 
 ## Important Constraints
