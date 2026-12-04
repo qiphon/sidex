@@ -708,7 +708,7 @@ export class WorkbenchThemeService extends Disposable implements IWorkbenchTheme
 				} else if (theme !== this.currentColorTheme) {
 					await theme.ensureLoaded(this.extensionResourceLoaderService);
 					theme.setCustomizations(this.settings);
-					await this.applyTheme(theme, undefined, true);
+					await this.applyTheme(theme, undefined);
 				}
 				return true;
 			}

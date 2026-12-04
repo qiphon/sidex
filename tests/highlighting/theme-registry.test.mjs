@@ -41,3 +41,9 @@ test('installed default themes resolve both current and legacy settings IDs', as
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test('restoring a fully loaded theme publishes the token palette to active editors', () => {
+  const source = fs.readFileSync('src/vs/workbench/services/themes/browser/workbenchThemeService.ts', 'utf8');
+  const restore = source.slice(source.indexOf('public async restoreColorTheme('), source.indexOf('private updateDynamicCSSRules('));
+  assert.match(restore, /await theme\.ensureLoaded\([^)]+\);[\s\S]*?await this\.applyTheme\(theme, undefined\);/);
+});

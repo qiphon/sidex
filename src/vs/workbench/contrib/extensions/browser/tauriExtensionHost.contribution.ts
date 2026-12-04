@@ -234,6 +234,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}));
 		// Navigation must not wait for the JS extension host to start.
 		this._syncDocumentsToWasm();
+		await this._syncWasmWorkspaceFolders();
 		this._registerWasmProviders();
 		try {
 			const started = Date.now();
@@ -332,14 +333,6 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			this.logService.info(`[ExtHost] Found ${wasmExtensions.length} WASM extensions`);
 		}
 
-		const workspaceFolders = this.workspaceContextService
-			.getWorkspace()
-			.folders
-			.map(folder => folder.uri)
-			.filter(uri => uri.scheme === 'file')
-			.map(uri => uri.fsPath);
-		wasmSyncWorkspaceFolders(workspaceFolders).catch(() => {});
-
 		this._syncDocumentsToWasm();
 		this._registerWasmProviders();
 	}
@@ -407,6 +400,16 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}, 300));
 	}
 
+	private async _syncWasmWorkspaceFolders(): Promise<void> {
+		const folders = this.workspaceContextService.getWorkspace().folders
+			.map(folder => folder.uri).filter(uri => uri.scheme === 'file').map(uri => uri.fsPath);
+		try {
+			await wasmSyncWorkspaceFolders(folders);
+		} catch (error) {
+			this.logService.warn('[SideX-TS] Failed to synchronize native workspace folders', error);
+		}
+	}
+
 	private _syncDocumentsToWasm(): void {
 		for (const model of this.modelService.getModels()) {
 			if (isSyncedModelScheme(model.uri.scheme)) {
@@ -420,9 +423,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 		this._wasmDocSyncInitialized = true;
 		this._register(this.workspaceContextService.onDidChangeWorkspaceFolders(() => {
-			const folders = this.workspaceContextService.getWorkspace().folders
-				.map(folder => folder.uri).filter(uri => uri.scheme === 'file').map(uri => uri.fsPath);
-			wasmSyncWorkspaceFolders(folders).catch(() => {});
+			void this._syncWasmWorkspaceFolders();
 		}));
 
 		this._register(this.modelService.onModelAdded(model => {

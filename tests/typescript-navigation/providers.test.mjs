@@ -9,3 +9,9 @@ test('type-definition and implementation navigation are registered for both back
   assert.match(guest,/tsserver_request\("typeDefinition"/);
   assert.match(guest,/tsserver_request\("implementation"/);
 });
+
+test('initial workspace folders reach native navigation before startup registers providers', () => {
+  const source = fs.readFileSync('src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts', 'utf8');
+  const startup = source.slice(source.indexOf('// Navigation must not wait'), source.indexOf('private async _hotLoadInstalledExtension'));
+  assert.match(startup, /await this\._syncWasmWorkspaceFolders\(\)[\s\S]*?this\._registerWasmProviders\(\)[\s\S]*?await bootstrapExtensionPlatform\(\)/);
+});
