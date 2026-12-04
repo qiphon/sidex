@@ -72,7 +72,7 @@ impl Bm25Index {
             }
 
             for (term, count) in term_freq {
-                let tf = count as f64 / effective_len.max(1) as f64;
+                let tf = count as f64;
                 inverted.entry(term).or_default().push((idx, tf));
             }
         }
@@ -108,7 +108,9 @@ impl Bm25Index {
             let idf = ((self.n as f64 - df + 0.5) / (df + 0.5) + 1.0).ln();
 
             for &(chunk_idx, tf) in postings {
-                let doc_len = self.chunks[chunk_idx].content.split_whitespace().count() as f64;
+                // Lengths are computed with the same tokenizer at indexing
+                // time; never re-scan chunk bodies for every query posting.
+                let doc_len = self.lengths[chunk_idx] as f64;
                 let numerator = tf * (K1 + 1.0);
                 let denominator = tf + K1 * (1.0 - B + B * doc_len / self.avg_dl);
                 let score = idf * numerator / denominator;
@@ -205,7 +207,7 @@ impl Bm25Index {
             }
 
             for (term, count) in term_freq {
-                let tf = count as f64 / effective_len.max(1) as f64;
+                let tf = count as f64;
                 self.inverted.entry(term).or_default().push((idx, tf));
             }
         }
@@ -243,8 +245,10 @@ fn tokenize(content: &str, name: Option<&str>, file_path: &str, kind: &ChunkKind
     if is_definition {
         for part in file_path.split('/') {
             let p = part.to_lowercase();
-            if p.len() >= 2 && !p.contains('.') {
-                tokens.push(p);
+            let stem = p.rsplit_once('.').map_or(p.as_str(), |(stem, _)| stem);
+            if stem.len() >= 2 {
+                tokens.push(stem.to_owned());
+                split_camel_snake(stem, &mut tokens);
             }
         }
     }
@@ -299,6 +303,15 @@ fn split_camel_snake(word: &str, out: &mut Vec<String>) {
 mod tests {
     use super::*;
     use crate::chunker::{Chunk, ChunkKind};
+
+    #[test]
+    fn test_filename_and_symbol_match_beats_unrelated_short_chunk() {
+        let index = Bm25Index::build(vec![
+            make_chunk("MonitorStatus", "enum MonitorStatus { Status }", "src/monitor.rs"),
+            make_chunk("status", "fn status() { let output = command(); /* status of working tree */ }", "src/git.rs"),
+        ]);
+        assert_eq!(index.search("git status", 2)[0].0.file_path, "src/git.rs");
+    }
 
     fn make_chunk(name: &str, content: &str, file: &str) -> Chunk {
         Chunk {

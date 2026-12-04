@@ -29,6 +29,17 @@ fn p0_index_unchanged_refresh_does_no_file_work() {
 }
 
 #[test]
+fn p0_index_refresh_hashes_only_changed_files() {
+    let (dir, mut index) = fixture();
+    assert_eq!(index.update().unwrap().files_hashed, 0);
+    fs::write(dir.path().join("a.rs"), "pub fn alpha() { let changed = 12345; }").unwrap();
+    let stats = index.update().unwrap();
+    assert_eq!(stats.files_hashed, 1);
+    assert_eq!(stats.files_updated, 1);
+    assert_eq!(index.update().unwrap().files_hashed, 0);
+}
+
+#[test]
 fn p0_index_periodic_refresh_detects_single_edit_without_watcher() {
     let (dir, mut index) = fixture();
     assert!(!index.is_watching());

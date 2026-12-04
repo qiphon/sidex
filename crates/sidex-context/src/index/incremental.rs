@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
 use super::merkle::{self, MerkleNode};
-use super::watcher::FileWatcher;
+use super::watcher::{FileWatcher, IndexEvent};
 use crate::chunker::{self, Chunk};
 use crate::search::bm25::Bm25Index;
 
@@ -14,12 +14,15 @@ pub struct IndexStats {
     pub chunks_indexed: usize,
     pub files_updated: usize,
     pub files_removed: usize,
+    pub files_hashed: usize,
     pub elapsed_ms: u64,
 }
 
 pub struct IncrementalIndexer {
     bm25: Bm25Index,
     merkle_tree: Option<MerkleNode>,
+    hash_cache: merkle::HashCache,
+    last_full_verification: Instant,
     workspace_root: PathBuf,
     watcher: Option<FileWatcher>,
     total_file_count: usize,
@@ -30,6 +33,8 @@ impl IncrementalIndexer {
         Self {
             bm25: Bm25Index::new(),
             merkle_tree: None,
+            hash_cache: merkle::HashCache::default(),
+            last_full_verification: Instant::now(),
             workspace_root: workspace_root.to_path_buf(),
             watcher: None,
             total_file_count: 0,
@@ -55,13 +60,17 @@ impl IncrementalIndexer {
 
         let chunk_count = chunks.len();
         self.bm25 = Bm25Index::build(chunks);
-        self.merkle_tree = merkle::build_tree(&self.workspace_root).ok();
+        self.hash_cache = merkle::HashCache::default();
+        let (tree, files_hashed) = merkle::build_cached_tree(&self.workspace_root, &mut self.hash_cache, &Default::default())?;
+        self.merkle_tree = Some(tree);
+        self.last_full_verification = Instant::now();
 
         Ok(IndexStats {
             files_indexed: self.total_file_count,
             chunks_indexed: chunk_count,
             files_updated: 0,
             files_removed: 0,
+            files_hashed,
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
     }
@@ -92,10 +101,17 @@ impl IncrementalIndexer {
         let start = Instant::now();
         let mut stats = IndexStats::default();
 
-        // Watcher notifications are hints; a periodic content-hash snapshot
-        // also catches missed events, renames and edits without a watcher.
-        if let Some(w) = &self.watcher { let _ = w.poll_changes(); }
-        let next = merkle::build_tree(&self.workspace_root)?;
+        // Watcher notifications bypass the metadata cache. Periodic full
+        // verification catches missed events and same-metadata edits.
+        let changed = self.watcher.as_ref().map(|watcher| watcher.poll_changes().into_iter().map(|event| match event {
+            IndexEvent::FileChanged(path) | IndexEvent::FileCreated(path) | IndexEvent::FileDeleted(path) => PathBuf::from(path),
+        }).collect()).unwrap_or_default();
+        if self.last_full_verification.elapsed() >= Duration::from_secs(30 * 60) {
+            self.hash_cache = merkle::HashCache::default();
+            self.last_full_verification = Instant::now();
+        }
+        let (next, files_hashed) = merkle::build_cached_tree(&self.workspace_root, &mut self.hash_cache, &changed)?;
+        stats.files_hashed = files_hashed;
         let old = self.merkle_tree.as_ref().map(merkle::flatten).unwrap_or_default();
         let new = merkle::flatten(&next);
         let changed_files: Vec<_> = new.iter().filter(|(p, hash)| old.get(*p) != Some(*hash)).map(|(p, _)| p.to_string_lossy().replace('\\', "/")).collect();

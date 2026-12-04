@@ -12,13 +12,14 @@
 //! - Replace-in-files with preview and apply
 //! - Encoding-aware search (gracefully handles non-UTF-8)
 
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
+use std::cmp::Reverse;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ignore::WalkBuilder;
 use memchr::memmem;
@@ -1205,10 +1206,90 @@ pub fn search_files(
     pattern: &str,
     options: Option<&FileSearchOptions>,
 ) -> Vec<FileMatch> {
+    let include_hidden = options.and_then(|o| o.include_hidden).unwrap_or(false);
+    rank_file_paths(&collect_file_paths(root, include_hidden), pattern, options)
+}
+
+struct SearchPath {
+    path: PathBuf,
+    display_path: String,
+    name: String,
+    relative_path: String,
+}
+
+struct PathSnapshot {
+    paths: Arc<Vec<SearchPath>>,
+    created: Instant,
+    dirty: Arc<AtomicBool>,
+    _watcher: Option<notify::RecommendedWatcher>,
+}
+
+/// Bounded workspace path cache. File-content changes do not invalidate a
+/// filename search; creates, removes and renames do. A short TTL also covers
+/// dropped events or unsupported filesystem watchers.
+#[derive(Default)]
+pub struct FilePathSearchCache {
+    entries: Mutex<HashMap<(PathBuf, bool), PathSnapshot>>,
+}
+
+impl FilePathSearchCache {
+    fn snapshot(&self, root: &Path, include_hidden: bool) -> Arc<Vec<SearchPath>> {
+        let key = (root.to_path_buf(), include_hidden);
+        if let Some(paths) = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key)
+            .filter(|entry| !entry.dirty.load(Ordering::Acquire) && entry.created.elapsed() < Duration::from_secs(if entry._watcher.is_some() { 60 } else { 5 }))
+            .map(|entry| Arc::clone(&entry.paths)) {
+            return paths;
+        }
+        use notify::{EventKind, RecursiveMode, Watcher, event::ModifyKind};
+        let dirty = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&dirty);
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if !matches!(event, Ok(ref e) if matches!(e.kind, EventKind::Access(_) | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_)))) {
+                signal.store(true, Ordering::Release);
+            }
+        }).ok().and_then(|mut watcher| watcher.watch(root, RecursiveMode::Recursive).ok().map(|()| watcher));
+        let paths = Arc::new(collect_file_paths(root, include_hidden));
+        if paths.len() <= 200_000 {
+            let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if entries.len() >= 4 && !entries.contains_key(&key) {
+                if let Some(oldest) = entries.iter().min_by_key(|(_, value)| value.created).map(|(key, _)| key.clone()) { entries.remove(&oldest); }
+            }
+            entries.insert(key, PathSnapshot { paths: Arc::clone(&paths), created: Instant::now(), dirty, _watcher: watcher });
+        }
+        paths
+    }
+
+    pub fn invalidate(&self, root: &Path) {
+        self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(path, _), _| path != root);
+    }
+
+    pub fn search(&self, root: &Path, pattern: &str, options: Option<&FileSearchOptions>) -> Vec<FileMatch> {
+        if options.and_then(|o| o.max_results) == Some(0) { return Vec::new(); }
+        let include_hidden = options.and_then(|o| o.include_hidden).unwrap_or(false);
+        rank_file_paths(&self.snapshot(root, include_hidden), pattern, options)
+    }
+}
+
+fn collect_file_paths(root: &Path, include_hidden: bool) -> Vec<SearchPath> {
+    let mut paths = Vec::new();
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(false).max_depth(20).into_iter()
+        .filter_entry(|e| e.depth() == 0 || !should_skip_entry(e, include_hidden))
+        .filter_map(std::result::Result::ok) {
+        if entry.file_type().is_dir() { continue; }
+        let path = entry.path();
+        paths.push(SearchPath { path: path.to_path_buf(), display_path: path.to_string_lossy().into_owned(),
+            name: entry.file_name().to_string_lossy().into_owned(),
+            relative_path: path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/") });
+    }
+    paths
+}
+
+fn rank_file_paths(paths: &[SearchPath], pattern: &str, options: Option<&FileSearchOptions>) -> Vec<FileMatch> {
     let max_results = options
         .and_then(|o| o.max_results)
         .unwrap_or(DEFAULT_MAX_RESULTS);
-    let include_hidden = options.and_then(|o| o.include_hidden).unwrap_or(false);
+    if max_results == 0 { return Vec::new(); }
     let include_set = options.and_then(|o| o.include.as_deref()).and_then(|v| {
         if v.is_empty() {
             None
@@ -1225,20 +1306,9 @@ pub fn search_files(
     });
 
     let terms = file_search_terms(pattern);
-    let mut scored: Vec<FileMatch> = Vec::with_capacity(max_results * 2);
-
-    for entry in walkdir::WalkDir::new(root)
-        .follow_links(false)
-        .max_depth(20)
-        .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !should_skip_entry(e, include_hidden))
-        .filter_map(std::result::Result::ok)
-    {
-        if entry.file_type().is_dir() {
-            continue;
-        }
-
-        let path = entry.path();
+    let mut best = BinaryHeap::with_capacity(max_results.min(paths.len()));
+    for (index, entry) in paths.iter().enumerate() {
+        let path = &entry.path;
 
         if let Some(ref inc) = include_set {
             if !inc.is_match(path) {
@@ -1251,22 +1321,17 @@ pub fn search_files(
             }
         }
 
-        let name = entry.file_name().to_string_lossy();
-        let relative_path = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
-        let relative_path = relative_path.replace('\\', "/");
-        let Some(score) = score_file_path(&terms, &name, &relative_path) else {
+        let Some(score) = score_file_path(&terms, &entry.name, &entry.relative_path) else {
             continue;
         };
-
-        scored.push(FileMatch {
-            path: path.to_string_lossy().into_owned(),
-            name: name.into_owned(),
-            score,
-        });
+        let candidate = (Reverse(score), entry.display_path.as_str(), index);
+        if best.len() < max_results { best.push(candidate); }
+        else if best.peek().is_some_and(|worst| candidate < *worst) { best.pop(); best.push(candidate); }
     }
-
+    let mut scored: Vec<_> = best.into_iter().map(|(Reverse(score), _, index)| FileMatch {
+        path: paths[index].display_path.clone(), name: paths[index].name.clone(), score,
+    }).collect();
     scored.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
-    scored.truncate(max_results);
     scored
 }
 
@@ -1275,6 +1340,55 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn quick_open_reuses_path_snapshot_and_invalidates_on_change() {
+        let tmp = setup();
+        let cache = FilePathSearchCache::default();
+        let first = cache.search(tmp.path(), "hello", None);
+        assert_eq!(first[0].name, "hello.rs");
+        let snapshot = cache.snapshot(tmp.path(), false);
+        let next = cache.snapshot(tmp.path(), false);
+        assert!(Arc::ptr_eq(&snapshot, &next));
+        fs::rename(tmp.path().join("hello.rs"), tmp.path().join("welcome.rs")).unwrap();
+        cache.invalidate(tmp.path());
+        assert_eq!(cache.search(tmp.path(), "welcome", None)[0].name, "welcome.rs");
+        assert!(cache.search(tmp.path(), "hello", None).is_empty());
+        let zero = FileSearchOptions { max_results: Some(0), ..Default::default() };
+        assert!(cache.search(tmp.path(), "", Some(&zero)).is_empty());
+    }
+
+    #[test]
+    fn quick_open_top_k_matches_full_ranking_and_respects_options() {
+        let tmp = setup();
+        for name in ["main.rs", "main_test.rs", "amain.rs", ".main.rs", "main.js"] {
+            fs::write(tmp.path().join(name), "").unwrap();
+        }
+        let cache = FilePathSearchCache::default();
+        let full = search_files(tmp.path(), "main", None);
+        let opts = FileSearchOptions { max_results: Some(2), ..Default::default() };
+        let limited = cache.search(tmp.path(), "main", Some(&opts));
+        assert_eq!(limited.iter().map(|m| (&m.path, m.score)).collect::<Vec<_>>(), full.iter().take(2).map(|m| (&m.path, m.score)).collect::<Vec<_>>());
+        let opts = FileSearchOptions { include_hidden: Some(true), ..Default::default() };
+        assert!(cache.search(tmp.path(), "main", Some(&opts)).iter().any(|m| m.name == ".main.rs"));
+    }
+
+    #[test]
+    fn quick_open_watcher_invalidates_renamed_paths() {
+        // The real desktop command stores the cache in a static OnceLock.
+        fn requires_shared_cache<T: Send + Sync>() {}
+        requires_shared_cache::<FilePathSearchCache>();
+        let tmp = setup();
+        let cache = FilePathSearchCache::default();
+        assert_eq!(cache.search(tmp.path(), "hello", None).len(), 1);
+        fs::rename(tmp.path().join("hello.rs"), tmp.path().join("welcome.rs")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(7);
+        while cache.search(tmp.path(), "welcome", None).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(cache.search(tmp.path(), "welcome", None).len(), 1);
+        assert!(cache.search(tmp.path(), "hello", None).is_empty());
+    }
 
     fn setup() -> TempDir {
         let tmp = TempDir::new().unwrap();

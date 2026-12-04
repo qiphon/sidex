@@ -130,3 +130,22 @@ fn p0_wasm_cancelled_queued_job_never_executes() {
     assert!(queued.join().unwrap().is_err());
     assert!(!ran.load(Ordering::SeqCst), "cancelled queued work must be discarded before entering Store");
 }
+#[test]
+fn p0_live_provider_slots_isolate_execution_and_disable_unloaded_requests() {
+    use sidex_extensions::wasm_scheduler::ProviderSlot;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+    let ts = Arc::new(ProviderSlot::new(vec!["typescript".into()], 1));
+    let rust = Arc::new(ProviderSlot::new(vec!["rust".into()], 2));
+    assert!(ts.matches_language("typescript"));
+    assert!(!ts.matches_language("rust"));
+    let held = ts.lock_active().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || tx.send(*rust.lock_active().unwrap()).unwrap());
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), 2);
+    worker.join().unwrap();
+    drop(held);
+    ts.deactivate();
+    assert!(ts.lock_active().is_none());
+    assert!(!ts.matches_language("typescript"));
+}

@@ -495,13 +495,39 @@ class ExtensionHost extends EventEmitter {
   }
 
   _handleDocumentChanged(id, params) {
-    const { uri, version, text, changes } = params;
+    const { uri, previousVersion, version, text, changes } = params;
     const doc = this._textDocuments.get(uri);
+    const resync = () => {
+      this.emit('event', { type: 'documentResyncRequired', uri });
+      return { id, error: 'document version or change range mismatch' };
+    };
+    if (previousVersion !== undefined && text === undefined) {
+      if (!doc || doc.version !== previousVersion || !Number.isSafeInteger(version) || version <= previousVersion || !Array.isArray(changes)) return resync();
+      const edits = [...changes].sort((a, b) => b.rangeOffset - a.rangeOffset);
+      let boundary = doc.text.length;
+      for (const edit of edits) {
+        const { rangeOffset, rangeLength, text: replacement } = edit;
+        if (!Number.isSafeInteger(rangeOffset) || !Number.isSafeInteger(rangeLength) || rangeOffset < 0 || rangeLength < 0 || rangeOffset + rangeLength > boundary || typeof replacement !== 'string') return resync();
+        boundary = rangeOffset;
+      }
+      // Monaco offsets are UTF-16 code units; assemble from the original
+      // snapshot once, rather than copying the whole string for each edit.
+      const pieces = [];
+      let end = doc.text.length;
+      for (const edit of edits) {
+        pieces.push(doc.text.slice(edit.rangeOffset + edit.rangeLength, end), edit.text);
+        end = edit.rangeOffset;
+      }
+      pieces.push(doc.text.slice(0, end));
+      doc.text = pieces.reverse().join('');
+    } else if (!doc) {
+      return resync();
+    }
     if (doc) {
       doc.version = version;
       if (text !== undefined) {
         doc.text = text;
-      } else if (changes && changes.length && changes[0].text !== undefined && !changes[0].range) {
+      } else if (previousVersion === undefined && changes && changes.length && changes[0].text !== undefined && !changes[0].range) {
         doc.text = changes[0].text;
       }
     }

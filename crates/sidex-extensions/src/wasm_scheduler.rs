@@ -1,6 +1,27 @@
 //! Per-provider execution lanes. Never hold the registry lock during work.
 use std::{collections::BTreeMap, sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, Ordering}}};
 
+/// An independently locked provider instance. Registry owners can clone an
+/// Arc to a slot, release their registry lock and safely execute the provider.
+pub struct ProviderSlot<T> {
+    languages: Vec<String>,
+    active: AtomicBool,
+    value: Mutex<T>,
+}
+
+impl<T> ProviderSlot<T> {
+    pub fn new(languages: Vec<String>, value: T) -> Self { Self { languages, active: AtomicBool::new(true), value: Mutex::new(value) } }
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, T> { self.value.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+    pub fn lock_active(&self) -> Option<std::sync::MutexGuard<'_, T>> {
+        let guard = self.lock();
+        self.active.load(Ordering::Acquire).then_some(guard)
+    }
+    pub fn matches_language(&self, language: &str) -> bool {
+        self.active.load(Ordering::Acquire) && (self.languages.is_empty() || self.languages.iter().any(|id| id == language || id == "*"))
+    }
+    pub fn deactivate(&self) { self.active.store(false, Ordering::Release); }
+}
+
 struct Lane {
     languages: Vec<String>,
     active: AtomicBool,

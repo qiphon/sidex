@@ -173,6 +173,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _activeTrackedEditorId: string | null = null;
 	private _decorationTypes = new Map<string, IDisposable>();
 	private _modelContentListeners = new Map<string, IDisposable>();
+	private readonly _hostDocumentVersions = new Map<string, number>();
 	private _tauriWatchListenerPromise: Promise<void> | undefined;
 	private _completionColdStart = true;
 	private _failureBurstLog = new Map<string, number>();
@@ -892,6 +893,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._treeViews.clear();
 		this._modelContentListeners.forEach(d => d.dispose());
 		this._modelContentListeners.clear();
+		this._hostDocumentVersions.clear();
 		this._trackedEditors.forEach(entry => entry.listeners.forEach(l => l.dispose()));
 		this._trackedEditors.clear();
 		this._activeTrackedEditorId = null;
@@ -991,6 +993,13 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		switch (msg.type) {
+			case 'documentResyncRequired': {
+				const model = this.modelService.getModels().find(model => model.uri.toString() === msg.uri);
+				if (model && !model.isDisposed() && isSyncedModelScheme(model.uri.scheme)) {
+					this._notifyDocumentOpened(model);
+				}
+				break;
+			}
 			case 'sidex:handshake':
 				this._onHandshake(msg as HandshakeMessage);
 				break;
@@ -2321,6 +2330,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					return;
 				}
 				const uri = model.uri.toString();
+				this._hostDocumentVersions.delete(uri);
 				const listener = this._modelContentListeners.get(uri);
 				if (listener) {
 					listener.dispose();
@@ -2346,7 +2356,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private _notifyDocumentOpened(model: ITextModel): void {
-		const text = sanitizeForExtHost(model.getValue());
+		// Preserve exact UTF-16 offsets, including CRLF and invisible characters.
+		const text = model.getValue();
+		this._hostDocumentVersions.set(model.uri.toString(), model.getVersionId());
 		this._send({
 			id: this._nextId(),
 			type: 'documentOpened',
@@ -2375,16 +2387,19 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				},
 				rangeOffset: c.rangeOffset,
 				rangeLength: c.rangeLength,
-				text: sanitizeForExtHost(c.text),
+				text: c.text,
 			}));
-			const text = sanitizeForExtHost(model.getValue());
+			const previousVersion = this._hostDocumentVersions.get(uri);
+			const version = model.getVersionId();
+			const snapshot = previousVersion === undefined || e.isFlush || e.isEolChange || version <= previousVersion;
+			this._hostDocumentVersions.set(uri, version);
 			this._send({
 				id: this._nextId(),
 				type: 'documentChanged',
 				params: {
 					uri: model.uri.toString(),
-					version: model.getVersionId(),
-					text,
+					version,
+					...(snapshot ? { text: model.getValue() } : { previousVersion }),
 					changes,
 				},
 			});

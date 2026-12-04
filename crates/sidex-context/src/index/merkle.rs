@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
@@ -30,15 +31,55 @@ impl MerkleDiff {
 /// Build a Merkle tree for a directory. Each file leaf is hashed by content;
 /// each directory node is the hash of its sorted children hashes.
 pub fn build_tree(root: &Path) -> anyhow::Result<MerkleNode> {
-    build_node(root, root)
+    build_cached_tree(root, &mut HashCache::default(), &HashSet::new()).map(|(tree, _)| tree)
 }
 
-fn build_node(path: &Path, root: &Path) -> anyhow::Result<MerkleNode> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    changed: (i64, i64, u64, u64),
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self { size: metadata.len(), modified: metadata.modified().ok()?,
+            #[cfg(unix)] changed: (metadata.ctime(), metadata.ctime_nsec(), metadata.dev(), metadata.ino()),
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct HashCache(HashMap<PathBuf, (FileStamp, [u8; 32])>);
+
+/// Directory metadata is checked on every refresh to find new/deleted files;
+/// unchanged file contents need not be opened. Watch events and occasional
+/// complete verification invalidate the cached stamps.
+pub(super) fn build_cached_tree(root: &Path, cache: &mut HashCache, changed: &HashSet<PathBuf>) -> anyhow::Result<(MerkleNode, usize)> {
+    let mut next = HashCache::default();
+    let mut hashed = 0;
+    let tree = build_node(root, root, cache, &mut next, changed, &mut hashed)?;
+    *cache = next;
+    Ok((tree, hashed))
+}
+
+fn build_node(path: &Path, root: &Path, cache: &HashCache, next: &mut HashCache, changed: &HashSet<PathBuf>, hashed: &mut usize) -> anyhow::Result<MerkleNode> {
     if path.is_file() {
-        let content = std::fs::read(path)?;
-        let hash = sha256_bytes(&content);
+        let relative = path.strip_prefix(root).unwrap_or(path).to_path_buf();
+        let stamp = FileStamp::read(path);
+        let cached = stamp.as_ref().and_then(|stamp| cache.0.get(&relative).filter(|(old, _)| old == stamp)).filter(|_| !changed.contains(&relative));
+        let hash = if let Some((_, hash)) = cached { *hash } else {
+            let content = std::fs::read(path)?;
+            *hashed += 1;
+            sha256_bytes(&content)
+        };
+        if let Some(stamp) = stamp { next.0.insert(relative.clone(), (stamp, hash)); }
         return Ok(MerkleNode {
-            path: path.strip_prefix(root).unwrap_or(path).to_path_buf(),
+            path: relative,
             hash,
             is_dir: false,
             children: vec![],
@@ -75,7 +116,7 @@ fn build_node(path: &Path, root: &Path) -> anyhow::Result<MerkleNode> {
             }
         }
 
-        if let Ok(child) = build_node(&entry_path, root) {
+        if let Ok(child) = build_node(&entry_path, root, cache, next, changed, hashed) {
             children.push(child);
         }
     }

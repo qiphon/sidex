@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{path::Path, sync::OnceLock};
 
 use sidex_workspace::search::{
-    search_files as crate_search_files, FileSearchOptions as CrateFileSearchOptions, SearchEngine,
+    FilePathSearchCache, FileSearchOptions as CrateFileSearchOptions, SearchEngine,
     SearchOptions as CrateSearchOptions, SearchQuery as CrateSearchQuery,
 };
 
@@ -44,7 +44,7 @@ pub struct SearchTextOptions {
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
-pub fn search_files(
+pub async fn search_files(
     root: String,
     pattern: String,
     options: Option<SearchFileOptions>,
@@ -56,7 +56,10 @@ pub fn search_files(
         exclude: o.exclude,
     });
 
-    let matches = crate_search_files(Path::new(&root), &pattern, crate_opts.as_ref());
+    static PATH_CACHE: OnceLock<FilePathSearchCache> = OnceLock::new();
+    let matches = tauri::async_runtime::spawn_blocking(move || {
+        PATH_CACHE.get_or_init(FilePathSearchCache::default).search(Path::new(&root), &pattern, crate_opts.as_ref())
+    }).await.map_err(|e| e.to_string())?;
 
     Ok(matches
         .into_iter()

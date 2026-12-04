@@ -1943,19 +1943,22 @@ struct LoadedWasmExtension {
     bindings: SidexExtension,
 }
 
+type ProviderSlot = sidex_extensions::wasm_scheduler::ProviderSlot<LoadedWasmExtension>;
+
 // ---------------------------------------------------------------------------
 // WASM extension runtime — manages wasmtime engine and all loaded extensions
 // ---------------------------------------------------------------------------
 
 pub struct WasmExtensionRuntime {
     inner: Mutex<WasmRuntimeState>,
+    maintenance: Mutex<()>,
 }
 
 struct WasmRuntimeState {
-    direct_navigation: Option<DirectTsNavigation>,
+    direct_navigation: Option<Arc<Mutex<DirectTsNavigation>>>,
     engine: Engine,
     linker: Linker<WasmHostState>,
-    extensions: HashMap<String, LoadedWasmExtension>,
+    extensions: HashMap<String, Arc<ProviderSlot>>,
     shared_documents: HashMap<String, DocumentData>,
     shared_workspace_folders: Vec<String>,
     tsserver_node: Option<std::path::PathBuf>,
@@ -1966,6 +1969,12 @@ struct WasmRuntimeState {
 }
 
 impl WasmExtensionRuntime {
+    fn provider_slots(&self, language: Option<&str>) -> Result<HashMap<String, Arc<ProviderSlot>>, String> {
+        let guard = self.inner.lock().map_err(|e| e.to_string())?;
+        Ok(guard.extensions.iter().filter(|(_, slot)| language.is_none_or(|id| slot.matches_language(id)))
+            .map(|(id, slot)| (id.clone(), Arc::clone(slot))).collect())
+    }
+
     pub fn new() -> Result<Self> {
         let mut config = Config::new();
         config.wasm_component_model(true);
@@ -1981,6 +1990,7 @@ impl WasmExtensionRuntime {
             .map_err(|e| anyhow::anyhow!("add WIT bindings to linker: {e}"))?;
 
         Ok(Self {
+            maintenance: Mutex::new(()),
             inner: Mutex::new(WasmRuntimeState {
                 direct_navigation: None,
                 engine,
@@ -1998,6 +2008,7 @@ impl WasmExtensionRuntime {
     }
 
     pub fn load_extension(&self, manifest: &ExtensionManifest) -> Result<(), String> {
+        let _maintenance = self.maintenance.lock().map_err(|e| e.to_string())?;
         let wasm_file = manifest
             .wasm_binary
             .as_ref()
@@ -2050,29 +2061,44 @@ impl WasmExtensionRuntime {
 
         log::info!("loaded WASM extension: {}", manifest.id);
 
+        // Only narrow routing for the known bundled language providers. User
+        // extensions with no declared selectors may handle multiple languages.
+        let languages = match if manifest.builtin { manifest.id.as_str() } else { "" } {
+            "sidex.typescript-language" => vec!["typescript", "typescriptreact", "javascript", "javascriptreact"],
+            "sidex.rust-language" => vec!["rust"],
+            "sidex.go-language" => vec!["go"],
+            "sidex.python-language" => vec!["python"],
+            "sidex.cpp-language" => vec!["c", "cpp"],
+            _ => vec![],
+        }.into_iter().map(str::to_owned).collect();
         guard.extensions.insert(
             manifest.id.clone(),
-            LoadedWasmExtension {
+            Arc::new(ProviderSlot::new(languages, LoadedWasmExtension {
                 id: manifest.id.clone(),
                 store,
                 bindings,
-            },
+            })),
         );
 
         Ok(())
     }
 
     pub fn configure_typescript(&self, node: Option<std::path::PathBuf>, script: Option<std::path::PathBuf>, backend: &'static str, native_binary: Option<std::path::PathBuf>, kind: JsRuntimeKind) {
+        let _maintenance = self.maintenance.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Ok(mut guard) = self.inner.lock() {
             if guard.tsserver_node != node || guard.tsserver_script != script || guard.tsserver_kind != kind {
-                guard.direct_navigation = node.clone().zip(script.clone()).map(|(runtime, script)| DirectTsNavigation::new(runtime, script, kind));
+                guard.direct_navigation = node.clone().zip(script.clone()).map(|(runtime, script)| Arc::new(Mutex::new(DirectTsNavigation::new(runtime, script, kind))));
             }
             guard.tsserver_node = node.clone();
             guard.tsserver_kind = kind;
             guard.tsserver_script = script.clone();
             guard.tsrs_binary = native_binary.clone();
             guard.ts_backend = backend;
-            for ext in guard.extensions.values_mut() {
+            let slots = guard.extensions.values().cloned().collect::<Vec<_>>();
+            drop(guard);
+            for slot in slots {
+                let mut locked = slot.lock();
+                let ext = &mut *locked;
                 let state = ext.store.data_mut();
                 if state.tsserver_node != node || state.tsserver_script != script || state.tsserver_kind != kind {
                     state.reset_tsserver();
@@ -2091,8 +2117,14 @@ impl WasmExtensionRuntime {
     }
 
     pub fn unload_extension(&self, id: &str) -> Result<(), String> {
+        let _maintenance = self.maintenance.lock().map_err(|e| e.to_string())?;
         let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
-        if let Some(mut ext) = guard.extensions.remove(id) {
+        let slot = guard.extensions.remove(id);
+        drop(guard);
+        if let Some(slot) = slot {
+            slot.deactivate();
+            let mut locked = slot.lock();
+            let ext = &mut *locked;
             let _ = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -2111,23 +2143,26 @@ impl WasmExtensionRuntime {
     }
 
     pub fn sync_document(&self, uri: &str, language_id: &str, text: &str, version: u32) {
-        if let Ok(mut guard) = self.inner.lock() {
-            Self::sync_document_locked(&mut guard, uri, language_id, text, version);
-        }
+        let _maintenance = self.maintenance.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slots = self.inner.lock().ok().and_then(|mut guard| Self::sync_document_locked(&mut guard, uri, language_id, text, version));
+        if let Some(slots) = slots { Self::sync_slots(slots, uri, language_id, text, version); }
     }
 
     pub fn apply_document_changes(&self, uri: &str, language_id: &str, previous_version: u32, version: u32, changes: &[sidex_lsp::document_sync::ChangeEvent]) -> Result<(), String> {
+        let _maintenance = self.maintenance.lock().map_err(|e| e.to_string())?;
         let mut guard = self.inner.lock().map_err(|_| "document state unavailable")?;
         let doc = guard.shared_documents.get(uri).ok_or("document is not open")?;
         if doc.version != previous_version || version <= previous_version || doc.language_id != language_id { return Err("stale document version".into()); }
         let text = sidex_lsp::document_sync::apply_document_changes(&doc.text, changes)?;
-        Self::sync_document_locked(&mut guard, uri, language_id, &text, version);
+        let slots = Self::sync_document_locked(&mut guard, uri, language_id, &text, version);
+        drop(guard);
+        if let Some(slots) = slots { Self::sync_slots(slots, uri, language_id, &text, version); }
         Ok(())
     }
 
-    fn sync_document_locked(guard: &mut WasmRuntimeState, uri: &str, language_id: &str, text: &str, version: u32) {
+    fn sync_document_locked(guard: &mut WasmRuntimeState, uri: &str, language_id: &str, text: &str, version: u32) -> Option<Vec<Arc<ProviderSlot>>> {
             if version != 0 && guard.shared_documents.get(uri).is_some_and(|doc| doc.version > version) {
-                return;
+                return None;
             }
             guard.shared_documents.insert(
                 uri.to_string(),
@@ -2137,8 +2172,14 @@ impl WasmExtensionRuntime {
                     version,
                 },
             );
+            Some(guard.extensions.values().filter(|slot| slot.matches_language(language_id)).cloned().collect())
+    }
+
+    fn sync_slots(slots: Vec<Arc<ProviderSlot>>, uri: &str, language_id: &str, text: &str, version: u32) {
             let file = decode_file_uri(uri).ok();
-            for ext in guard.extensions.values_mut() {
+            for slot in slots {
+                let mut locked = slot.lock();
+                let ext = &mut *locked;
                 let state = ext.store.data_mut();
                 let previous = state.documents.insert(
                     uri.to_string(),
@@ -2168,10 +2209,16 @@ impl WasmExtensionRuntime {
     }
 
     pub fn close_document(&self, uri: &str) {
+        let _maintenance = self.maintenance.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Ok(mut guard) = self.inner.lock() {
             guard.shared_documents.remove(uri);
-            if let Some(nav) = guard.direct_navigation.as_mut() { let _ = nav.close_document(uri); }
-            for ext in guard.extensions.values_mut() {
+            let navigation = guard.direct_navigation.clone();
+            let slots = guard.extensions.values().cloned().collect::<Vec<_>>();
+            drop(guard);
+            if let Some(nav) = navigation { let _ = nav.lock().unwrap_or_else(std::sync::PoisonError::into_inner).close_document(uri); }
+            for slot in slots {
+                let mut locked = slot.lock();
+                let ext = &mut *locked;
                 let state = ext.store.data_mut();
                 state.documents.remove(uri);
                 state.diagnostics.remove(uri);
@@ -2194,12 +2241,16 @@ impl WasmExtensionRuntime {
     }
 
     pub fn sync_workspace_folders(&self, folders: &[String]) {
+        let _maintenance = self.maintenance.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Ok(mut guard) = self.inner.lock() {
-            if guard.shared_workspace_folders != folders {
-                if let Some(nav) = guard.direct_navigation.as_mut() { nav.reset(); }
-            }
+            let navigation = if guard.shared_workspace_folders != folders { guard.direct_navigation.clone() } else { None };
             guard.shared_workspace_folders = folders.to_vec();
-            for ext in guard.extensions.values_mut() {
+            let slots = guard.extensions.values().cloned().collect::<Vec<_>>();
+            drop(guard);
+            if let Some(nav) = navigation { nav.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reset(); }
+            for slot in slots {
+                let mut locked = slot.lock();
+                let ext = &mut *locked;
                 let state = ext.store.data_mut();
                 if state.workspace_folders != folders {
                     state.tsrs = None;
@@ -2279,11 +2330,13 @@ pub async fn wasm_provide_completion(
     params: WasmProviderParams,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Option<WasmCompletionResult>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
-    let ext = guard
-        .extensions
-        .get_mut(&params.extension_id)
+    let slots = state.provider_slots(None)?;
+    tauri::async_runtime::spawn_blocking(move || {
+    let slot = slots
+        .get(&params.extension_id)
         .ok_or_else(|| format!("extension not loaded: {}", params.extension_id))?;
+    let mut locked = slot.lock_active().ok_or("provider unloaded")?;
+    let ext = &mut *locked;
 
     let ctx = make_doc_ctx(&params.uri, &params.language_id, params.version);
     let pos = make_position(params.line, params.character);
@@ -2312,6 +2365,7 @@ pub async fn wasm_provide_completion(
             .collect(),
         is_incomplete: cl.is_incomplete,
     }))
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2319,11 +2373,13 @@ pub async fn wasm_provide_hover(
     params: WasmProviderParams,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Option<WasmHoverResult>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
-    let ext = guard
-        .extensions
-        .get_mut(&params.extension_id)
+    let slots = state.provider_slots(None)?;
+    tauri::async_runtime::spawn_blocking(move || {
+    let slot = slots
+        .get(&params.extension_id)
         .ok_or_else(|| format!("extension not loaded: {}", params.extension_id))?;
+    let mut locked = slot.lock_active().ok_or("provider unloaded")?;
+    let ext = &mut *locked;
 
     let ctx = make_doc_ctx(&params.uri, &params.language_id, params.version);
     let pos = make_position(params.line, params.character);
@@ -2338,6 +2394,7 @@ pub async fn wasm_provide_hover(
         contents: h.contents,
         range: h.range.as_ref().map(serialize_range),
     }))
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2345,11 +2402,13 @@ pub async fn wasm_provide_definition(
     params: WasmProviderParams,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
-    let ext = guard
-        .extensions
-        .get_mut(&params.extension_id)
+    let slots = state.provider_slots(None)?;
+    tauri::async_runtime::spawn_blocking(move || {
+    let slot = slots
+        .get(&params.extension_id)
         .ok_or_else(|| format!("extension not loaded: {}", params.extension_id))?;
+    let mut locked = slot.lock_active().ok_or("provider unloaded")?;
+    let ext = &mut *locked;
 
     let ctx = make_doc_ctx(&params.uri, &params.language_id, params.version);
     let pos = make_position(params.line, params.character);
@@ -2361,6 +2420,7 @@ pub async fn wasm_provide_definition(
         .map_err(|e| format!("definition call failed: {e}"))?;
 
     Ok(result.iter().map(serialize_location).collect())
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2368,11 +2428,13 @@ pub async fn wasm_provide_references(
     params: WasmProviderParams,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
-    let ext = guard
-        .extensions
-        .get_mut(&params.extension_id)
+    let slots = state.provider_slots(None)?;
+    tauri::async_runtime::spawn_blocking(move || {
+    let slot = slots
+        .get(&params.extension_id)
         .ok_or_else(|| format!("extension not loaded: {}", params.extension_id))?;
+    let mut locked = slot.lock_active().ok_or("provider unloaded")?;
+    let ext = &mut *locked;
 
     let ctx = make_doc_ctx(&params.uri, &params.language_id, params.version);
     let pos = make_position(params.line, params.character);
@@ -2384,6 +2446,7 @@ pub async fn wasm_provide_references(
         .map_err(|e| format!("references call failed: {e}"))?;
 
     Ok(result.iter().map(serialize_location).collect())
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2391,11 +2454,13 @@ pub async fn wasm_provide_document_symbols(
     params: WasmProviderParams,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
-    let ext = guard
-        .extensions
-        .get_mut(&params.extension_id)
+    let slots = state.provider_slots(None)?;
+    tauri::async_runtime::spawn_blocking(move || {
+    let slot = slots
+        .get(&params.extension_id)
         .ok_or_else(|| format!("extension not loaded: {}", params.extension_id))?;
+    let mut locked = slot.lock_active().ok_or("provider unloaded")?;
+    let ext = &mut *locked;
 
     let ctx = make_doc_ctx(&params.uri, &params.language_id, params.version);
 
@@ -2417,6 +2482,7 @@ pub async fn wasm_provide_document_symbols(
             })
         })
         .collect())
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2426,11 +2492,13 @@ pub async fn wasm_provide_formatting(
     insert_spaces: bool,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
-    let ext = guard
-        .extensions
-        .get_mut(&params.extension_id)
+    let slots = state.provider_slots(None)?;
+    tauri::async_runtime::spawn_blocking(move || {
+    let slot = slots
+        .get(&params.extension_id)
         .ok_or_else(|| format!("extension not loaded: {}", params.extension_id))?;
+    let mut locked = slot.lock_active().ok_or("provider unloaded")?;
+    let ext = &mut *locked;
 
     let ctx = make_doc_ctx(&params.uri, &params.language_id, params.version);
 
@@ -2449,6 +2517,7 @@ pub async fn wasm_provide_formatting(
             })
         })
         .collect())
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2509,8 +2578,8 @@ pub async fn wasm_sync_document(
     version: Option<u32>,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<(), String> {
-    state.sync_document(&uri, &language_id, &text, version.unwrap_or(0));
-    Ok(())
+    let runtime = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || runtime.sync_document(&uri, &language_id, &text, version.unwrap_or(0))).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2518,13 +2587,14 @@ pub async fn wasm_close_document(
     uri: String,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<(), String> {
-    state.close_document(&uri);
-    Ok(())
+    let runtime = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || runtime.close_document(&uri)).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn wasm_apply_document_changes(uri: String, language_id: String, previous_version: u32, version: u32, changes: Vec<sidex_lsp::document_sync::ChangeEvent>, state: State<'_, Arc<WasmExtensionRuntime>>) -> Result<(), String> {
-    state.apply_document_changes(&uri, &language_id, previous_version, version, &changes)
+    let runtime = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || runtime.apply_document_changes(&uri, &language_id, previous_version, version, &changes)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2532,8 +2602,8 @@ pub async fn wasm_sync_workspace_folders(
     folders: Vec<String>,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<(), String> {
-    state.sync_workspace_folders(&folders);
-    Ok(())
+    let runtime = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || runtime.sync_workspace_folders(&folders)).await.map_err(|e| e.to_string())
 }
 
 /// Broadcast completion request to all loaded WASM extensions and merge results.
@@ -2546,16 +2616,20 @@ pub async fn wasm_provide_completion_all(
     character: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Option<WasmCompletionResult>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let pos = make_position(line, character);
 
     let mut all_items = Vec::new();
     let mut any_incomplete = false;
 
-    let ext_ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ext_ids: Vec<String> = slots.keys().cloned().collect();
     for ext_id in &ext_ids {
-        if let Some(ext) = guard.extensions.get_mut(ext_id) {
+        if let Some(slot) = slots.get(ext_id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             match ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -2592,6 +2666,7 @@ pub async fn wasm_provide_completion_all(
             is_incomplete: any_incomplete,
         }))
     }
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// Broadcast hover request to all loaded WASM extensions and return first non-empty result.
@@ -2604,13 +2679,17 @@ pub async fn wasm_provide_hover_all(
     character: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Option<WasmHoverResult>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let pos = make_position(line, character);
 
-    let ext_ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ext_ids: Vec<String> = slots.keys().cloned().collect();
     for ext_id in &ext_ids {
-        if let Some(ext) = guard.extensions.get_mut(ext_id) {
+        if let Some(slot) = slots.get(ext_id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             match ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -2630,6 +2709,7 @@ pub async fn wasm_provide_hover_all(
         }
     }
     Ok(None)
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// Broadcast definition request to all loaded WASM extensions.
@@ -2645,7 +2725,7 @@ pub async fn wasm_provide_definition_all(
     let runtime = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
     let started = std::time::Instant::now();
-    let mut guard = runtime.inner.lock().map_err(|e| e.to_string())?;
+    let guard = runtime.inner.lock().map_err(|e| e.to_string())?;
     let is_ts = sidex_lsp::tsrs::is_typescript_language(&language_id);
     if is_ts {
         log::info!(target: "sidex_navigation", "[SideX-TS] definition start version={version} line={line} column={character} component_loaded={} fallback_ready={} lock_wait_ms={}", guard.extensions.contains_key("sidex.typescript-language"), guard.direct_navigation.is_some(), started.elapsed().as_millis());
@@ -2654,13 +2734,18 @@ pub async fn wasm_provide_definition_all(
             return Ok(vec![]);
         }
     }
+    drop(guard);
+    let slots = runtime.provider_slots(Some(&language_id))?;
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let pos = make_position(line, character);
 
     let mut all_locs = Vec::new();
-    let ext_ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ext_ids: Vec<String> = slots.keys().cloned().collect();
     for ext_id in &ext_ids {
-        if let Some(ext) = guard.extensions.get_mut(ext_id) {
+        if let Some(slot) = slots.get(ext_id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             match ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -2677,17 +2762,29 @@ pub async fn wasm_provide_definition_all(
             }
         }
     }
-    if is_ts && all_locs.is_empty() && guard.ts_backend != "tsrs" {
-        let WasmRuntimeState { direct_navigation, shared_documents, shared_workspace_folders, .. } = &mut *guard;
-        if let Some(nav) = direct_navigation {
+    let guard = runtime.inner.lock().map_err(|e| e.to_string())?;
+    if is_ts && !guard.shared_documents.get(&uri).is_some_and(|d| d.version == version) { return Ok(vec![]); }
+    let fallback = if is_ts && all_locs.is_empty() && guard.ts_backend != "tsrs" {
+        Some(guard.direct_navigation.clone())
+    } else { None };
+    drop(guard);
+    if let Some(navigation) = fallback {
+        if let Some(nav) = navigation {
+            let mut navigation_guard = nav.lock().map_err(|e| e.to_string())?;
+            // Snapshot after acquiring the navigation lane: a close or
+            // workspace change that won the race must not be replayed.
+            let (documents, folders) = {
+                let state = runtime.inner.lock().map_err(|e| e.to_string())?;
+                if !state.direct_navigation.as_ref().is_some_and(|current| Arc::ptr_eq(current, &nav)) ||
+                    !state.shared_documents.get(&uri).is_some_and(|doc| doc.version == version) { return Ok(vec![]); }
+                (state.shared_documents.iter().filter(|(uri, doc)| sidex_lsp::tsrs::is_typescript_language(&doc.language_id) && decode_file_uri(uri).is_ok()).map(|(uri, doc)| (uri.clone(), doc.text.clone(), doc.language_id.clone())).collect::<Vec<_>>(), state.shared_workspace_folders.clone())
+            };
             log::info!(target: "sidex_navigation", "[SideX-TS] definition trying direct tsserver");
             let fallback = (|| {
-                for (doc_uri, doc) in shared_documents.iter() {
-                    if sidex_lsp::tsrs::is_typescript_language(&doc.language_id) && decode_file_uri(doc_uri).is_ok() {
-                        nav.sync_document(doc_uri, &doc.text, &doc.language_id, shared_workspace_folders)?;
-                    }
+                for (doc_uri, text, language_id) in &documents {
+                    navigation_guard.sync_document(doc_uri, text, language_id, &folders)?;
                 }
-                nav.definition(&uri, line, character)
+                navigation_guard.definition(&uri, line, character)
             })();
             match fallback {
                 Ok(locations) => all_locs = locations,
@@ -2712,10 +2809,14 @@ pub async fn wasm_provide_references_all(
     character: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let mut all = Vec::new();
-    for ext in guard.extensions.values_mut() {
+    for slot in slots.values() {
+                let Some(mut locked) = slot.lock_active() else { continue; };
+                let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
         match ext.bindings.sidex_extension_extension_api()
             .call_provide_references(&mut ext.store, &ctx, make_position(line, character)) {
             Ok(locations) => {
@@ -2728,6 +2829,7 @@ pub async fn wasm_provide_references_all(
         }
     }
     Ok(all)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2737,8 +2839,11 @@ pub async fn wasm_typescript_diagnostics(
     version: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
-    let ext = guard.extensions.get_mut("sidex.typescript-language").ok_or("TypeScript WASM extension is not loaded")?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
+    let slot = slots.get("sidex.typescript-language").ok_or("TypeScript WASM extension is not loaded")?;
+    let mut locked = slot.lock_active().ok_or("provider unloaded")?;
+    let ext = &mut *locked;
     if !ext.store.data().documents.get(&uri).is_some_and(|d| d.version == version) {
         return Err("TSRS: stale diagnostic document version".into());
     }
@@ -2749,6 +2854,7 @@ pub async fn wasm_typescript_diagnostics(
         "range": serialize_range(&d.range), "message": d.message, "source": d.source, "code": d.code,
         "severity": match d.severity { wit_types::DiagnosticSeverity::Error => 0, wit_types::DiagnosticSeverity::Warning => 1, wit_types::DiagnosticSeverity::Information => 2, wit_types::DiagnosticSeverity::Hint => 3 }
     })).collect())
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// Broadcast document symbols request to all loaded WASM extensions.
@@ -2759,13 +2865,17 @@ pub async fn wasm_provide_document_symbols_all(
     version: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
 
     let mut all_symbols = Vec::new();
-    let ext_ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ext_ids: Vec<String> = slots.keys().cloned().collect();
     for ext_id in &ext_ids {
-        if let Some(ext) = guard.extensions.get_mut(ext_id) {
+        if let Some(slot) = slots.get(ext_id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             match ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -2789,6 +2899,7 @@ pub async fn wasm_provide_document_symbols_all(
         }
     }
     Ok(all_symbols)
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// Broadcast formatting request to all loaded WASM extensions.
@@ -2801,12 +2912,16 @@ pub async fn wasm_provide_formatting_all(
     insert_spaces: bool,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
 
-    let ext_ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ext_ids: Vec<String> = slots.keys().cloned().collect();
     for ext_id in &ext_ids {
-        if let Some(ext) = guard.extensions.get_mut(ext_id) {
+        if let Some(slot) = slots.get(ext_id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             match ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -2831,6 +2946,7 @@ pub async fn wasm_provide_formatting_all(
         }
     }
     Ok(vec![])
+    }).await.map_err(|e| e.to_string())?
 }
 
 // ---------------------------------------------------------------------------
@@ -2844,15 +2960,19 @@ pub async fn wasm_on_document_opened(
     version: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<(), String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(None)?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
-    for ext in guard.extensions.values_mut() {
+    for slot in slots.values() {
+                let Some(mut locked) = slot.lock_active() else { continue; };
+                let ext = &mut *locked;
         let _ = ext
             .bindings
             .sidex_extension_extension_api()
             .call_on_document_opened(&mut ext.store, &ctx);
     }
     Ok(())
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2862,15 +2982,19 @@ pub async fn wasm_on_document_closed(
     version: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<(), String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(None)?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
-    for ext in guard.extensions.values_mut() {
+    for slot in slots.values() {
+                let Some(mut locked) = slot.lock_active() else { continue; };
+                let ext = &mut *locked;
         let _ = ext
             .bindings
             .sidex_extension_extension_api()
             .call_on_document_closed(&mut ext.store, &ctx);
     }
     Ok(())
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2881,15 +3005,19 @@ pub async fn wasm_on_document_saved(
     reason: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<(), String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(None)?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
-    for ext in guard.extensions.values_mut() {
+    for slot in slots.values() {
+                let Some(mut locked) = slot.lock_active() else { continue; };
+                let ext = &mut *locked;
         let _ = ext
             .bindings
             .sidex_extension_extension_api()
             .call_on_document_saved(&mut ext.store, &ctx, reason);
     }
     Ok(())
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2899,15 +3027,19 @@ pub async fn wasm_on_document_changed(
     version: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<(), String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(None)?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
-    for ext in guard.extensions.values_mut() {
+    for slot in slots.values() {
+                let Some(mut locked) = slot.lock_active() else { continue; };
+                let ext = &mut *locked;
         let _ = ext
             .bindings
             .sidex_extension_extension_api()
             .call_on_document_changed(&mut ext.store, &ctx, &[]);
     }
     Ok(())
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2915,14 +3047,18 @@ pub async fn wasm_on_configuration_changed(
     section: String,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<(), String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
-    for ext in guard.extensions.values_mut() {
+    let slots = state.provider_slots(None)?;
+    tauri::async_runtime::spawn_blocking(move || {
+    for slot in slots.values() {
+                let Some(mut locked) = slot.lock_active() else { continue; };
+                let ext = &mut *locked;
         let _ = ext
             .bindings
             .sidex_extension_extension_api()
             .call_on_configuration_changed(&mut ext.store, &section);
     }
     Ok(())
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2930,16 +3066,19 @@ pub async fn wasm_on_active_editor_changed(
     uri: Option<String>,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<(), String> {
-    if let Ok(mut guard) = state.inner.lock() {
-        for ext in guard.extensions.values_mut() {
+    let slots = state.provider_slots(None)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        for slot in slots.values() {
+                let Some(mut locked) = slot.lock_active() else { continue; };
+                let ext = &mut *locked;
             ext.store.data_mut().active_editor_uri.clone_from(&uri);
             let _ = ext
                 .bindings
                 .sidex_extension_extension_api()
                 .call_on_active_editor_changed(&mut ext.store, uri.as_deref());
         }
-    }
-    Ok(())
+        Ok(())
+    }).await.map_err(|e| e.to_string())?
 }
 
 // ---------------------------------------------------------------------------
@@ -2955,13 +3094,17 @@ pub async fn wasm_provide_type_definition_all(
     character: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let pos = make_position(line, character);
     let mut all = Vec::new();
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             if let Ok(locs) = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -2974,6 +3117,7 @@ pub async fn wasm_provide_type_definition_all(
         }
     }
     Ok(all)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2985,13 +3129,17 @@ pub async fn wasm_provide_implementation_all(
     character: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let pos = make_position(line, character);
     let mut all = Vec::new();
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             if let Ok(locs) = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -3004,6 +3152,7 @@ pub async fn wasm_provide_implementation_all(
         }
     }
     Ok(all)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3015,13 +3164,17 @@ pub async fn wasm_provide_declaration_all(
     character: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let pos = make_position(line, character);
     let mut all = Vec::new();
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             if let Ok(locs) = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -3034,6 +3187,7 @@ pub async fn wasm_provide_declaration_all(
         }
     }
     Ok(all)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3048,16 +3202,20 @@ pub async fn wasm_provide_code_actions_all(
     end_character: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let range = wit_types::Range {
         start: make_position(start_line, start_character),
         end: make_position(end_line, end_character),
     };
     let mut all = Vec::new();
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             if let Ok(actions) = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -3074,6 +3232,7 @@ pub async fn wasm_provide_code_actions_all(
         }
     }
     Ok(all)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3083,12 +3242,16 @@ pub async fn wasm_provide_code_lenses_all(
     version: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let mut all = Vec::new();
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             if let Ok(lenses) = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -3104,6 +3267,7 @@ pub async fn wasm_provide_code_lenses_all(
         }
     }
     Ok(all)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3115,12 +3279,16 @@ pub async fn wasm_provide_signature_help_all(
     character: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Option<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let pos = make_position(line, character);
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             if let Ok(Some(sh)) = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -3139,6 +3307,7 @@ pub async fn wasm_provide_signature_help_all(
         }
     }
     Ok(None)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3150,13 +3319,17 @@ pub async fn wasm_provide_document_highlights_all(
     character: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let pos = make_position(line, character);
     let mut all = Vec::new();
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             if let Ok(highlights) = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -3171,6 +3344,7 @@ pub async fn wasm_provide_document_highlights_all(
         }
     }
     Ok(all)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3183,12 +3357,16 @@ pub async fn wasm_provide_rename_all(
     new_name: String,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Option<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let pos = make_position(line, character);
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             if let Ok(Some(r)) = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -3204,6 +3382,7 @@ pub async fn wasm_provide_rename_all(
         }
     }
     Ok(None)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3213,12 +3392,16 @@ pub async fn wasm_provide_folding_ranges_all(
     version: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let mut all = Vec::new();
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             if let Ok(ranges) = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -3231,6 +3414,7 @@ pub async fn wasm_provide_folding_ranges_all(
         }
     }
     Ok(all)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3245,16 +3429,20 @@ pub async fn wasm_provide_inlay_hints_all(
     end_character: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let range = wit_types::Range {
         start: make_position(start_line, start_character),
         end: make_position(end_line, end_character),
     };
     let mut all = Vec::new();
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             if let Ok(hints) = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -3273,6 +3461,7 @@ pub async fn wasm_provide_inlay_hints_all(
         }
     }
     Ok(all)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3282,12 +3471,16 @@ pub async fn wasm_provide_document_links_all(
     version: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let mut all = Vec::new();
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             if let Ok(links) = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -3300,6 +3493,7 @@ pub async fn wasm_provide_document_links_all(
         }
     }
     Ok(all)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3310,16 +3504,20 @@ pub async fn wasm_provide_selection_ranges_all(
     positions: Vec<(u32, u32)>,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let wit_positions: Vec<wit_types::Position> = positions
         .iter()
         .map(|(l, c)| make_position(*l, *c))
         .collect();
     let mut all = Vec::new();
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             if let Ok(ranges) = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -3332,6 +3530,7 @@ pub async fn wasm_provide_selection_ranges_all(
         }
     }
     Ok(all)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3341,11 +3540,15 @@ pub async fn wasm_provide_semantic_tokens_all(
     version: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Option<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             if let Ok(Some(tokens)) = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -3358,6 +3561,7 @@ pub async fn wasm_provide_semantic_tokens_all(
         }
     }
     Ok(None)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3367,12 +3571,16 @@ pub async fn wasm_provide_document_colors_all(
     version: u32,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let mut all = Vec::new();
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             if let Ok(colors) = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -3388,6 +3596,7 @@ pub async fn wasm_provide_document_colors_all(
         }
     }
     Ok(all)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3395,11 +3604,14 @@ pub async fn wasm_provide_workspace_symbols_all(
     query: String,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(None)?;
+    tauri::async_runtime::spawn_blocking(move || {
     let mut all = Vec::new();
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
             if let Ok(symbols) = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -3418,6 +3630,7 @@ pub async fn wasm_provide_workspace_symbols_all(
         }
     }
     Ok(all)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3434,15 +3647,19 @@ pub async fn wasm_provide_range_formatting_all(
     insert_spaces: bool,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
     let ctx = make_doc_ctx(&uri, &language_id, version);
     let range = wit_types::Range {
         start: make_position(start_line, start_character),
         end: make_position(end_line, end_character),
     };
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
+            if version != 0 && ext.store.data().documents.get(&uri).is_some_and(|doc| doc.version != version) { continue; }
             if let Ok(edits) = ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -3463,6 +3680,7 @@ pub async fn wasm_provide_range_formatting_all(
         }
     }
     Ok(vec![])
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3471,11 +3689,14 @@ pub async fn wasm_execute_command_all(
     args: String,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
+    let slots = state.provider_slots(None)?;
+    tauri::async_runtime::spawn_blocking(move || {
     let mut results = Vec::new();
-    let ids: Vec<String> = guard.extensions.keys().cloned().collect();
+    let ids: Vec<String> = slots.keys().cloned().collect();
     for id in &ids {
-        if let Some(ext) = guard.extensions.get_mut(id) {
+        if let Some(slot) = slots.get(id) {
+            let Some(mut locked) = slot.lock_active() else { continue; };
+            let ext = &mut *locked;
             match ext
                 .bindings
                 .sidex_extension_extension_api()
@@ -3490,6 +3711,7 @@ pub async fn wasm_execute_command_all(
         }
     }
     Ok(results)
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3497,11 +3719,13 @@ pub async fn wasm_get_extension_metadata(
     extension_id: String,
     state: State<'_, Arc<WasmExtensionRuntime>>,
 ) -> Result<serde_json::Value, String> {
-    let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
-    let ext = guard
-        .extensions
-        .get_mut(&extension_id)
+    let slots = state.provider_slots(None)?;
+    tauri::async_runtime::spawn_blocking(move || {
+    let slot = slots
+        .get(&extension_id)
         .ok_or_else(|| format!("extension not loaded: {extension_id}"))?;
+    let mut locked = slot.lock_active().ok_or("provider unloaded")?;
+    let ext = &mut *locked;
     let api = ext.bindings.sidex_extension_extension_api();
     let name = api.call_get_name(&mut ext.store).unwrap_or_default();
     let display_name = api
@@ -3531,4 +3755,5 @@ pub async fn wasm_get_extension_metadata(
             "tokenModifiers": l.token_modifiers,
         })),
     }))
+    }).await.map_err(|e| e.to_string())?
 }
