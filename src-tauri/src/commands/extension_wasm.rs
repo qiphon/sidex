@@ -6,7 +6,7 @@ use std::io::{BufRead, Read as _, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use tauri::State;
+use tauri::{AppHandle, State};
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
@@ -17,6 +17,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use sidex_lsp::tsserver::{change_arguments, decode_file_uri, open_arguments, parse_request, project_root, DirectTsNavigation, TsServerProcess};
 use sidex_lsp::js_runtime::JsRuntimeKind;
+use sidex_lsp::tsrs::{is_typescript_language, DirectTsrsNavigation};
 
 /// Locate a JavaScript entry point rather than passing a Windows .cmd shim to Node.
 fn find_tsserver(workspace_folders: &[String], bundled: Option<&Path>) -> Option<std::path::PathBuf> {
@@ -1955,6 +1956,7 @@ type ProviderSlot = sidex_extensions::wasm_scheduler::ProviderSlot<LoadedWasmExt
 pub struct WasmExtensionRuntime {
     inner: Mutex<WasmRuntimeState>,
     maintenance: Mutex<()>,
+    native_navigation: Mutex<DirectTsrsNavigation>,
 }
 
 struct WasmRuntimeState {
@@ -1969,6 +1971,15 @@ struct WasmRuntimeState {
     tsserver_script: Option<std::path::PathBuf>,
     tsrs_binary: Option<std::path::PathBuf>,
     ts_backend: &'static str,
+}
+
+impl WasmRuntimeState {
+    fn typescript_documents(&self) -> Vec<(String, String, String)> {
+        self.shared_documents.iter()
+            .filter(|(_, doc)| is_typescript_language(&doc.language_id))
+            .map(|(uri, doc)| (uri.clone(), doc.language_id.clone(), doc.text.clone()))
+            .collect()
+    }
 }
 
 impl WasmExtensionRuntime {
@@ -1994,6 +2005,7 @@ impl WasmExtensionRuntime {
 
         Ok(Self {
             maintenance: Mutex::new(()),
+            native_navigation: Mutex::default(),
             inner: Mutex::new(WasmRuntimeState {
                 direct_navigation: None,
                 engine,
@@ -2214,10 +2226,14 @@ impl WasmExtensionRuntime {
     pub fn close_document(&self, uri: &str) {
         let _maintenance = self.maintenance.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Ok(mut guard) = self.inner.lock() {
-            guard.shared_documents.remove(uri);
+            let is_typescript = guard.shared_documents.remove(uri)
+                .is_some_and(|doc| is_typescript_language(&doc.language_id));
             let navigation = guard.direct_navigation.clone();
             let slots = guard.extensions.values().cloned().collect::<Vec<_>>();
             drop(guard);
+            if is_typescript {
+                self.native_navigation.lock().unwrap_or_else(std::sync::PoisonError::into_inner).close(uri);
+            }
             if let Some(nav) = navigation { let _ = nav.lock().unwrap_or_else(std::sync::PoisonError::into_inner).close_document(uri); }
             for slot in slots {
                 let mut locked = slot.lock();
@@ -2246,10 +2262,14 @@ impl WasmExtensionRuntime {
     pub fn sync_workspace_folders(&self, folders: &[String]) {
         let _maintenance = self.maintenance.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Ok(mut guard) = self.inner.lock() {
-            let navigation = if guard.shared_workspace_folders != folders { guard.direct_navigation.clone() } else { None };
+            let workspace_changed = guard.shared_workspace_folders != folders;
+            let navigation = if workspace_changed { guard.direct_navigation.clone() } else { None };
             guard.shared_workspace_folders = folders.to_vec();
             let slots = guard.extensions.values().cloned().collect::<Vec<_>>();
             drop(guard);
+            if workspace_changed {
+                self.native_navigation.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reset();
+            }
             if let Some(nav) = navigation { nav.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reset(); }
             for slot in slots {
                 let mut locked = slot.lock();
@@ -2718,6 +2738,7 @@ pub async fn wasm_provide_hover_all(
 /// Broadcast definition request to all loaded WASM extensions.
 #[tauri::command]
 pub async fn wasm_provide_definition_all(
+    app: AppHandle,
     uri: String,
     language_id: String,
     version: u32,
@@ -2729,9 +2750,10 @@ pub async fn wasm_provide_definition_all(
     tauri::async_runtime::spawn_blocking(move || {
     let started = std::time::Instant::now();
     let guard = runtime.inner.lock().map_err(|e| e.to_string())?;
-    let is_ts = sidex_lsp::tsrs::is_typescript_language(&language_id);
+    let is_ts = is_typescript_language(&language_id);
+    let typescript_component_loaded = guard.extensions.contains_key("sidex.typescript-language");
     if is_ts {
-        log::info!(target: "sidex_navigation", "[SideX-TS] definition start version={version} line={line} column={character} component_loaded={} fallback_ready={} lock_wait_ms={}", guard.extensions.contains_key("sidex.typescript-language"), guard.direct_navigation.is_some(), started.elapsed().as_millis());
+        log::info!(target: "sidex_navigation", "[SideX-TS] definition start version={version} line={line} column={character} component_loaded={typescript_component_loaded} fallback_ready={} lock_wait_ms={}", guard.direct_navigation.is_some(), started.elapsed().as_millis());
         if !guard.shared_documents.get(&uri).is_some_and(|d| d.version == version) {
             log::warn!(target: "sidex_navigation", "[SideX-TS] definition skipped: stale or missing document");
             return Ok(vec![]);
@@ -2765,6 +2787,26 @@ pub async fn wasm_provide_definition_all(
             }
         }
     }
+    if is_ts && all_locs.is_empty() && !typescript_component_loaded
+        && !matches!(std::env::var("SIDEX_TS_BACKEND").as_deref(), Ok("tsserver" | "legacy"))
+    {
+        if let Some(binary) = super::extension_platform::resolve_native_tsrs(&app) {
+            let mut native_navigation = runtime.native_navigation.lock().map_err(|e| e.to_string())?;
+            let (documents, folders) = {
+                let state = runtime.inner.lock().map_err(|e| e.to_string())?;
+                if !state.shared_documents.get(&uri).is_some_and(|doc| doc.version == version) {
+                    return Ok(vec![]);
+                }
+                (state.typescript_documents(), state.shared_workspace_folders.clone())
+            };
+            log::info!(target: "sidex_navigation", "[SideX-TS] definition trying direct TSRS");
+            let documents = documents.iter().map(|(uri, language, text)| (uri.as_str(), language.as_str(), text.as_str()));
+            match native_navigation.definition(&binary, &uri, (line, character), documents, &folders) {
+                Ok(locations) => all_locs = locations,
+                Err(error) => log::warn!(target: "sidex_navigation", "[SideX-TS] direct TSRS definition failed: {error}"),
+            }
+        }
+    }
     let guard = runtime.inner.lock().map_err(|e| e.to_string())?;
     if is_ts && !guard.shared_documents.get(&uri).is_some_and(|d| d.version == version) { return Ok(vec![]); }
     let fallback = if is_ts && all_locs.is_empty() && guard.ts_backend != "tsrs" {
@@ -2780,12 +2822,14 @@ pub async fn wasm_provide_definition_all(
                 let state = runtime.inner.lock().map_err(|e| e.to_string())?;
                 if !state.direct_navigation.as_ref().is_some_and(|current| Arc::ptr_eq(current, &nav)) ||
                     !state.shared_documents.get(&uri).is_some_and(|doc| doc.version == version) { return Ok(vec![]); }
-                (state.shared_documents.iter().filter(|(uri, doc)| sidex_lsp::tsrs::is_typescript_language(&doc.language_id) && decode_file_uri(uri).is_ok()).map(|(uri, doc)| (uri.clone(), doc.text.clone(), doc.language_id.clone())).collect::<Vec<_>>(), state.shared_workspace_folders.clone())
+                (state.typescript_documents(), state.shared_workspace_folders.clone())
             };
             log::info!(target: "sidex_navigation", "[SideX-TS] definition trying direct tsserver");
             let fallback = (|| {
-                for (doc_uri, text, language_id) in &documents {
-                    navigation_guard.sync_document(doc_uri, text, language_id, &folders)?;
+                for (doc_uri, language_id, text) in &documents {
+                    if decode_file_uri(doc_uri).is_ok() {
+                        navigation_guard.sync_document(doc_uri, text, language_id, &folders)?;
+                    }
                 }
                 navigation_guard.definition(&uri, line, character)
             })();

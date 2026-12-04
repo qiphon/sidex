@@ -207,3 +207,30 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     assert_eq!(locations[0]["uri"], uri);
     assert_eq!(locations[0]["range"]["start"], json!({"line": 0, "character": 6}));
 }
+
+#[test]
+#[ignore = "requires the pinned TSRS executable via SIDEX_TSRS_BINARY"]
+fn native_definition_works_with_only_a_workspace_snapshot_and_tsrs() {
+    use sidex_lsp::tsrs::DirectTsrsNavigation;
+
+    let binary = PathBuf::from(std::env::var_os("SIDEX_TSRS_BINARY").expect("set SIDEX_TSRS_BINARY"));
+    let fixture = Fixture::new();
+    let helper_text = "export const editorValue = 42;\n";
+    let main_text = "import { editorValue } from './helper';\nconsole.log(editorValue);\n";
+    let helper = fixture.write("helper.ts", "export const diskValue = 0;\n");
+    let main = fixture.write("main.ts", main_text);
+    fixture.write("tsconfig.json", r#"{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"}}"#);
+    let helper_uri = url::Url::from_file_path(&helper).unwrap().to_string();
+    let main_uri = url::Url::from_file_path(&main).unwrap().to_string();
+    let roots = vec![fixture.0.to_str().unwrap().to_owned()];
+    let documents = [
+        (main_uri.as_str(), "typescript", main_text),
+        (helper_uri.as_str(), "typescript", helper_text),
+    ];
+
+    let mut navigation = DirectTsrsNavigation::default();
+    let result = navigation.definition(&binary, &main_uri, (1, 14), documents, &roots).unwrap();
+    assert_eq!(result[0]["uri"], helper_uri, "{result:?}");
+    assert_eq!(result[0]["range"]["start"], json!({"line": 0, "character": 13}));
+    assert_eq!(fs::read_to_string(helper).unwrap(), "export const diskValue = 0;\n");
+}

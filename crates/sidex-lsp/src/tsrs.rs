@@ -1,8 +1,12 @@
 //! Native TypeScript language service (Oxc TSRS) using the standard LSP.
 
-use crate::{document_sync::compute_incremental_changes, stdio_process::StdioProcess};
+use crate::{
+    document_sync::compute_incremental_changes,
+    stdio_process::StdioProcess,
+    tsserver::{decode_file_uri, project_root},
+};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::{collections::HashMap, path::{Path, PathBuf}};
 
 /// Prefer native TSRS only when the binary and WASM component are present.
 /// Auto retains the established tsserver fallback on native request errors.
@@ -107,6 +111,65 @@ impl TsrsSession {
             return Err(format!("TSRS does not advertise {capability}"));
         }
         self.client.request(method, params)
+    }
+}
+
+/// Navigation through the bundled LSP when the extension component is unavailable.
+#[derive(Default)]
+pub struct DirectTsrsNavigation {
+    session: Option<(PathBuf, PathBuf, TsrsSession)>,
+}
+
+impl DirectTsrsNavigation {
+    pub fn definition<'a>(
+        &mut self,
+        binary: &Path,
+        uri: &str,
+        (line, character): (u32, u32),
+        documents: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+        folders: &[String],
+    ) -> Result<Vec<Value>, String> {
+        let file = decode_file_uri(uri)?;
+        let root = project_root(&file, folders).ok_or("TSRS: no workspace root")?;
+        if !self.session.as_ref().is_some_and(|(path, project, _)| path == binary && project == &root) {
+            let root_uri = url::Url::from_directory_path(&root).map_err(|()| "TSRS: invalid workspace root")?;
+            let executable = binary.to_str().ok_or("TSRS: invalid executable path")?;
+            self.session = Some((binary.to_owned(), root.clone(), TsrsSession::start(executable, root_uri.as_str())?));
+        }
+        let (_, _, session) = self.session.as_mut().ok_or("TSRS: session unavailable")?;
+        let result = (|| {
+            for (doc_uri, language, text) in documents {
+                if decode_file_uri(doc_uri).is_ok_and(|path| path.starts_with(&root)) {
+                    session.sync(doc_uri, language, text)?;
+                }
+            }
+            session.request("textDocument/definition", json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character }
+            }))
+        })();
+        if result.is_err() {
+            self.reset();
+        }
+        let result = result?;
+        let locations = result.as_array().map_or_else(|| std::slice::from_ref(&result), Vec::as_slice);
+        Ok(locations.iter().filter_map(|location| {
+            let uri = location.get("uri").or_else(|| location.get("targetUri"))?.as_str()?;
+            let range = location.get("range").or_else(|| location.get("targetSelectionRange"))?;
+            Some(json!({ "uri": uri, "range": range }))
+        }).collect())
+    }
+
+    pub fn close(&mut self, uri: &str) {
+        if let Some((_, _, session)) = self.session.as_mut() {
+            if session.close(uri).is_err() {
+                self.reset();
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.session = None;
     }
 }
 

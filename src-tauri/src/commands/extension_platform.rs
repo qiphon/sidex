@@ -600,7 +600,7 @@ pub fn scan_extensions(app: &AppHandle, paths: &[PathBuf]) -> Vec<ExtensionManif
 /// Only includes Node extensions — WASM extensions are loaded directly by the runtime.
 ///
 /// Suppress the equivalent Node TS extension only after the component loads.
-fn resolve_native_tsrs(app: &AppHandle) -> Option<PathBuf> {
+pub(super) fn resolve_native_tsrs(app: &AppHandle) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("SIDEX_TSRS_BINARY") {
         let path = PathBuf::from(path);
         return (path.is_absolute() && path.is_file()).then_some(path);
