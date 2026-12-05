@@ -218,10 +218,12 @@ fn spawn_host_process(
     app: &AppHandle,
     workspace_folders: &[String],
 ) -> Result<StartedSession, String> {
+    let started = Instant::now();
     let runtime = resolve_extension_runtime(app)?;
     let server_js = normalize_for_node(resolve_server_script(app));
 
     if !server_js.exists() {
+        log::warn!(target: "sidex_navigation", "[ExtPlatform] JS host script missing");
         return Err(format!(
             "extension host script not found at {}",
             server_js.display()
@@ -288,7 +290,11 @@ fn spawn_host_process(
 
     let mut child = child_cmd
         .spawn()
-        .map_err(|e| format!("failed to spawn extension host: {e}"))?;
+        .map_err(|e| {
+            log::warn!(target: "sidex_navigation", "[ExtPlatform] JS host process spawn failed kind={:?}", e.kind());
+            format!("failed to spawn extension host: {e}")
+        })?;
+    log::info!(target: "sidex_navigation", "[ExtPlatform] JS host process spawned; waiting for port elapsed_ms={}", started.elapsed().as_millis());
 
     let stdout = child
         .stdout
@@ -324,8 +330,12 @@ fn spawn_host_process(
         let mut line = String::new();
         let bytes_read = reader
             .read_line(&mut line)
-            .map_err(|e| format!("failed to read extension host port: {e}{}", recent_stderr()))?;
+            .map_err(|e| {
+                log::warn!(target: "sidex_navigation", "[ExtPlatform] JS host port read failed kind={:?}", e.kind());
+                format!("failed to read extension host port: {e}{}", recent_stderr())
+            })?;
         if bytes_read == 0 {
+            log::warn!(target: "sidex_navigation", "[ExtPlatform] JS host exited before reporting a port");
             let _ = child.kill();
             return Err(format!(
                 "extension host exited before sending port message (init_data_file={}).{}",
@@ -335,6 +345,7 @@ fn spawn_host_process(
         }
         let trimmed = line.trim();
         let msg: PortMessage = serde_json::from_str(trimmed).map_err(|e| {
+            log::warn!(target: "sidex_navigation", "[ExtPlatform] JS host reported an invalid port message");
             format!(
                 "bad port message: {e} (got {:?}).{}",
                 trimmed,
@@ -344,7 +355,7 @@ fn spawn_host_process(
         msg.port
     };
 
-    log::info!("extension host started on port {port} (session={session_id})");
+    log::info!(target: "sidex_navigation", "[ExtPlatform] JS host listening port={port} elapsed_ms={}", started.elapsed().as_millis());
 
     Ok(StartedSession {
         port,

@@ -164,6 +164,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}>();
 	private _connected = false;
 	private _handshakeSeen = false;
+	private _handshakeTimer: ReturnType<typeof setTimeout> | undefined;
 	private _providerRegistrations: IDisposable[] = [];
 	private readonly _providerRequestQueue = new ProviderRequestQueue();
 	private _documentsSyncInitialized = false;
@@ -233,21 +234,33 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._removeUninstalledExtension(event);
 			}
 		}));
-		// Navigation must not wait for the JS extension host to start.
-		this._syncDocumentsToWasm();
-		await this._syncWasmWorkspaceFolders();
-		this._registerWasmProviders();
+		const started = Date.now();
+		let stage = 'workspace-sync';
+		this.logService.info('[ExtHost] platform bootstrap started');
+		const pending = setTimeout(() => {
+			this.logService.warn(`[ExtHost] platform bootstrap still pending stage=${stage} elapsed_ms=${Date.now() - started}`);
+		}, 15000);
 		try {
-			const started = Date.now();
-			this.logService.info('[SideX-TS] platform bootstrap started');
+			// Navigation must not wait for the JS extension host to start.
+			void this._listenForWasmLoad();
+			this._syncDocumentsToWasm();
+			await this._syncWasmWorkspaceFolders();
+			this._registerWasmProviders();
+			stage = 'native-bootstrap';
+			this.logService.info('[ExtHost] requesting native bootstrap');
 			const bootstrap = await bootstrapExtensionPlatform();
-			this.logService.info(`[SideX-TS] platform bootstrap completed elapsed_ms=${Date.now() - started}`);
+			this.logService.info(`[ExtHost] platform bootstrap complete js_transport=${bootstrap.transport.kind} elapsed_ms=${Date.now() - started}`);
+			stage = 'apply-bootstrap';
 			this._applyBootstrap(bootstrap);
 			if (bootstrap.transport.endpoint) {
 				this._connect(bootstrap.transport.endpoint);
+			} else {
+				this.logService.warn('[ExtHost] JS extension host unavailable; no transport returned by native bootstrap');
 			}
 		} catch (error) {
-			this.logService.warn(`[ExtHost] platform bootstrap failed ${(error as Error)?.message ?? String(error)}`);
+			this.logService.warn(`[ExtHost] platform bootstrap failed stage=${stage} elapsed_ms=${Date.now() - started}`, error);
+		} finally {
+			clearTimeout(pending);
 		}
 	}
 
@@ -291,7 +304,18 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 	}
 
-	private _wssReadyUnlisten: (() => void) | null = null;
+	private async _listenForWasmLoad(): Promise<void> {
+		try {
+			const unlisten = await listen<{ loaded: number; failed: number }>('sidex-wasm-extensions-ready', ({ payload }) => {
+				this.logService.info(`[ExtHost] WASM background load complete loaded=${payload.loaded} failed=${payload.failed}`);
+				this._syncDocumentsToWasm();
+				setTimeout(() => this._registerWasmProviders(), 200);
+			});
+			this._register({ dispose: unlisten });
+		} catch (error) {
+			this.logService.warn('[ExtHost] Could not listen for WASM load completion', error);
+		}
+	}
 
 	private async _removeUninstalledExtension(event: DidUninstallExtensionEvent): Promise<void> {
 		const extId = event.identifier.id;
@@ -318,17 +342,6 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._bootstrapExtensions = bootstrap.extensions || [];
 
 		const wasmExtensions = this._bootstrapExtensions.filter(e => e.kind === 'wasm');
-
-		listen<number>('sidex-wasm-extensions-ready', () => {
-			this.logService.info('[ExtHost] WASM extensions ready');
-			this._syncDocumentsToWasm();
-			setTimeout(() => this._registerWasmProviders(), 200);
-		}).then((unlisten) => {
-			this._wssReadyUnlisten = unlisten;
-			this.logService.info('[ExtHost] WASM ready listener registered');
-		}).catch((e) => {
-			this.logService.error('[ExtHost] Failed to register WASM ready listener:', e);
-		});
 
 		if (wasmExtensions.length > 0) {
 			this.logService.info(`[ExtHost] Found ${wasmExtensions.length} WASM extensions`);
@@ -820,11 +833,20 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			this._port = Number(url.port) || undefined;
 			const ws = new WebSocket(endpoint);
 			this._ws = ws;
+			this.logService.info('[ExtHost] JS host WebSocket connecting');
+			this._handshakeTimer = setTimeout(() => {
+				if (this._ws === ws && !this._handshakeSeen) {
+					this.logService.warn(this._connected
+						? '[ExtHost] handshake still pending after 10000ms'
+						: '[ExtHost] WebSocket connection still pending after 10000ms');
+				}
+			}, 10000);
 
 			ws.onopen = () => {
 				this._connected = true;
 				this._handshakeSeen = false;
 				this._reconnectAttempts = 0;
+				this.logService.info('[ExtHost] WebSocket open; waiting for handshake');
 				const workspaceFolders = this.workspaceContextService
 					.getWorkspace()
 					.folders
@@ -845,7 +867,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 			ws.onerror = () => { /* handled by onclose */ };
 
-			ws.onclose = () => {
+			ws.onclose = ({ code }) => {
+				clearTimeout(this._handshakeTimer);
+				this.logService.info(`[ExtHost] WebSocket closed code=${code} opened=${this._connected} handshake_received=${this._handshakeSeen}`);
 				this._ws = undefined;
 				this._connected = false;
 				this._handshakeSeen = false;
@@ -861,6 +885,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				}
 			}, { once: true });
 		} catch {
+			this.logService.warn('[ExtHost] Could not open the JS extension host WebSocket');
 			this._scheduleReconnect();
 		}
 	}
@@ -881,6 +906,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	override dispose(): void {
 		clearTimeout(this._reconnectTimer);
+		clearTimeout(this._handshakeTimer);
 		this._nativeDiagnosticTimers.forEach(timer => clearTimeout(timer));
 		this._nativeDiagnosticTimers.clear();
 		this._ws?.close();
@@ -917,8 +943,6 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._tauriWatchUnlisten?.();
 		this._tauriWatchUnlisten = undefined;
 		this._tauriWatchListenerPromise = undefined;
-		this._wssReadyUnlisten?.();
-		this._wssReadyUnlisten = null;
 		clearTimeout(this._capabilityRetryTimer);
 		this._capabilityRetryTimer = undefined;
 		for (const [watcherId] of this._activeWatches) {
@@ -1456,6 +1480,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private _onHandshake(msg: HandshakeMessage): void {
+		clearTimeout(this._handshakeTimer);
 		this._handshakeSeen = true;
 		this._extensionCount = msg.extensionCount;
 		this._activatedCount = 0;
@@ -1464,7 +1489,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._capabilityRetryCount = 0;
 		clearTimeout(this._capabilityRetryTimer);
 		this._capabilityRetryTimer = undefined;
-		this.logService.info(`[ExtHost] Connected — ${msg.extensionCount} extensions`);
+		this.logService.info(`[ExtHost] handshake received extensions=${msg.extensionCount}; waiting for extension worker state`);
 
 		this._request('resetPanels', {}, { timeoutMs: 3000, allowBeforeHandshake: true }).catch(() => {});
 
@@ -1482,13 +1507,19 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private _syncExtensionState(): void {
+		const socket = this._ws;
+		const started = Date.now();
 		this._request<{
 			commands: string[];
 			webviewViewProviders: string[];
 			customEditorProviders: string[];
 		}>('getExtensionState', {}, { timeoutMs: 5000, allowBeforeHandshake: true }).then(
 			(state) => {
-				if (!state) { return; }
+				if (socket !== this._ws) { return; }
+				if (!state) {
+					this.logService.warn('[ExtHost] JS extension host did not confirm readiness: empty extension state');
+					return;
+				}
 				for (const cmd of state.commands) {
 					this._onCommandRegistered(cmd);
 				}
@@ -1496,12 +1527,16 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					this._onRegisterWebviewViewProvider(viewId);
 				}
 				const kiloCmds = state.commands.filter(c => c.startsWith('kilo-code'));
-				this.logService.info(`[ExtHost] Synced state: ${state.commands.length} commands (${kiloCmds.length} kilo), ${state.webviewViewProviders.length} webview views`);
+				this.logService.info(`[ExtHost] JS extension host ready commands=${state.commands.length} kilo_commands=${kiloCmds.length} webview_providers=${state.webviewViewProviders.length} elapsed_ms=${Date.now() - started}`);
 				if (kiloCmds.length > 0) {
 					this.logService.info(`[ExtHost] Kilo commands: ${kiloCmds.join(', ')}`);
 				}
 			},
-			() => {}
+			() => {
+				if (socket === this._ws) {
+					this.logService.warn(`[ExtHost] JS extension host did not confirm readiness: getExtensionState failed elapsed_ms=${Date.now() - started}`);
+				}
+			}
 		);
 	}
 

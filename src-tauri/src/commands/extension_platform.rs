@@ -747,10 +747,15 @@ pub async fn extension_platform_bootstrap(
         std::sync::Arc<crate::commands::extension_wasm::WasmExtensionRuntime>,
     >,
 ) -> Result<serde_json::Value, String> {
+    let started = std::time::Instant::now();
+    log::info!(target: "sidex_navigation", "[ExtPlatform] bootstrap received");
+    log::info!(target: "sidex_navigation", "[ExtPlatform] catalog scan started");
     let paths = extension_search_paths(&app);
     let manifests = scan_extensions(&app, &paths);
+    log::info!(target: "sidex_navigation", "[ExtPlatform] catalog scan complete locations={} extensions={} elapsed_ms={}", paths.len(), manifests.len(), started.elapsed().as_millis());
     let native_binary = resolve_native_tsrs(&app);
     let backend = selected_typescript_backend(&manifests, native_binary.as_deref());
+    log::info!(target: "sidex_navigation", "[ExtPlatform] Bun probe started");
     let node = match resolve_extension_runtime(&app) {
         Ok(node) => Some(node),
         Err(error) => { log::warn!("[SideX-JS] Extension runtime unavailable: {error}"); None }
@@ -759,6 +764,7 @@ pub async fn extension_platform_bootstrap(
         Ok(runtime) => Some(runtime),
         Err(error) => { log::warn!("[SideX-TS] JS runtime unavailable: {error}"); None }
     };
+    log::info!(target: "sidex_navigation", "[ExtPlatform] Bun probe complete host_available={} typescript_available={} elapsed_ms={}", node.is_some(), ts_runtime.is_some(), started.elapsed().as_millis());
     let bundled_tsserver = app.path().resolve(
         "extension-host/typescript/lib/tsserver.js", tauri::path::BaseDirectory::Resource,
     ).ok().filter(|p|p.is_file()).or_else(|| {
@@ -771,14 +777,16 @@ pub async fn extension_platform_bootstrap(
     });
     let node_path = ts_runtime.as_ref().map(|n|PathBuf::from(&n.path));
     let ts_kind = ts_runtime.as_ref().map(|n|n.kind).unwrap_or_default();
+    let typescript_runtime = ts_runtime.as_ref().map_or("unavailable", |runtime| runtime.kind.as_str());
     let tsserver_ready = node_path.is_some() && bundled_tsserver.is_some();
-    log::info!(target: "sidex_navigation", "[SideX-TS] bootstrap runtime={} tsserver_script_present={} component_manifest_present={} backend={backend}", ts_kind.as_str(), bundled_tsserver.is_some(), manifests.iter().any(|m| m.id == "sidex.typescript-language"));
+    log::info!(target: "sidex_navigation", "[SideX-TS] bootstrap runtime={typescript_runtime} tsserver_script_present={} component_manifest_present={} backend={backend}", bundled_tsserver.is_some(), manifests.iter().any(|m| m.id == "sidex.typescript-language"));
     wasm_runtime.configure_typescript(node_path, bundled_tsserver, backend, native_binary, ts_kind);
     // Do not suppress the Node TS extension until the native component truly
     // loaded. Only this component is awaited; other WASM loads stay deferred.
     let mut typescript_loaded = false;
     if backend != "tsserver" || tsserver_ready {
         if let Some(manifest) = manifests.iter().find(|m| m.id == "sidex.typescript-language" && m.kind == ExtensionKind::Wasm).cloned() {
+            log::info!(target: "sidex_navigation", "[ExtPlatform] TypeScript component load started");
             let runtime = wasm_runtime.inner().clone();
             match tauri::async_runtime::spawn_blocking(move ||runtime.load_extension(&manifest)).await {
                 Ok(Ok(())) => typescript_loaded = true,
@@ -786,17 +794,31 @@ pub async fn extension_platform_bootstrap(
             }
         }
     }
+    log::info!(target: "sidex_navigation", "[ExtPlatform] TypeScript setup complete component_loaded={typescript_loaded} tsserver_available={tsserver_ready} elapsed_ms={}", started.elapsed().as_millis());
     let descriptions = build_extension_descriptions_for_backend(&manifests, typescript_loaded);
     let init_data = build_init_data(&descriptions, &[]);
-    let init_data_json = serde_json::to_string(&init_data).map_err(|e| e.to_string())?;
+    let init_data_json = serde_json::to_string(&init_data).map_err(|e| {
+        log::warn!(target: "sidex_navigation", "[ExtPlatform] bootstrap failed: could not encode extension initialization data");
+        e.to_string()
+    })?;
     let search_paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
-    // WASM and native language services must not depend on a working Node host.
+    // WASM and native language services can still run without the JS host.
     let port = match node.as_ref() {
-        Some(_) => match supervisor.ensure_started(&app, &init_data_json, &search_paths) {
-            Ok(port) => Some(port),
-            Err(error) => { log::warn!("[platform] Node host unavailable; continuing with WASM: {error}"); None }
-        },
-        None => None,
+        Some(_) => {
+            log::info!(target: "sidex_navigation", "[ExtPlatform] JS host startup started");
+            match supervisor.ensure_started(&app, &init_data_json, &search_paths) {
+                Ok(port) => Some(port),
+                Err(error) => {
+                    log::warn!(target: "sidex_navigation", "[ExtPlatform] JS host startup failed; continuing with WASM");
+                    log::warn!("[platform] JS host unavailable; continuing with WASM: {error}");
+                    None
+                }
+            }
+        }
+        None => {
+            log::warn!(target: "sidex_navigation", "[ExtPlatform] JS host startup skipped: Bun unavailable");
+            None
+        }
     };
     log::info!(target: "sidex_navigation", "[SideX-TS] selected backend={backend} component_loaded={typescript_loaded} tsserver_ready={tsserver_ready} node_available={}",node.is_some());
     if !typescript_loaded {
@@ -810,20 +832,26 @@ pub async fn extension_platform_bootstrap(
         .cloned()
         .collect();
 
-    if !wasm_manifests.is_empty() {
+    let background_wasm = wasm_manifests.len();
+    if background_wasm > 0 {
         let runtime = wasm_runtime.inner().clone();
         let app_handle = app.clone();
-        let count = wasm_manifests.len();
-        log::info!("[platform] loading {count} WASM extensions in background");
+        log::info!(target: "sidex_navigation", "[ExtPlatform] WASM background load started extensions={background_wasm}");
         std::thread::spawn(move || {
             use tauri::Emitter;
+            let mut loaded = 0;
+            let mut failed = 0;
             for manifest in &wasm_manifests {
-                if let Err(e) = runtime.load_extension(manifest) {
-                    log::warn!("[platform] failed to load WASM ext {}: {e}", manifest.id);
+                match runtime.load_extension(manifest) {
+                    Ok(()) => loaded += 1,
+                    Err(error) => {
+                        failed += 1;
+                        log::warn!("[platform] failed to load WASM ext {}: {error}", manifest.id);
+                    }
                 }
             }
-            log::info!("[platform] {count} WASM extensions loaded, emitting ready event");
-            let _ = app_handle.emit("sidex-wasm-extensions-ready", count);
+            log::info!(target: "sidex_navigation", "[ExtPlatform] WASM background load complete loaded={loaded} failed={failed}");
+            let _ = app_handle.emit("sidex-wasm-extensions-ready", serde_json::json!({ "loaded": loaded, "failed": failed }));
         });
     }
 
@@ -845,10 +873,10 @@ pub async fn extension_platform_bootstrap(
         })
         .collect();
 
-    Ok(serde_json::json!({
+    let bootstrap = serde_json::json!({
         "transport": { "kind": if port.is_some() { "websocket" } else { "none" }, "endpoint": port.map(|port| format!("ws://127.0.0.1:{port}/")).unwrap_or_default() },
         "runtime": { "path": node.as_ref().map(|n| n.path.clone()).unwrap_or_default(), "version": node.as_ref().and_then(|n| n.version.clone()), "source": node.as_ref().map(|n| n.source).unwrap_or("unavailable"), "bundled": node.as_ref().is_some_and(|n| n.bundled), "engine": node.as_ref().map(|n| n.kind.as_str()).unwrap_or("unavailable") },
-        "typescriptRuntime": ts_runtime.as_ref().map(|n| n.kind.as_str()).unwrap_or("unavailable"),
+        "typescriptRuntime": typescript_runtime,
         "typescriptBackend": if typescript_loaded { if backend == "tsserver" { "tsserver" } else { "tsrs" } } else { "legacy" },
         "typescriptEngine": backend,
         "typescriptComponentLoaded": typescript_loaded,
@@ -862,7 +890,9 @@ pub async fn extension_platform_bootstrap(
         "sessionKind": "local",
         "extensions": summaries,
         "initDataJson": init_data_json,
-    }))
+    });
+    log::info!(target: "sidex_navigation", "[ExtPlatform] bootstrap complete js_listening={} typescript_component_loaded={typescript_loaded} background_wasm={background_wasm} elapsed_ms={}", port.is_some(), started.elapsed().as_millis());
+    Ok(bootstrap)
 }
 
 #[tauri::command]

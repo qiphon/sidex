@@ -111,6 +111,12 @@ for (const runtime of runtimes) for (const shutdownMode of ['graceful', 'forced'
         assert.equal((await receive(m=>m.type==='sidex:handshake','handshake')).extensionCount,entries.length);
       });
       await t.test('initialize request',async()=>assert.ok((await rpc('initialize',{workspaceFolders:[]})).result.capabilities.includes('commands')));
+      await t.test('extension worker acknowledges readiness with its actual state', async () => {
+        const reply = await rpc('getExtensionState');
+        assert.equal(reply.error, undefined);
+        assert.ok(Array.isArray(reply.result?.commands));
+        assert.ok(Array.isArray(reply.result?.webviewViewProviders));
+      });
       await t.test('ping',async()=>assert.equal((await rpc('ping')).type,'pong'));
       for(const kind of ['cjs','esm']){
         await t.test(`${kind} activation`,async()=>assert.ok(await receive(m=>m.type==='extensionActivated'&&m.extensionId===`fixture.${kind}`,`${kind} activated`)));
