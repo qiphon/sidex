@@ -55,6 +55,9 @@ impl StdioProcess {
         args: &[&str],
         root_uri: &str,
     ) -> Result<Self, String> {
+        let started = std::time::Instant::now();
+        let failure = crate::startup_log::StartupFailure::new("lsp-stdio", started);
+        log::info!(target: "sidex_navigation", "[Startup] service=lsp-stdio state=starting elapsed_ms=0");
         let mut command = Command::new(executable);
         command
             .args(args)
@@ -116,6 +119,8 @@ impl StdioProcess {
         }))?;
         client.capabilities = response.get("capabilities").cloned().unwrap_or_default();
         client.notify("initialized", json!({}))?;
+        log::info!(target: "sidex_navigation", "[Startup] service=lsp-stdio state=ready elapsed_ms={}", started.elapsed().as_millis());
+        failure.complete();
         Ok(client)
     }
 

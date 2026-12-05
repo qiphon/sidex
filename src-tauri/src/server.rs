@@ -308,6 +308,7 @@ fn pipe_logs(child: &mut Child) {
     };
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if crate::startup::forward_child_event(&line) { continue; }
             if looks_like_a_problem(&line) {
                 log::warn!("[sidex-server] {line}");
             } else {
@@ -360,6 +361,7 @@ fn spawn_and_confirm(
     server: &Arc<LocalServer>,
     generation: u64,
 ) -> Result<(), String> {
+    let startup = crate::startup::StartupScope::start("ai-server-health");
     let mut cmd = Command::new(bin);
     cmd.env("SIDEX_PORT", port.to_string())
         // No account, no tokens: the server only listens on loopback and
@@ -398,6 +400,7 @@ fn spawn_and_confirm(
         let _ = leftover.wait();
         return Err("superseded before startup finished".to_string());
     }
+    startup.ready();
     Ok(())
 }
 

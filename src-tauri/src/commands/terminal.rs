@@ -166,6 +166,7 @@ pub fn terminal_spawn(
         }
     }
 
+    let startup = crate::startup::StartupScope::start("terminal-process");
     let mut cmd = CommandBuilder::new(&shell_path);
 
     if let Some(ref shell_args) = args {
@@ -326,6 +327,7 @@ pub fn terminal_spawn(
         );
     });
 
+    startup.ready();
     Ok(id)
 }
 

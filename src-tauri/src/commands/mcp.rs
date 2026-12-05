@@ -105,6 +105,7 @@ struct McpConnection {
 
 impl McpConnection {
     async fn spawn(config: &McpServerConfig) -> Result<Self, String> {
+        let startup = crate::startup::StartupScope::start("mcp-connection");
         let mut cmd = Command::new(&config.command);
         cmd.args(&config.args)
             .envs(&config.env)
@@ -148,6 +149,7 @@ impl McpConnection {
 
         conn.initialize().await?;
         conn.discover_tools().await?;
+        startup.ready();
 
         Ok(conn)
     }

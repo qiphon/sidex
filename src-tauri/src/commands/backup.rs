@@ -39,8 +39,10 @@ pub fn initialize(app: &AppHandle, root: PathBuf) {
     let runtime = Arc::new(Mutex::new(BackupRuntime::new(root, Box::new(KeyringVault))));
     app.manage(runtime.clone());
     tauri::async_runtime::spawn(async move {
+        let startup = crate::startup::StartupScope::start("backup-scheduler");
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        startup.ready();
         loop {
             interval.tick().await;
             let runtime = runtime.clone();

@@ -26,6 +26,9 @@ pub struct TsrsSession {
 
 impl TsrsSession {
     pub fn start(binary: &str, root_uri: &str) -> Result<Self, String> {
+        let started = std::time::Instant::now();
+        let failure = crate::startup_log::StartupFailure::new("tsrs", started);
+        log::info!(target: "sidex_navigation", "[Startup] service=tsrs state=starting elapsed_ms=0");
         let client = StdioProcess::start("tsrs", binary, &["--lsp", "-stdio"], root_uri)?;
         if let Some(encoding) = client
             .capabilities()
@@ -36,6 +39,8 @@ impl TsrsSession {
                 return Err(format!("unsupported TSRS position encoding: {encoding}"));
             }
         }
+        log::info!(target: "sidex_navigation", "[Startup] service=tsrs state=ready elapsed_ms={}", started.elapsed().as_millis());
+        failure.complete();
         Ok(Self {
             client,
             documents: HashMap::new(),

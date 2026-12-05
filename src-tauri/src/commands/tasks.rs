@@ -71,6 +71,7 @@ pub fn task_spawn(
     env: Option<HashMap<String, String>>,
     shell: Option<bool>,
 ) -> Result<u32, String> {
+    let startup = crate::startup::StartupScope::start("task-process");
     // Auto-discovered package scripts execute the packaged Bun even on a
     // machine with no JavaScript runtime installed on PATH.
     let is_bun = command == "bun";
@@ -246,6 +247,7 @@ pub fn task_spawn(
         });
     }
 
+    startup.ready();
     Ok(id)
 }
 

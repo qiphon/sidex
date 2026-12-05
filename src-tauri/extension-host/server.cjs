@@ -695,6 +695,8 @@ function log(msg) {
 }
 
 async function main() {
+  const started = Date.now();
+  log('[Startup] service=extension-websocket state=starting elapsed_ms=0');
   const port = await findFreePort();
 
   const server = http.createServer((_req, res) => {
@@ -715,6 +717,7 @@ async function main() {
   });
 
   server.listen(port, '127.0.0.1', () => {
+    log(`[Startup] service=extension-websocket state=ready elapsed_ms=${Math.max(0, Date.now() - started)}`);
     process.stdout.write(JSON.stringify({ port }) + '\n');
     log(`listening on 127.0.0.1:${port} (session=${process.env.SIDEX_SESSION_ID || 'unknown'})`);
   });
@@ -736,6 +739,7 @@ async function main() {
 }
 
 main().catch((err) => {
+  log('[Startup] service=extension-websocket state=failed elapsed_ms=0');
   process.stderr.write(`[ext-host] fatal: ${err.stack || err}\n`);
   process.exit(1);
 });

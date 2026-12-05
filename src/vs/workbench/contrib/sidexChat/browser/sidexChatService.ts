@@ -2,6 +2,7 @@
  *  Sidex Chat Service — WebSocket client for sidex-server with full workspace context
  *--------------------------------------------------------------------------------------------*/
 
+import { startupSpan } from '../../../../../startup-log.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
@@ -475,13 +476,15 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			return;
 		}
 
+		const trace = startupSpan('ai-chat-client');
 		try {
 			const url = this._buildStreamUrl();
 			const socket = new WebSocket(url);
 			this._ws = socket;
 
 			this._ws.onopen = () => {
-				if (this._ws !== socket) { return; }
+				if (this._ws !== socket) { trace.failed(); return; }
+				trace.ready();
 				this._reconnectAttempts = 0;
 				this._setConnectionState('connected');
 				this._fetchServerInfo();
@@ -507,6 +510,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			};
 
 			this._ws.onclose = (event) => {
+				trace.failed();
 				if (this._ws !== socket) { return; }
 				console.warn('[sidex-ws] CLOSED code:', event.code, 'reason:', event.reason, 'wasClean:', event.wasClean);
 				this._ws = null;
@@ -518,11 +522,13 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			};
 
 			this._ws.onerror = (ev) => {
+				trace.failed();
 				if (this._ws !== socket) { return; }
 				console.error('[sidex-ws] ERROR:', ev);
 				this._ws?.close();
 			};
 		} catch (e) {
+			trace.failed();
 			console.error('[sidex-ws] Exception creating WebSocket:', e);
 			this._setConnectionState('disconnected');
 			this._scheduleReconnect();

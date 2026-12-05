@@ -496,6 +496,7 @@ pub async fn dap_start_adapter(
     type_name: String,
     config: sidex_dap::LaunchConfig,
 ) -> Result<DapStartResult, String> {
+    let startup = crate::startup::StartupScope::start("dap-session");
     let registry = sidex_dap::DebugAdapterRegistry::with_builtins();
     let command_line = registry
         .command_line(&type_name)
@@ -527,6 +528,7 @@ pub async fn dap_start_adapter(
 
     let capabilities = client.capabilities().await;
     state.clients.lock().await.insert(id, Arc::new(client));
+    startup.ready();
 
     Ok(DapStartResult {
         adapter_id: id,

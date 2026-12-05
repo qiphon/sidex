@@ -23,6 +23,14 @@ import (
 	"github.com/sidex-ai/sidex-server/internal/usage"
 )
 
+func startup(service string) func(string) {
+	started := time.Now()
+	log.Printf("[Startup] service=%s state=starting elapsed_ms=0", service)
+	return func(state string) {
+		log.Printf("[Startup] service=%s state=%s elapsed_ms=%d", service, state, time.Since(started).Milliseconds())
+	}
+}
+
 func main() {
 	port := os.Getenv("SIDEX_PORT")
 	if port == "" {
@@ -30,23 +38,31 @@ func main() {
 	}
 
 	// Initialize ~/.sidex/ directory structure
+	dirs := startup("ai-directories")
 	if err := paths.EnsureGlobalDirs(); err != nil {
+		dirs("failed")
 		log.Fatalf("failed to create sidex home dirs: %v", err)
 	}
+	dirs("ready")
 
 	// Begin background model pricing/metadata refresh from OpenRouter
+	pricing := startup("ai-pricing-scheduler")
 	cost.Start()
+	pricing("ready")
 
 	// Open state database at ~/.sidex/state.db (not in the user's repo)
 	storeDBPath := paths.StateDB()
 	// The state database allows a single writer. A previous instance that is
 	// still shutting down — or one orphaned by a crash — will hold the lock
 	// briefly, so retry before giving up rather than failing the launch.
+	state := startup("ai-state-store")
 	store, err := openStateStore(storeDBPath)
 	if err != nil {
+		state("failed")
 		log.Fatalf("failed to open memory store at %s: %v", storeDBPath, err)
 	}
 	defer store.Close()
+	state("ready")
 	log.Printf("State store: %s", storeDBPath)
 
 	dataDir := paths.ExpandUser(os.Getenv("SIDEX_DATA_DIR"))
@@ -59,30 +75,39 @@ func main() {
 
 	var usageSvc *usage.Service
 	usageDBPath := filepath.Join(dataDir, "usage.db")
+	usageTrace := startup("ai-usage")
 	usageSvc, err = usage.NewService(usageDBPath)
 	if err != nil {
+		usageTrace("failed")
 		log.Printf("warning: failed to initialize usage service: %v (continuing without usage tracking)", err)
 	} else {
 		defer usageSvc.Close()
 		if migrateErr := api.MigrateAPIKeys(usageSvc.DB()); migrateErr != nil {
+			usageTrace("failed")
 			log.Printf("warning: failed to migrate api_keys table: %v", migrateErr)
+		} else {
+			usageTrace("ready")
 		}
 	}
 
 	// Initialize Postgres connection for usage events and user data
 	if dbURL := os.Getenv("SIDEX_DATABASE_URL"); dbURL != "" {
+		postgres := startup("ai-postgres")
 		pgDB, pgErr := sql.Open("postgres", dbURL)
 		if pgErr != nil {
-			log.Printf("warning: failed to connect to Postgres: %v (usage events will not be recorded)", pgErr)
+			postgres("failed")
+			log.Print("warning: failed to connect to Postgres (usage events will not be recorded)")
 		} else {
 			if pingErr := pgDB.Ping(); pingErr != nil {
-				log.Printf("warning: Postgres ping failed: %v (usage events will not be recorded)", pingErr)
+				postgres("failed")
+				log.Print("warning: Postgres ping failed (usage events will not be recorded)")
 				pgDB.Close()
 			} else {
 				pgDB.SetMaxOpenConns(10)
 				pgDB.SetMaxIdleConns(5)
 				usage.InitPostgres(pgDB)
 				defer pgDB.Close()
+				postgres("ready")
 				log.Printf("Postgres connected for usage/billing data")
 			}
 		}
@@ -90,11 +115,16 @@ func main() {
 		log.Printf("SIDEX_DATABASE_URL not set — usage events will not be recorded to Postgres")
 	}
 
+	sessions := startup("ai-sessions")
 	sm := session.NewManager(store)
+	sessions("ready")
 
 	// Index service for codebase search
+	indexTrace := startup("ai-index")
 	indexSvc := index.NewIndexService(os.Getenv("TURBOPUFFER_API_KEY"))
+	indexTrace("ready")
 
+	apiTrace := startup("ai-api")
 	handler := api.NewHandler(sm, store, usageSvc, indexSvc)
 	defer handler.Close()
 	indexHandler := api.NewIndexHandler(indexSvc)
@@ -165,11 +195,21 @@ func main() {
 	// Codebase indexing & search
 	indexHandler.RegisterRoutes(protected)
 
+	apiTrace("ready")
 	listenAddr := bindAddr + ":" + port
 
 	log.Printf("Sidex home: %s", paths.SidexHome())
+	started := time.Now()
+	log.Print("[Startup] service=http state=starting elapsed_ms=0")
+	listener, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		log.Printf("[Startup] service=http state=failed elapsed_ms=%d", time.Since(started).Milliseconds())
+		log.Fatal(err)
+	}
+	defer listener.Close()
+	log.Printf("[Startup] service=http state=ready elapsed_ms=%d", time.Since(started).Milliseconds())
 	log.Printf("Sidex server listening on %s", listenAddr)
-	if err := http.ListenAndServe(listenAddr, cors(r)); err != nil {
+	if err := http.Serve(listener, cors(r)); err != nil {
 		log.Fatal(err)
 	}
 }

@@ -1,3 +1,4 @@
+import { startupSpan } from '../../../../../startup-log.js';
 import { Sequencer } from '../../../../base/common/async.js';
 import { Disposable, IDisposable } from '../../../../base/common/lifecycle.js';
 import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
@@ -1507,6 +1508,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private _syncExtensionState(): void {
+		const trace = startupSpan('extension-client');
 		const socket = this._ws;
 		const started = Date.now();
 		this._request<{
@@ -1515,8 +1517,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			customEditorProviders: string[];
 		}>('getExtensionState', {}, { timeoutMs: 5000, allowBeforeHandshake: true }).then(
 			(state) => {
-				if (socket !== this._ws) { return; }
+				if (socket !== this._ws) { trace.failed(); return; }
 				if (!state) {
+					trace.failed();
 					this.logService.warn('[ExtHost] JS extension host did not confirm readiness: empty extension state');
 					return;
 				}
@@ -1527,12 +1530,14 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					this._onRegisterWebviewViewProvider(viewId);
 				}
 				const kiloCmds = state.commands.filter(c => c.startsWith('kilo-code'));
+				trace.ready();
 				this.logService.info(`[ExtHost] JS extension host ready commands=${state.commands.length} kilo_commands=${kiloCmds.length} webview_providers=${state.webviewViewProviders.length} elapsed_ms=${Date.now() - started}`);
 				if (kiloCmds.length > 0) {
 					this.logService.info(`[ExtHost] Kilo commands: ${kiloCmds.join(', ')}`);
 				}
 			},
 			() => {
+				trace.failed();
 				if (socket === this._ws) {
 					this.logService.warn(`[ExtHost] JS extension host did not confirm readiness: getExtensionState failed elapsed_ms=${Date.now() - started}`);
 				}
@@ -1546,13 +1551,15 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	private async _queryProvidersOnce(): Promise<void> {
 		if (!this._connected || !this._handshakeSeen) { return; }
+		const trace = startupSpan('extension-providers');
 		const socket = this._ws;
 		const started = Date.now();
 		try {
 			const caps = await this._request<ProviderCapabilities>('getProviderCapabilities');
-			if (socket !== this._ws || !this._handshakeSeen) { return; }
+			if (socket !== this._ws || !this._handshakeSeen) { trace.failed(); return; }
 			this.logService.info(`[SideX-JS] provider capabilities kinds=${Object.keys(caps ?? {}).length} elapsed_ms=${Date.now() - started}`);
 			if (!caps || Object.keys(caps).length === 0) {
+				trace.failed();
 				if (!this._capabilitiesQueried && this._connected && this._capabilityRetryCount < 5) {
 					this._capabilityRetryCount++;
 					clearTimeout(this._capabilityRetryTimer);
@@ -1570,7 +1577,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			clearTimeout(this._capabilityRetryTimer);
 			this._capabilityRetryTimer = undefined;
 			this._registerProviders(caps);
+			trace.ready();
 		} catch (e) {
+			trace.failed();
 			this.logService.warn(`[ExtHost] Could not get provider capabilities elapsed_ms=${Date.now() - started}:`, e);
 			if (socket === this._ws && this._connected && this._handshakeSeen && !this._capabilityRetryTimer && this._capabilityRetryCount < 5) {
 				this._capabilityRetryCount++;

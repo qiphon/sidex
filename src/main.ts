@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { loadNlsMessages } from './nls-loader.js';
+import { startupSpan } from './startup-log.js';
 import { URI, UriComponents } from './vs/base/common/uri.js';
 import { Event, Emitter } from './vs/base/common/event.js';
 import type { IURLCallbackProvider } from './vs/workbench/services/url/browser/urlService.js';
@@ -72,9 +73,13 @@ function navigateToWorkspace(workspaceUri: string) {
 type CliLaunch = { path: string; isDirectory: boolean; line: number | null; column: number | null; add: boolean };
 
 async function boot() {
+	const bootTrace = startupSpan('frontend-boot');
+	try {
 	// Load locale translations before any VS Code module imports
-	await loadNlsMessages();
+	const nlsTrace = startupSpan('nls');
+	await loadNlsMessages().then(() => nlsTrace.ready(), error => { nlsTrace.failed(); throw error; });
 
+	const modulesTrace = startupSpan('workbench-modules');
 	await Promise.all([
 		import('./vs/workbench/browser/actions/shellCommand.contribution.js'),
 		import('./vs/workbench/workbench.common.main.js').catch(e => {
@@ -93,10 +98,12 @@ async function boot() {
 			console.error('[SideX] Barrel "web-services" failed:', e);
 			throw e;
 		})
-	]);
+	]).then(() => modulesTrace.ready(), error => { modulesTrace.failed(); throw error; });
 
 	// SideX Rust bridge initialization — make services available before workbench creation
 	if ((globalThis as any).__SIDEX_TAURI__) {
+		const bridgeTrace = startupSpan('rust-bridge');
+		try {
 		const {
 			SideXEditorBridge,
 			SideXSyntaxService,
@@ -122,6 +129,8 @@ async function boot() {
 		};
 
 		console.log('[SideX] Rust bridge services initialized');
+		bridgeTrace.ready();
+		} catch (error) { bridgeTrace.failed(); throw error; }
 	}
 
 	const { create, commands } = await import('./vs/workbench/browser/web.factory.js');
@@ -354,6 +363,8 @@ async function boot() {
 		'workspace:',
 		workspace
 	);
+	bootTrace.ready();
+	} catch (error) { bootTrace.failed(); throw error; }
 }
 
 function setupTauriFolderDrop() {

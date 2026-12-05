@@ -5041,6 +5041,8 @@ require('./bun-vscode-shim.cjs').initializeBunVscodeShim(process.env.SIDEX_BUN_S
 
 
 if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
+  const startupStarted = Date.now();
+  log('[Startup] service=extension-worker state=starting elapsed_ms=0');
   const host = hostInstance;
   // The supervisor's stderr pipe can disappear before orphan cleanup runs.
   process.stderr.on('error', () => {});
@@ -5200,6 +5202,7 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
   process.once('SIGTERM', () => shutdown('SIGTERM'));
 
   process.send({ type: 'VSCODE_EXTHOST_IPC_READY' });
+  log(`[Startup] service=extension-worker state=ready elapsed_ms=${Math.max(0, Date.now() - startupStarted)}`);
   log('extension host process running in IPC mode');
 } else {
   module.exports = hostInstance;

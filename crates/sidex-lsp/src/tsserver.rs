@@ -186,6 +186,8 @@ pub struct TsServerProcess {
     reader: mpsc::Receiver<Result<Value, String>>,
     expected: Arc<AtomicU32>,
     seq: u32,
+    started: Instant,
+    ready: bool,
 }
 impl TsServerProcess {
     pub fn start(bun: &Path, script: &Path) -> Result<Self, String> {
@@ -193,6 +195,9 @@ impl TsServerProcess {
     }
 
     pub fn start_with_runtime(runtime: &Path, script: &Path, kind: crate::js_runtime::JsRuntimeKind) -> Result<Self, String> {
+        let started = std::time::Instant::now();
+        let failure = crate::startup_log::StartupFailure::new("tsserver", started);
+        log::info!(target: "sidex_navigation", "[Startup] service=tsserver state=starting elapsed_ms=0");
         if crate::js_runtime::probe_runtime(runtime, kind).is_none() {
             return Err(format!("Bun runtime unavailable or invalid: {}", runtime.display()));
         }
@@ -237,12 +242,16 @@ impl TsServerProcess {
                 }
             }
         });
+        log::info!(target: "sidex_navigation", "[Startup] service=tsserver state=spawned elapsed_ms={}", started.elapsed().as_millis());
+        failure.complete();
         Ok(Self {
             child,
             stdin,
             reader,
             expected,
             seq: 0,
+            started,
+            ready: false,
         })
     }
     fn next(&mut self) -> Result<u32, String> {
@@ -294,6 +303,10 @@ impl TsServerProcess {
             }
         })();
         self.expected.store(0, Ordering::Release);
+        if !self.ready && result.is_ok() {
+            self.ready = true;
+            log::info!(target: "sidex_navigation", "[Startup] service=tsserver state=ready elapsed_ms={}", self.started.elapsed().as_millis());
+        }
         result
     }
 }

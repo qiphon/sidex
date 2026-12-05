@@ -2,6 +2,7 @@ mod app_dirs;
 pub mod cli;
 mod commands;
 mod server;
+mod startup;
 
 use commands::auth::AuthState;
 use commands::db_state::SidexDbState;
@@ -437,6 +438,7 @@ fn fix_macos_path() {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 #[allow(clippy::too_many_lines)]
 pub fn run() {
+    let application_startup = startup::StartupScope::start("desktop-app");
     // Inherit the user's login-shell PATH before anything (terminals, git,
     // LSP servers, extension hosts) is spawned.
     #[cfg(target_os = "macos")]
@@ -456,33 +458,31 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_deep_link::init())
-        .manage(AuthState::new())
-        .manage(UpdateManagerState::new())
-        .manage(Arc::new(commands::extensions::MarketplaceClientState::new()))
-        .manage(Arc::new(TerminalStore::new()))
-        .manage(Arc::new(DebugAdapterStore::new()))
-        .manage(Arc::new(DapClientStore::new()))
-        .manage(Arc::new(Mutex::new(sidex_dap::DebugAdapterRegistry::with_builtins())))
-        .manage(Arc::new(LspState::new()))
-        .manage(Arc::new(TaskProcessStore::new()))
-        .manage(Arc::new(OrchestrationStore::new()))
-        .manage(Arc::new(WatchStore::new()))
-        .manage(commands::browser::BrowserState::new())
-        .manage(commands::mcp::McpState::new())
-        .manage(commands::hooks::HooksState::default_global())
-        .manage(commands::next_gen_tools::CheckpointStore::new())
-        .manage(Arc::new(IndexStore::new(false)))
-        .manage(commands::content_tracing::TraceStore::new())
-        .manage(ExtensionPlatformSupervisor::new())
-        .manage(ExtensionDiagnosticsStore::new())
-        .manage(Arc::new(SettingsStore::new()))
-        .manage(Arc::new(sidex_extension_api::CommandRegistry::new()))
-        .manage(Arc::new(RemoteManagerStore::new()))
-        .manage(Arc::new(
-            WasmExtensionRuntime::new().expect("failed to initialize WASM runtime"),
-        ))
-        .manage(Arc::new(commands::textmate::TextMateStore::new()))
-        .manage(Arc::new(LoggerStore::new()))
+        .manage(startup::managed("auth", AuthState::new))
+        .manage(startup::managed("updater-state", UpdateManagerState::new))
+        .manage(startup::managed("marketplace", || Arc::new(commands::extensions::MarketplaceClientState::new())))
+        .manage(startup::managed("terminal", || Arc::new(TerminalStore::new())))
+        .manage(startup::managed("debug-adapters", || Arc::new(DebugAdapterStore::new())))
+        .manage(startup::managed("dap-client", || Arc::new(DapClientStore::new())))
+        .manage(startup::managed("debug-registry", || Arc::new(Mutex::new(sidex_dap::DebugAdapterRegistry::with_builtins()))))
+        .manage(startup::managed("lsp", || Arc::new(LspState::new())))
+        .manage(startup::managed("tasks", || Arc::new(TaskProcessStore::new())))
+        .manage(startup::managed("orchestration", || Arc::new(OrchestrationStore::new())))
+        .manage(startup::managed("file-watcher", || Arc::new(WatchStore::new())))
+        .manage(startup::managed("browser", commands::browser::BrowserState::new))
+        .manage(startup::managed("mcp", commands::mcp::McpState::new))
+        .manage(startup::managed("hooks", commands::hooks::HooksState::default_global))
+        .manage(startup::managed("checkpoints", commands::next_gen_tools::CheckpointStore::new))
+        .manage(startup::managed("workspace-index", || Arc::new(IndexStore::new(false))))
+        .manage(startup::managed("content-tracing", commands::content_tracing::TraceStore::new))
+        .manage(startup::managed("extension-supervisor", ExtensionPlatformSupervisor::new))
+        .manage(startup::managed("extension-diagnostics", ExtensionDiagnosticsStore::new))
+        .manage(startup::managed("settings-state", || Arc::new(SettingsStore::new())))
+        .manage(startup::managed("command-registry", || Arc::new(sidex_extension_api::CommandRegistry::new())))
+        .manage(startup::managed("remote-manager", || Arc::new(RemoteManagerStore::new())))
+        .manage(startup::managed("wasm-runtime", || Arc::new(WasmExtensionRuntime::new().expect("failed to initialize WASM runtime"))))
+        .manage(startup::managed("textmate", || Arc::new(commands::textmate::TextMateStore::new())))
+        .manage(startup::managed("logger-store", || Arc::new(LoggerStore::new())))
         .register_asynchronous_uri_scheme_protocol("sidex-asset", |_ctx, request, responder| {
             std::thread::spawn(move || {
                 let raw_path = request.uri().path();
@@ -567,11 +567,29 @@ pub fn run() {
                 );
             });
         })
-        .setup(|app| {
-            cli::initialize(app.handle().clone());
+        .setup(move |app| {
+            let logging = startup::StartupScope::start("logging");
+            if cfg!(debug_assertions) {
+                app.handle().plugin(tauri_plugin_log::Builder::default().level(log::LevelFilter::Info).build())?;
+            } else {
+                app.handle().plugin(
+                    tauri_plugin_log::Builder::default()
+                        .level(log::LevelFilter::Info)
+                        .filter(|metadata| metadata.target() == "sidex_navigation")
+                        .targets([tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
+                            file_name: Some("sidex-navigation".into()),
+                        })])
+                        .build(),
+                )?;
+            }
+            startup::enable_logging();
+            logging.ready();
+            startup::managed("cli", || cli::initialize(app.handle().clone()));
+            let directories = startup::StartupScope::start("app-data");
             let app_data = crate::app_dirs::resolve_and_migrate();
-            std::fs::create_dir_all(&app_data).ok();
-            commands::backup::initialize(app.handle(), app_data.clone());
+            if std::fs::create_dir_all(&app_data).is_ok() { directories.ready(); } else { directories.failed(); }
+            startup::managed("backup", || commands::backup::initialize(app.handle(), app_data.clone()));
+            let storage = startup::StartupScope::start("storage-db");
             let db_path = app_data.join("sidex_storage.db");
             // Non-UTF-8 app-data paths and a corrupt/locked DB must not hard-
             // crash the app with no message — recreate the DB once, then fail
@@ -586,8 +604,9 @@ pub fn run() {
                         .map_err(|e| format!("failed to initialize storage database: {e}"))?
                 }
             };
+            storage.ready();
 
-            restore_and_show(app, &db);
+            startup::managed("window-restore", || restore_and_show(app, &db));
 
             // Debug-only: SIDEX_DEVTOOLS=1 auto-opens devtools to capture boot errors
             #[cfg(debug_assertions)]
@@ -602,6 +621,7 @@ pub fn run() {
             // Full extension-API dispatcher (ext_api_call), sharing the
             // already-managed CommandRegistry.
             {
+                let extension_api = startup::StartupScope::start("extension-api");
                 use sidex_extension_api as ext;
                 let registry = app
                     .state::<Arc<ext::CommandRegistry>>()
@@ -618,21 +638,20 @@ pub fn run() {
                     Arc::new(ext::TestApi::new()),
                     Arc::new(ext::EnvApi::new()),
                 )));
+                extension_api.ready();
             }
 
             {
+                let settings = startup::StartupScope::start("settings");
                 let settings_store = app.state::<Arc<SettingsStore>>();
                 let user_settings_path = app_data.join("UserData").join("User").join("settings.json");
                 // Always record the path so user-scope updates persist to
                 // disk, even on first launch when the file doesn't exist yet.
                 settings_store.set_user_path(&user_settings_path);
-                if user_settings_path.exists() {
-                    if let Err(e) = settings_store.load_user(&user_settings_path) {
-                        log::warn!("failed to pre-load user settings: {e}");
-                    }
-                }
+                if !user_settings_path.exists() || settings_store.load_user(&user_settings_path).is_ok() { settings.ready(); } else { settings.failed(); }
             }
 
+            let state_db = startup::StartupScope::start("state-db");
             let sidex_db_path = app_data.join("sidex_state.db");
             // Same graceful-recreate policy as the storage DB above.
             let sidex_db = match sidex_db::Database::open(&sidex_db_path) {
@@ -645,16 +664,14 @@ pub fn run() {
                 }
             };
             app.manage(Arc::new(SidexDbState::new(sidex_db)));
+            state_db.ready();
 
-            if let Err(err) = commands::updater::initialize(app.handle()) {
-                log::warn!("update manager disabled: {err}");
-            }
-            if let Err(err) = commands::profiles::initialize(app.handle()) {
-                log::warn!("profile storage disabled: {err}");
-            }
-            if let Err(err) = commands::secrets::initialize(app.handle()) {
-                log::warn!("secret storage disabled: {err}");
-            }
+            let updater = startup::StartupScope::start("updater");
+            if commands::updater::initialize(app.handle()).is_ok() { updater.ready(); } else { updater.failed(); }
+            let profiles = startup::StartupScope::start("profiles");
+            if commands::profiles::initialize(app.handle()).is_ok() { profiles.ready(); } else { profiles.failed(); }
+            let secrets = startup::StartupScope::start("secrets");
+            if commands::secrets::initialize(app.handle()).is_ok() { secrets.ready(); } else { secrets.failed(); }
 
             #[cfg(target_os = "macos")]
             {
@@ -662,23 +679,6 @@ pub fn run() {
                 app.set_menu(menu)?;
             }
 
-            if cfg!(debug_assertions) {
-                app.handle().plugin(
-                    tauri_plugin_log::Builder::default()
-                        .level(log::LevelFilter::Info)
-                        .build(),
-                )?;
-            } else {
-                app.handle().plugin(
-                    tauri_plugin_log::Builder::default()
-                        .level(log::LevelFilter::Info)
-                        .filter(|metadata| metadata.target() == "sidex_navigation")
-                        .targets([tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
-                            file_name: Some("sidex-navigation".into()),
-                        })])
-                        .build(),
-                )?;
-            }
 
             #[allow(unexpected_cfgs)]
             {
@@ -691,10 +691,11 @@ pub fn run() {
             // Set up deep link handler for OAuth callbacks (sidex://)
             // Get AppHandle for use in the closure (AppHandle is Clone + Send)
             let app_handle = app.handle().clone();
+            let deep_link = startup::StartupScope::start("deep-link");
             let _listener_id = app.deep_link().on_open_url(move |event| {
                 let urls = event.urls();
                 for uri in urls {
-                    log::info!("[deep-link] received URI: {}", uri.as_str());
+                    log::info!("[deep-link] received URI");
                     let uri_str = uri.as_str().to_owned();
                     let app_handle = app_handle.clone();
                     // Use spawn to move the non-Send closure to the main thread
@@ -709,11 +710,13 @@ pub fn run() {
                 }
             });
             log::info!("[deep-link] handler registered with listener id: {}", _listener_id);
+            deep_link.ready();
 
             // Start the local agent server. Failure is non-fatal —
             // the editor works without it, the chat panel just shows
             // as disconnected.
-            server::initialize(app.handle());
+            startup::managed("ai-server-supervisor", || server::initialize(app.handle()));
+            application_startup.ready();
             Ok(())
         })
         .on_menu_event(|app, event| {
@@ -932,6 +935,7 @@ pub fn run() {
             commands::textmate_tokenize_document,
             commands::textmate_release_stack,
             commands::log_create_logger,
+            commands::startup_report,
             commands::log_write,
             commands::log_set_level,
             commands::log_flush,

@@ -4,6 +4,18 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+/// Only accept fixed lifecycle metadata; never forward arbitrary webview logs,
+/// document contents, credentials or error payloads to the persistent log.
+#[tauri::command]
+pub fn startup_report(service: String, state: String, elapsed_ms: u64) -> Result<(), String> {
+    const SERVICES: &[&str] = &["frontend-boot", "nls", "workbench-modules", "rust-bridge", "workbench-services", "workbench", "extension-client", "extension-providers", "ai-chat-client"];
+    if !SERVICES.contains(&service.as_str()) || !matches!(state.as_str(), "starting" | "ready" | "failed") || elapsed_ms > 86_400_000 {
+        return Err("invalid startup event".into());
+    }
+    crate::startup::frontend_event(&service, &state, elapsed_ms);
+    Ok(())
+}
+
 const DEFAULT_MAX_LOG_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
 const DEFAULT_MAX_LOG_FILES: usize = 5;
 

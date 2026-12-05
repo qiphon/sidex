@@ -59,6 +59,7 @@ struct LspServerProcess {
 
 impl LspServerProcess {
     fn spawn(name: &str, cmd: &str, args: &[&str], root_uri: &str) -> Option<Self> {
+        let startup = crate::startup::StartupScope::start("wasm-lsp");
         let mut command = Command::new(cmd);
         command
             .args(args)
@@ -98,6 +99,7 @@ impl LspServerProcess {
 
         proc.send_notification("initialized", "{}");
         proc.initialized = true;
+        startup.ready();
 
         Some(proc)
     }
@@ -2023,6 +2025,7 @@ impl WasmExtensionRuntime {
     }
 
     pub fn load_extension(&self, manifest: &ExtensionManifest) -> Result<(), String> {
+        let startup = crate::startup::StartupScope::start("wasm-component");
         let _maintenance = self.maintenance.lock().map_err(|e| e.to_string())?;
         let wasm_file = manifest
             .wasm_binary
@@ -2095,6 +2098,7 @@ impl WasmExtensionRuntime {
             })),
         );
 
+        startup.ready();
         Ok(())
     }
 

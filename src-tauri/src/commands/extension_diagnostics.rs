@@ -433,6 +433,7 @@ pub async fn extension_mark_startup_complete(
         .session_start
         .map_or(0, |s| s.elapsed().as_millis() as u64);
     guard.startup_time_ms = Some(ms);
+    crate::startup::frontend_event("extension-session", "ready", ms);
     Ok(ms)
 }
 
@@ -445,6 +446,7 @@ pub async fn extension_register_session(
     let mut guard = state.inner.lock().map_err(|e| e.to_string())?;
     guard.extensions.clear();
     guard.session_start = Some(Instant::now());
+    crate::startup::frontend_event("extension-session", "starting", 0);
     guard.startup_complete = false;
     guard.startup_time_ms = None;
     for id in extension_ids {

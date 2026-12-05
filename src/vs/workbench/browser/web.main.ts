@@ -150,8 +150,12 @@ export class BrowserMain extends Disposable {
 	}
 
 	async open(): Promise<IWorkbench> {
+		const { startupSpan } = await import('../../../startup-log.js');
+		const workbenchTrace = startupSpan('workbench');
+		const servicesTrace = startupSpan('workbench-services');
+		try {
 		// Init services and wait for DOM to be ready in parallel
-		const [services] = await Promise.all([this.initServices(), domContentLoaded(getWindow(this.domElement))]);
+		const [services] = await Promise.all([this.initServices().then(value => { servicesTrace.ready(); return value; }, error => { servicesTrace.failed(); throw error; }), domContentLoaded(getWindow(this.domElement))]);
 
 		// Create Workbench
 		const workbench = this.createWorkbench(this.domElement, services.serviceCollection, services.logService);
@@ -169,7 +173,7 @@ export class BrowserMain extends Disposable {
 		services.logService.trace('workbench#open with configuration', safeStringify(this.configuration));
 
 		// Return API Facade
-		return instantiationService.invokeFunction(accessor => {
+		const facade = instantiationService.invokeFunction(accessor => {
 			const commandService = accessor.get(ICommandService);
 
 			// Expose command service for native menu integration
@@ -341,6 +345,9 @@ export class BrowserMain extends Disposable {
 				shutdown: () => lifecycleService.shutdown()
 			} satisfies IWorkbench;
 		});
+		workbenchTrace.ready();
+		return facade;
+		} catch (error) { servicesTrace.failed(); workbenchTrace.failed(); throw error; }
 	}
 
 	protected createWorkbench(
