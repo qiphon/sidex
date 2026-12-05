@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as nls from '../../../../nls.js';
+import { startupSpan } from '../../../../../startup-log.js';
 import * as types from '../../../../base/common/types.js';
 import { IExtensionService } from '../../extensions/common/extensions.js';
 import {
@@ -236,6 +237,7 @@ export class WorkbenchThemeService extends Disposable implements IWorkbenchTheme
 		// themes are loaded asynchronously, we need to initialize
 		// a color theme document with good defaults until the theme is loaded
 		let themeData: ColorThemeData | undefined = ColorThemeData.fromStorageData(this.storageService);
+		this.logService.info(`[SideX-TextMate] startup theme cache=${themeData ? 'hit' : 'miss'}`);
 		const colorThemeSetting = this.settings.colorTheme;
 		if (themeData && colorThemeSetting !== themeData.settingsId) {
 			themeData = undefined;
@@ -273,12 +275,14 @@ export class WorkbenchThemeService extends Disposable implements IWorkbenchTheme
 			this.applyAndSetProductIconTheme(productIconData, true);
 		}
 
-		extensionService.whenInstalledExtensionsRegistered().then(_ => {
+		const restoreTrace = startupSpan('highlight-theme-restore');
+		extensionService.whenInstalledExtensionsRegistered().then(async _ => {
 			this.installConfigurationListener();
 			this.installPreferredSchemeListener();
 			this.installRegistryListeners();
-			this.initialize().catch(errors.onUnexpectedError);
-		});
+			const [theme] = await this.initialize();
+			if (theme) { restoreTrace.ready(); } else { restoreTrace.failed(); }
+		}).catch(error => { restoreTrace.failed(); errors.onUnexpectedError(error); });
 
 		const codiconStyleSheet = createStyleSheet();
 		codiconStyleSheet.id = 'codiconStyles';
@@ -317,7 +321,14 @@ export class WorkbenchThemeService extends Disposable implements IWorkbenchTheme
 						: ThemeSettingDefaults.COLOR_THEME_DARK;
 				theme = this.colorThemeRegistry.findThemeBySettingsId(this.settings.colorTheme, fallbackTheme);
 			}
-			return this.setColorTheme(theme && theme.id, undefined);
+			const selected = this.settings.colorTheme;
+			const applied = await this.setColorTheme(theme && theme.id, undefined);
+			if (!applied && theme && selected === this.settings.colorTheme) {
+				// A slow mobile connection can abort the first theme resource read.
+				// Retry once without changing settings or overriding a user theme switch.
+				return this.setColorTheme(theme.id, undefined);
+			}
+			return applied;
 		};
 
 		const initializeFileIconTheme = async () => {
@@ -664,11 +675,15 @@ export class WorkbenchThemeService extends Disposable implements IWorkbenchTheme
 				return null;
 			}
 		}
+		const trace = startupSpan('highlight-theme-load');
 		try {
 			await themeData.ensureLoaded(this.extensionResourceLoaderService);
 			themeData.setCustomizations(this.settings);
-			return this.applyTheme(themeData, settingsTarget);
+			const applied = await this.applyTheme(themeData, settingsTarget);
+			trace.ready();
+			return applied;
 		} catch (error) {
+			trace.failed();
 			const msg: string = error?.message ?? '';
 			if (
 				msg.includes('Load failed') ||
@@ -706,9 +721,13 @@ export class WorkbenchThemeService extends Disposable implements IWorkbenchTheme
 				if (settingId !== this.currentColorTheme.settingsId) {
 					await this.internalSetColorTheme(theme.id, undefined);
 				} else if (theme !== this.currentColorTheme) {
-					await theme.ensureLoaded(this.extensionResourceLoaderService);
-					theme.setCustomizations(this.settings);
-					await this.applyTheme(theme, undefined);
+					const trace = startupSpan('highlight-theme-load');
+					try {
+						await theme.ensureLoaded(this.extensionResourceLoaderService);
+						theme.setCustomizations(this.settings);
+						await this.applyTheme(theme, undefined);
+						trace.ready();
+					} catch (error) { trace.failed(); throw error; }
 				}
 				return true;
 			}

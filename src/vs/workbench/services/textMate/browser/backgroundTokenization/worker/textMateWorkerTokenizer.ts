@@ -3,7 +3,6 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { importAMDNodeModule } from '../../../../../../amdX.js';
 import { RunOnceScheduler } from '../../../../../../base/common/async.js';
 import { observableValue } from '../../../../../../base/common/observable.js';
 import { setTimeout0 } from '../../../../../../base/common/platform.js';
@@ -142,10 +141,7 @@ export class TextMateWorkerTokenizer extends MirrorTextModel {
 		}
 
 		if (!this._diffStateStacksRefEqFn) {
-			const { diffStateStacksRefEq } = await importAMDNodeModule<typeof import('vscode-textmate')>(
-				'vscode-textmate',
-				'release/main.js'
-			);
+			const { diffStateStacksRefEq } = await import('vscode-textmate');
 			this._diffStateStacksRefEqFn = diffStateStacksRefEq;
 		}
 

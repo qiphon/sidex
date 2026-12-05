@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { onUnexpectedError } from '../../../../base/common/errors.js';
+import { startupSpan } from '../../../../../startup-log.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { MutableDisposable, DisposableMap } from '../../../../base/common/lifecycle.js';
 import { countEOL } from '../../core/misc/eolCounter.js';
@@ -35,6 +36,7 @@ import { AbstractSyntaxTokenBackend, AttachedViewHandler, AttachedViews } from '
 
 /** For TextMate */
 export class TokenizerSyntaxTokenBackend extends AbstractSyntaxTokenBackend {
+	private _highlightTrace: ReturnType<typeof startupSpan> | undefined;
 	private _tokenizer: TokenizerWithStateStoreAndTextModel | null = null;
 	protected _backgroundTokenizationState: BackgroundTokenizationState = BackgroundTokenizationState.InProgress;
 	protected readonly _onDidChangeBackgroundTokenizationState: Emitter<void> = this._register(new Emitter<void>());
@@ -96,6 +98,8 @@ export class TokenizerSyntaxTokenBackend extends AbstractSyntaxTokenBackend {
 	}
 
 	public todo_resetTokenization(fireTokenChangeEvent: boolean = true): void {
+		this._highlightTrace?.failed();
+		this._highlightTrace = undefined;
 		this._tokens.flush();
 		this._debugBackgroundTokens?.flush();
 		if (this._debugBackgroundStates) {
@@ -133,6 +137,7 @@ export class TokenizerSyntaxTokenBackend extends AbstractSyntaxTokenBackend {
 
 		const [tokenizationSupport, initialState] = initializeTokenization();
 		if (tokenizationSupport && initialState) {
+			this._highlightTrace = startupSpan('highlight-model-tokens');
 			this._tokenizer = new TokenizerWithStateStoreAndTextModel(
 				this._textModel.getLineCount(),
 				tokenizationSupport,
@@ -221,6 +226,11 @@ export class TokenizerSyntaxTokenBackend extends AbstractSyntaxTokenBackend {
 		this.refreshAllVisibleLineTokens();
 	}
 
+	public override dispose(): void {
+		this._highlightTrace?.failed();
+		super.dispose();
+	}
+
 	public handleDidChangeAttached() {
 		this._defaultBackgroundTokenizer?.handleChanges();
 	}
@@ -252,6 +262,8 @@ export class TokenizerSyntaxTokenBackend extends AbstractSyntaxTokenBackend {
 		const { changes } = this._tokens.setMultilineTokens(tokens, this._textModel);
 
 		if (changes.length > 0) {
+			this._highlightTrace?.ready();
+			this._highlightTrace = undefined;
 			this._onDidChangeTokens.fire({ semanticTokensApplied: false, ranges: changes });
 		}
 

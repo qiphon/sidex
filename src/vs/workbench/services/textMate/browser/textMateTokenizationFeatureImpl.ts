@@ -4,6 +4,8 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { importAMDNodeModule } from '../../../../amdX.js';
+import { startupSpan } from '../../../../../startup-log.js';
+import { IModelService } from '../../../../editor/common/services/model.js';
 import * as domStylesheets from '../../../../base/browser/domStylesheets.js';
 import { equals as equalArray } from '../../../../base/common/arrays.js';
 import { Color } from '../../../../base/common/color.js';
@@ -14,7 +16,7 @@ import { isWeb } from '../../../../base/common/platform.js';
 import * as resources from '../../../../base/common/resources.js';
 import * as types from '../../../../base/common/types.js';
 import { URI } from '../../../../base/common/uri.js';
-import { StandardTokenType } from '../../../../editor/common/encodedTokenAttributes.js';
+import { StandardTokenType, TokenMetadata } from '../../../../editor/common/encodedTokenAttributes.js';
 import {
 	ITokenizationSupport,
 	LazyTokenizationSupport,
@@ -54,14 +56,14 @@ import { loadTextMateWasm, resolveTextMateWasmUrl } from '../common/textMateAsse
 const isTauri = !!(globalThis as any).__SIDEX_TAURI__;
 
 async function loadVscodeTextmate(): Promise<typeof import('vscode-textmate')> {
-	if (isTauri) {
+	if (isTauri || isWeb) {
 		return import('vscode-textmate');
 	}
 	return importAMDNodeModule<typeof import('vscode-textmate')>('vscode-textmate', 'release/main.js');
 }
 
 async function loadVscodeOniguruma(): Promise<typeof import('vscode-oniguruma')> {
-	if (isTauri) {
+	if (isTauri || isWeb) {
 		return import('vscode-oniguruma');
 	}
 	return importAMDNodeModule<typeof import('vscode-oniguruma')>('vscode-oniguruma', 'release/main.js');
@@ -96,7 +98,8 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 		@IProgressService private readonly _progressService: IProgressService,
 		@IWorkbenchEnvironmentService private readonly _environmentService: IWorkbenchEnvironmentService,
 		@IInstantiationService private readonly _instantiationService: IInstantiationService,
-		@ITelemetryService private readonly _telemetryService: ITelemetryService
+		@ITelemetryService private readonly _telemetryService: ITelemetryService,
+		@IModelService private readonly _modelService: IModelService
 	) {
 		super();
 		this._createdModes = [];
@@ -156,6 +159,7 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 	}
 
 	private _handleGrammarsExtPoint(extensions: readonly IExtensionPointUser<ITMSyntaxExtensionPoint[]>[]): void {
+		const trace = startupSpan('highlight-grammar-registration');
 		this._grammarDefinitions = null;
 		if (this._grammarFactory) {
 			this._grammarFactory.dispose();
@@ -185,9 +189,14 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 
 		this._threadedBackgroundTokenizerFactory.setGrammarDefinitions(this._grammarDefinitions);
 
-		for (const createdMode of this._createdModes) {
+		// Models restored before this service subscribed may already have requested
+		// language features. Replay those requests after the factories exist.
+		const requested = new Set([...this._createdModes, ...this._modelService.getModels().map(model => model.getLanguageId())]);
+		for (const createdMode of requested) {
 			TokenizationRegistry.getOrCreate(createdMode);
 		}
+		this._logService.info(`[SideX-TextMate] registered grammars=${this._grammarDefinitions.length} replayed_languages=${requested.size}`);
+		trace.ready();
 	}
 
 	private _validateGrammarDefinition(
@@ -352,14 +361,17 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 			return null;
 		}
 
+		const trace = startupSpan('highlight-grammar');
 		try {
 			const grammarFactory = await this._getOrCreateGrammarFactory();
 			if (!grammarFactory.has(languageId)) {
+				trace.failed();
 				return null;
 			}
 			const encodedLanguageId = this._languageService.languageIdCodec.encodeLanguageId(languageId);
 			const r = await grammarFactory.createGrammar(languageId, encodedLanguageId);
 			if (!r.grammar) {
+				trace.failed();
 				return null;
 			}
 			const maxTokenizationLineLength = observableConfigValue<number>(
@@ -369,6 +381,8 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 				this._configurationService
 			);
 			const store = new DisposableStore();
+			const firstTokens = startupSpan('highlight-first-tokens');
+			store.add({ dispose: () => firstTokens.failed() });
 			const tokenization = store.add(
 				new TextMateTokenizationSupport(
 					r.grammar,
@@ -384,7 +398,13 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 					(timeMs, lineLength, isRandomSample) => {
 						this._reportTokenizationTime(timeMs, languageId, r.sourceExtensionId, lineLength, false, isRandomSample);
 					},
-					true
+					true,
+					tokens => {
+						const foregrounds = new Set<number>();
+						for (let i = 1; i < tokens.length; i += 2) { foregrounds.add(TokenMetadata.getForeground(tokens[i])); }
+						this._logService.info(`[SideX-TextMate] first tokens language=${languageId} tokens=${tokens.length / 2} foregrounds=${foregrounds.size}`);
+						firstTokens.ready();
+					}
 				)
 			);
 			store.add(
@@ -397,8 +417,11 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 				})
 			);
 
+			trace.ready();
+			this._logService.info(`[SideX-TextMate] grammar ready language=${languageId}`);
 			return new TokenizationSupportWithLineLimit(encodedLanguageId, tokenization, store, maxTokenizationLineLength);
 		} catch (err) {
+			trace.failed();
 			if (err.message && err.message === missingTMGrammarErrorMessage) {
 				return null;
 			}
@@ -424,6 +447,7 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 			return;
 		}
 		this._currentTheme = { name: colorTheme.label, settings: colorTheme.tokenColors };
+		const trace = startupSpan('highlight-palette');
 		this._currentTokenColorMap = colorTheme.tokenColorMap;
 		this._currentTokenFontMap = colorTheme.tokenFontMap;
 
@@ -433,11 +457,12 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 		const fontCssRules = generateTokensCSSForFontMap(this._currentTokenFontMap);
 
 		this._styleElement.textContent = colorCssRules + fontCssRules;
-		TokenizationRegistry.setColorMap(colorMap);
-
 		if (this._currentTheme && this._currentTokenColorMap) {
 			this._threadedBackgroundTokenizerFactory.acceptTheme(this._currentTheme, this._currentTokenColorMap);
 		}
+		TokenizationRegistry.setColorMap(colorMap);
+		this._logService.info(`[SideX-TextMate] published palette colors=${colorMap.length} rules=${this._currentTheme.settings.length} css_bytes=${colorCssRules.length + fontCssRules.length}`);
+		trace.ready();
 	}
 
 	public async createTokenizer(languageId: string): Promise<IGrammar | null> {
@@ -456,6 +481,7 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 	private _vscodeOniguruma: Promise<typeof import('vscode-oniguruma')> | null;
 	private _getVSCodeOniguruma(): Promise<typeof import('vscode-oniguruma')> {
 		if (!this._vscodeOniguruma) {
+			const trace = startupSpan('highlight-oniguruma');
 			this._vscodeOniguruma = (async () => {
 				this._logService.trace('[TextMate] Loading vscode-oniguruma and WASM...');
 				const [vscodeOniguruma, wasm] = await Promise.all([loadVscodeOniguruma(), this._loadVSCodeOnigurumaWASM()]);
@@ -467,8 +493,9 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 					}
 				});
 				this._logService.info('[SideX-TextMate] Oniguruma WASM loaded successfully');
+				trace.ready();
 				return vscodeOniguruma;
-			})();
+			})().catch(error => { trace.failed(); this._vscodeOniguruma = null; throw error; });
 		}
 		return this._vscodeOniguruma;
 	}

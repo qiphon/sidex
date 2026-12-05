@@ -1,4 +1,4 @@
-type StartupService = 'frontend-boot' | 'nls' | 'workbench-modules' | 'rust-bridge' | 'workbench-services' | 'workbench' | 'extension-client' | 'extension-providers' | 'ai-chat-client';
+type StartupService = 'frontend-boot' | 'nls' | 'workbench-modules' | 'rust-bridge' | 'workbench-services' | 'workbench' | 'extension-client' | 'extension-providers' | 'ai-chat-client' | 'highlight-theme-restore' | 'highlight-theme-load' | 'highlight-grammar-registration' | 'highlight-oniguruma' | 'highlight-grammar' | 'highlight-palette' | 'highlight-first-tokens' | 'highlight-worker' | 'highlight-worker-theme' | 'highlight-model-tokens';
 type StartupState = 'starting' | 'ready' | 'failed';
 
 export function startupEvent(service: StartupService, state: StartupState, elapsedMs = 0): void {

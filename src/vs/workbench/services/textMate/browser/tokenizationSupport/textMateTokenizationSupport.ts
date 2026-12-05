@@ -20,6 +20,7 @@ import type { IGrammar, StateStack } from 'vscode-textmate';
 
 export class TextMateTokenizationSupport extends Disposable implements ITokenizationSupport {
 	private readonly _seenLanguages: boolean[] = [];
+	private _reportedFirstTokens = false;
 	private readonly _onDidEncounterLanguage: Emitter<LanguageId> = this._register(new Emitter<LanguageId>());
 	public get onDidEncounterLanguage(): Event<LanguageId> {
 		return this._onDidEncounterLanguage.event;
@@ -34,7 +35,8 @@ export class TextMateTokenizationSupport extends Disposable implements ITokeniza
 			| undefined,
 		private readonly _backgroundTokenizerShouldOnlyVerifyTokens: () => boolean,
 		private readonly _reportTokenizationTime: (timeMs: number, lineLength: number, isRandomSample: boolean) => void,
-		private readonly _reportSlowTokenization: boolean
+		private readonly _reportSlowTokenization: boolean,
+		private readonly _onFirstTokens?: (tokens: Uint32Array) => void
 	) {
 		super();
 	}
@@ -74,9 +76,13 @@ export class TextMateTokenizationSupport extends Disposable implements ITokeniza
 		}
 
 		if (textMateResult.stoppedEarly) {
-			console.warn(`Time limit reached when tokenizing line: ${line.substring(0, 100)}`);
+			console.warn('Time limit reached when tokenizing line');
 			// return the state at the beginning of the line
 			return new EncodedTokenizationResult(textMateResult.tokens, textMateResult.fonts, state);
+		}
+		if (!this._reportedFirstTokens && this._onFirstTokens && line.trim() && textMateResult.tokens.length > 0) {
+			this._reportedFirstTokens = true;
+			this._onFirstTokens(textMateResult.tokens);
 		}
 
 		if (this._containsEmbeddedLanguages) {

@@ -627,9 +627,7 @@ export class ColorThemeData implements IWorkbenchColorTheme {
 		if (!this.location) {
 			return Promise.resolve(undefined);
 		}
-		this.themeTokenColors = [];
-		this.clearCaches();
-
+		// Keep the previously committed theme intact while reading its replacement.
 		const result = {
 			colors: {},
 			textMateRules: [],
@@ -637,11 +635,14 @@ export class ColorThemeData implements IWorkbenchColorTheme {
 			semanticHighlighting: false
 		};
 		return _loadColorTheme(extensionResourceLoaderService, this.location, result).then(_ => {
-			this.isLoaded = true;
 			this.semanticTokenRules = result.semanticTokenRules;
 			this.colorMap = result.colors;
 			this.themeTokenColors = result.textMateRules;
 			this.themeSemanticHighlighting = result.semanticHighlighting;
+			// A slow load can allow the editor to cache provisional token rules.
+			// Invalidate again after committing the actual theme data.
+			this.clearCaches();
+			this.isLoaded = true;
 		});
 	}
 

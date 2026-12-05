@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { canASAR } from '../../../../../amdX.js';
+import { startupSpan } from '../../../../../../startup-log.js';
 import { DisposableStore, IDisposable, toDisposable } from '../../../../../base/common/lifecycle.js';
 import {
 	AppResourcePath,
@@ -14,7 +15,7 @@ import {
 import { IObservable } from '../../../../../base/common/observable.js';
 import { isWeb } from '../../../../../base/common/platform.js';
 import { URI, UriComponents } from '../../../../../base/common/uri.js';
-import { IBackgroundTokenizationStore, IBackgroundTokenizer } from '../../../../../editor/common/languages.js';
+import { IBackgroundTokenizationStore, IBackgroundTokenizer, TokenizationRegistry } from '../../../../../editor/common/languages.js';
 import { ILanguageService } from '../../../../../editor/common/languages/language.js';
 import { ITextModel } from '../../../../../editor/common/model.js';
 import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
@@ -47,6 +48,9 @@ export class ThreadedBackgroundTokenizerFactory implements IDisposable {
 
 	private _currentTheme: IRawTheme | null = null;
 	private _currentTokenColorMap: string[] | null = null;
+	private _themeRevision = 0;
+	private _themeReady: Promise<void> = Promise.resolve();
+	private _workerFailed = false;
 	private _grammarDefinitions: IValidGrammarDefinition[] = [];
 
 	constructor(
@@ -78,12 +82,18 @@ export class ThreadedBackgroundTokenizerFactory implements IDisposable {
 		maxTokenizationLineLength: IObservable<number>
 	): IBackgroundTokenizer | undefined {
 		// fallback to default sync background tokenizer
-		if (!this._shouldTokenizeAsync() || textModel.isTooLargeForSyncing()) {
+		if (this._workerFailed || !this._shouldTokenizeAsync() || textModel.isTooLargeForSyncing()) {
 			return undefined;
 		}
 
 		const store = new DisposableStore();
-		const controllerContainer = this._getWorkerProxy().then(workerProxy => {
+		const controllerContainer = this._getWorkerProxy().then(async workerProxy => {
+			// A theme change may have been queued while worker initialization was in flight.
+			let revision: number;
+			do {
+				revision = this._themeRevision;
+				await this._themeReady;
+			} while (revision !== this._themeRevision);
 			if (store.isDisposed || !workerProxy) {
 				return undefined;
 			}
@@ -112,7 +122,7 @@ export class ThreadedBackgroundTokenizerFactory implements IDisposable {
 				})
 			);
 			return controllerContainer;
-		});
+		}).catch(() => undefined);
 
 		return {
 			dispose() {
@@ -148,25 +158,36 @@ export class ThreadedBackgroundTokenizerFactory implements IDisposable {
 
 	public setGrammarDefinitions(grammarDefinitions: IValidGrammarDefinition[]): void {
 		this._grammarDefinitions = grammarDefinitions;
+		this._workerFailed = false;
 		this._disposeWorker();
 	}
 
 	public acceptTheme(theme: IRawTheme, colorMap: string[]): void {
+		this._themeRevision++;
 		this._currentTheme = theme;
 		this._currentTokenColorMap = colorMap;
 		if (this._currentTheme && this._currentTokenColorMap && this._workerProxy) {
-			this._workerProxy.$acceptTheme(this._currentTheme, this._currentTokenColorMap);
+			const trace = startupSpan('highlight-worker-theme');
+			const worker = this._worker;
+			this._themeReady = this._workerProxy.$acceptTheme(this._currentTheme, this._currentTokenColorMap).then(() => trace.ready(), error => { trace.failed(); if (worker === this._worker) { this._fallbackToMainThread(); } throw error; });
+			void this._themeReady.catch(() => {});
 		}
 	}
 
 	private _getWorkerProxy(): Promise<Proxied<TextMateTokenizationWorker> | null> {
 		if (!this._workerProxyPromise) {
-			this._workerProxyPromise = this._createWorkerProxy();
+			const pending = this._createWorkerProxy();
+			this._workerProxyPromise = pending;
+			void pending.catch(() => {
+				if (this._workerProxyPromise === pending) { this._fallbackToMainThread(); }
+			});
 		}
 		return this._workerProxyPromise;
 	}
 
 	private async _createWorkerProxy(): Promise<Proxied<TextMateTokenizationWorker> | null> {
+		const trace = startupSpan('highlight-worker');
+		try {
 		// In SideX / web builds, use the public directory copy of onig.wasm
 		const isTauri = typeof (globalThis as any).__TAURI_INTERNALS__ !== 'undefined';
 		const onigurumaWASMUri =
@@ -228,13 +249,20 @@ export class ThreadedBackgroundTokenizerFactory implements IDisposable {
 
 		if (this._worker !== worker) {
 			// disposed in the meantime
+			trace.failed();
 			return null;
 		}
 		this._workerProxy = worker.proxy;
 		if (this._currentTheme && this._currentTokenColorMap) {
-			this._workerProxy.$acceptTheme(this._currentTheme, this._currentTokenColorMap);
+			const themeTrace = startupSpan('highlight-worker-theme');
+			try {
+				await worker.proxy.$acceptTheme(this._currentTheme, this._currentTokenColorMap);
+				themeTrace.ready();
+			} catch (error) { themeTrace.failed(); throw error; }
 		}
+		trace.ready();
 		return worker.proxy;
+		} catch (error) { trace.failed(); throw error; }
 	}
 
 	private _disposeWorker(): void {
@@ -248,7 +276,16 @@ export class ThreadedBackgroundTokenizerFactory implements IDisposable {
 			this._worker = null;
 		}
 		this._workerProxy = null;
+		this._themeReady = Promise.resolve();
 		this._workerProxyPromise = null;
+	}
+
+	private _fallbackToMainThread(): void {
+		if (this._workerFailed) { return; }
+		this._workerFailed = true;
+		this._disposeWorker();
+		// Existing models recreate their tokenizer and use the default idle tokenizer.
+		TokenizationRegistry.handleChange([...new Set(this._grammarDefinitions.flatMap(def => def.language ? [def.language] : []))]);
 	}
 }
 

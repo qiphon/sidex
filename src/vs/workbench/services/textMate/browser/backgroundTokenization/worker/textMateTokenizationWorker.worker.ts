@@ -74,6 +74,7 @@ export class TextMateTokenizationWorker implements IWebWorkerServerRequestHandle
 			};
 		});
 		this._grammarFactory = this._loadTMGrammarFactory(grammarDefinitions, _createData.onigurumaWASMUri);
+		await this._grammarFactory;
 	}
 
 	private async _loadTMGrammarFactory(
