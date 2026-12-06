@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { IKeyboardEvent } from '../../../../../base/browser/keyboardEvent.js';
+import { startupSpan } from '../../../../../../startup-log.js';
 import { CancelablePromise, createCancelablePromise } from '../../../../../base/common/async.js';
 import { CancellationToken } from '../../../../../base/common/cancellation.js';
 import { onUnexpectedError } from '../../../../../base/common/errors.js';
@@ -337,7 +338,9 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 				{ openToSide, openInPeek: canPeek, muteMessage: true },
 				{ title: { value: '', original: '' }, id: '', precondition: undefined }
 			);
-			return action.run(accessor);
+			if (!canPeek) { return action.run(accessor); }
+			const trace = startupSpan('definition-peek');
+			return Promise.resolve(action.run(accessor)).then(result => { trace.ready(); return result; }, error => { trace.failed(); throw error; });
 		});
 	}
 

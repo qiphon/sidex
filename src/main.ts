@@ -224,6 +224,8 @@ async function boot() {
 			'workbench.enableExperiments': false,
 			'workbench.iconTheme': 'vs-seti',
 			'workbench.colorTheme': 'Dark Modern',
+			'editor.definitionLinkOpensInPeek': true,
+			'editor.peekWidgetDefaultFocus': 'editor',
 			'editor.experimentalGpuAcceleration': 'auto',
 			'workbench.productIconTheme': 'Default',
 			'workbench.editor.showTabs': 'multiple',

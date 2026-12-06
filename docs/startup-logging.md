@@ -20,3 +20,9 @@ Early native events are retained in a bounded buffer until persistent logging is
 ## First-open syntax highlighting
 
 Search for `service=highlight-` to follow the initial theme and syntax pipeline: `highlight-theme-restore`, `highlight-theme-load`, `highlight-grammar-registration`, `highlight-oniguruma`, `highlight-grammar`, `highlight-palette`, `highlight-first-tokens`, and `highlight-model-tokens`. If asynchronous tokenization is enabled, `highlight-worker` and `highlight-worker-theme` report worker initialization and theme acknowledgment. A model may be initialized again when the final theme is published; this is expected. Workbench logs also include grammar counts, palette size and the first encoded token/foreground counts, without logging source text. A canceled model initialization may report `failed` when superseded by the final theme.
+
+## Definition preview
+
+SideX defaults `editor.definitionLinkOpensInPeek` to `true`, so Ctrl/Cmd-click opens the existing Peek Definition widget even for a single definition. F12 retains normal direct navigation; users can override the setting. The widget shows the file name, workspace-relative directory and read-only source preview. Click the title to open the file or press Escape to close the widget.
+
+Search for `service=definition-` to trace `definition-lookup` (provider lookup), `definition-peek` (mouse gesture dispatch), `definition-preview` (resolved target model and range applied to the embedded editor), and `definition-open-target` (opening the actual editor). A superseded or closed preview reports `failed` and releases its model; no file paths, source code, or arbitrary error payloads are included in these events.

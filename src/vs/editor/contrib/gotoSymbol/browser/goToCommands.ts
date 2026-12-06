@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { alert } from '../../../../base/browser/ui/aria/aria.js';
+import { startupSpan } from '../../../../../startup-log.js';
 import { createCancelablePromise, raceCancellation } from '../../../../base/common/async.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { KeyChord, KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
@@ -321,10 +322,12 @@ export class DefinitionAction extends SymbolNavigationAction {
 		position: corePosition.Position,
 		token: CancellationToken
 	): Promise<ReferencesModel> {
-		return new ReferencesModel(
-			await getDefinitionsAtPosition(languageFeaturesService.definitionProvider, model, position, false, token),
-			nls.localize('def.title', 'Definitions')
-		);
+		const trace = startupSpan('definition-lookup');
+		try {
+			const definitions = await getDefinitionsAtPosition(languageFeaturesService.definitionProvider, model, position, false, token);
+			if (token.isCancellationRequested || definitions.length === 0) { trace.failed(); } else { trace.ready(); }
+			return new ReferencesModel(definitions, nls.localize('def.title', 'Definitions'));
+		} catch (error) { trace.failed(); throw error; }
 	}
 
 	protected _getNoResultFoundMessage(info: IWordAtPosition | null): string {

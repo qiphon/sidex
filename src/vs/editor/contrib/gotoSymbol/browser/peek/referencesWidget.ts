@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as dom from '../../../../../base/browser/dom.js';
+import { startupSpan } from '../../../../../../startup-log.js';
 import { IMouseEvent } from '../../../../../base/browser/mouseEvent.js';
 import { Orientation } from '../../../../../base/browser/ui/sash/sash.js';
 import { Sizing, SplitView } from '../../../../../base/browser/ui/splitview/splitview.js';
@@ -268,7 +269,7 @@ export class ReferenceWidget extends peekView.PeekViewWidget {
 	private _treeContainer!: HTMLElement;
 	private _splitView!: SplitView;
 	private _preview!: ICodeEditor;
-	private _previewModelReference!: IReference<ITextEditorModel>;
+	private _previewModelReference?: IReference<ITextEditorModel>;
 	private _previewNotAvailableMessage!: TextModel;
 	private _previewContainer!: HTMLElement;
 	private _messageContainer!: HTMLElement;
@@ -343,9 +344,9 @@ export class ReferenceWidget extends peekView.PeekViewWidget {
 	}
 
 	protected override _onTitleClick(e: IMouseEvent): void {
-		if (this._preview && this._preview.getModel()) {
+		if (this._previewModelReference && this._revealedReference) {
 			this._onDidSelectReference.fire({
-				element: this._getFocusedReference(),
+				element: this._revealedReference,
 				kind: e.ctrlKey || e.metaKey || e.altKey ? 'side' : 'open',
 				source: 'title'
 			});
@@ -364,6 +365,7 @@ export class ReferenceWidget extends peekView.PeekViewWidget {
 		// editor
 		this._previewContainer = dom.append(containerElement, dom.$('div.preview.inline'));
 		const options: IEditorOptions = {
+			readOnly: true,
 			scrollBeyondLastLine: false,
 			scrollbar: {
 				verticalScrollbarSize: 14,
@@ -515,7 +517,7 @@ export class ReferenceWidget extends peekView.PeekViewWidget {
 
 	setSelection(selection: OneReference): Promise<unknown> {
 		return this._revealReference(selection, true).then(() => {
-			if (!this._model) {
+			if (!this._model || this._revealedReference !== selection) {
 				// disposed
 				return;
 			}
@@ -528,6 +530,10 @@ export class ReferenceWidget extends peekView.PeekViewWidget {
 	setModel(newModel: ReferencesModel | undefined): Promise<unknown> {
 		// clean up
 		this._disposeOnNewModel.clear();
+		this._revealedReference = undefined;
+		this._preview.setModel(null);
+		dispose(this._previewModelReference);
+		this._previewModelReference = undefined;
 		this._model = newModel;
 		if (this._model) {
 			return this._onNewModel();
@@ -561,8 +567,8 @@ export class ReferenceWidget extends peekView.PeekViewWidget {
 				if (event.detail !== 2) {
 					return;
 				}
-				const element = this._getFocusedReference();
-				if (!element) {
+				const element = this._revealedReference;
+				if (!element || !this._previewModelReference || !target.range) {
 					return;
 				}
 				this._onDidSelectReference.fire({
@@ -584,21 +590,11 @@ export class ReferenceWidget extends peekView.PeekViewWidget {
 		return this._tree.setInput(this._model.groups.length === 1 ? this._model.groups[0] : this._model);
 	}
 
-	private _getFocusedReference(): OneReference | undefined {
-		const [element] = this._tree.getFocus();
-		if (element instanceof OneReference) {
-			return element;
-		} else if (element instanceof FileReferences) {
-			if (element.children.length > 0) {
-				return element.children[0];
-			}
-		}
-		return undefined;
-	}
-
 	async revealReference(reference: OneReference): Promise<void> {
 		await this._revealReference(reference, false);
-		this._onDidSelectReference.fire({ element: reference, kind: 'goto', source: 'tree' });
+		if (this._model && this._revealedReference === reference) {
+			this._onDidSelectReference.fire({ element: reference, kind: 'goto', source: 'tree' });
+		}
 	}
 
 	private _revealedReference?: OneReference;
@@ -609,48 +605,62 @@ export class ReferenceWidget extends peekView.PeekViewWidget {
 			return;
 		}
 		this._revealedReference = reference;
+		const activeModel = this._model;
+		const trace = startupSpan('definition-preview');
+		// Don't show the old file beneath the new title while the new model loads.
+		this._preview.setModel(null);
+		dispose(this._previewModelReference);
+		this._previewModelReference = undefined;
 
 		// Update widget header
 		if (reference.uri.scheme !== Schemas.inMemory) {
-			this.setTitle(basenameOrAuthority(reference.uri), this._uriLabel.getUriLabel(dirname(reference.uri)));
+			this.setTitle(basenameOrAuthority(reference.uri), this._uriLabel.getUriLabel(dirname(reference.uri), { relative: true }));
 		} else {
 			this.setTitle(nls.localize('peekView.alternateTitle', 'References'));
 		}
 
-		const promise = this._textModelResolverService.createModelReference(reference.uri);
-
-		if (this._tree.getInput() === reference.parent) {
-			this._tree.reveal(reference);
-		} else {
-			if (revealParent) {
-				this._tree.reveal(reference.parent);
+		try {
+			if (this._tree.getInput() !== reference.parent) {
+				if (revealParent) {
+					this._tree.reveal(reference.parent);
+				}
+				await this._tree.expand(reference.parent);
 			}
-			await this._tree.expand(reference.parent);
+			if (this._model !== activeModel || this._revealedReference !== reference || !activeModel) { trace.failed(); return; }
 			this._tree.reveal(reference);
-		}
+			const ref = await this._textModelResolverService.createModelReference(reference.uri);
 
-		const ref = await promise;
+			if (this._model !== activeModel || this._revealedReference !== reference) {
+				// A newer selection or a closed widget owns the preview now.
+				ref.dispose();
+				trace.failed();
+				return;
+			}
 
-		if (!this._model) {
-			// disposed
-			ref.dispose();
-			return;
-		}
-
-		dispose(this._previewModelReference);
-
-		// show in editor
-		const model = ref.object;
-		if (model) {
-			const scrollType = this._preview.getModel() === model.textEditorModel ? ScrollType.Smooth : ScrollType.Immediate;
-			const sel = Range.lift(reference.range).collapseToStart();
-			this._previewModelReference = ref;
-			this._preview.setModel(model.textEditorModel);
-			this._preview.setSelection(sel);
-			this._preview.revealRangeInCenter(sel, scrollType);
-		} else {
-			this._preview.setModel(this._previewNotAvailableMessage);
-			ref.dispose();
+			const model = ref.object;
+			if (model) {
+				const scrollType = ScrollType.Immediate;
+				const sel = Range.lift(reference.range).collapseToStart();
+				this._previewModelReference = ref;
+				this._preview.setModel(model.textEditorModel);
+				this._preview.setSelection(sel);
+				this._preview.revealRangeInCenter(sel, scrollType);
+				trace.ready();
+			} else {
+				this._preview.setModel(this._previewNotAvailableMessage);
+				ref.dispose();
+				this._revealedReference = undefined;
+				trace.failed();
+			}
+		} catch {
+			trace.failed();
+			if (this._model === activeModel && this._revealedReference === reference) {
+				this._preview.setModel(this._previewNotAvailableMessage);
+				dispose(this._previewModelReference);
+				this._previewModelReference = undefined;
+				// Permit retrying the selected file after a transient read failure.
+				this._revealedReference = undefined;
+			}
 		}
 	}
 }

@@ -8,7 +8,7 @@ use std::sync::Mutex;
 /// document contents, credentials or error payloads to the persistent log.
 #[tauri::command]
 pub fn startup_report(service: String, state: String, elapsed_ms: u64) -> Result<(), String> {
-    const SERVICES: &[&str] = &["frontend-boot", "nls", "workbench-modules", "rust-bridge", "workbench-services", "workbench", "extension-client", "extension-providers", "ai-chat-client", "highlight-theme-restore", "highlight-theme-load", "highlight-grammar-registration", "highlight-oniguruma", "highlight-grammar", "highlight-palette", "highlight-first-tokens", "highlight-worker", "highlight-worker-theme", "highlight-model-tokens"];
+    const SERVICES: &[&str] = &["frontend-boot", "nls", "workbench-modules", "rust-bridge", "workbench-services", "workbench", "extension-client", "extension-providers", "ai-chat-client", "highlight-theme-restore", "highlight-theme-load", "highlight-grammar-registration", "highlight-oniguruma", "highlight-grammar", "highlight-palette", "highlight-first-tokens", "highlight-worker", "highlight-worker-theme", "highlight-model-tokens", "definition-lookup", "definition-peek", "definition-preview", "definition-open-target"];
     if !SERVICES.contains(&service.as_str()) || !matches!(state.as_str(), "starting" | "ready" | "failed") || elapsed_ms > 86_400_000 {
         return Err("invalid startup event".into());
     }

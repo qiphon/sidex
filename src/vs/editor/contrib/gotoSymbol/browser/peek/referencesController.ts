@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { CancelablePromise, createCancelablePromise } from '../../../../../base/common/async.js';
+import { startupSpan } from '../../../../../../startup-log.js';
 import { onUnexpectedError } from '../../../../../base/common/errors.js';
 import { KeyChord, KeyCode, KeyMod } from '../../../../../base/common/keyCodes.js';
 import { DisposableStore } from '../../../../../base/common/lifecycle.js';
@@ -162,7 +163,7 @@ export abstract class ReferencesController implements IEditorContribution {
 						if (event.source !== 'editor' || !this._configurationService.getValue('editor.stablePeek')) {
 							// when stable peek is configured we don't close
 							// the peek window on selecting the editor
-							this.openReference(element, false, false);
+							this.openReference(element, false, event.source === 'title');
 						}
 						break;
 					case 'side':
@@ -338,20 +339,21 @@ export abstract class ReferencesController implements IEditorContribution {
 	}
 
 	openReference(ref: Location, sideBySide: boolean, pinned: boolean): void {
+		const trace = startupSpan('definition-open-target');
 		// clear stage
 		if (!sideBySide) {
 			this.closeWidget();
 		}
 
 		const { uri, range } = ref;
-		this._editorService.openCodeEditor(
+		void this._editorService.openCodeEditor(
 			{
 				resource: uri,
 				options: { selection: range, selectionSource: TextEditorSelectionSource.JUMP, pinned }
 			},
 			this._editor,
 			sideBySide
-		);
+		).then(editor => { if (editor) { trace.ready(); } else { trace.failed(); } }, error => { trace.failed(); onUnexpectedError(error); });
 	}
 }
 
