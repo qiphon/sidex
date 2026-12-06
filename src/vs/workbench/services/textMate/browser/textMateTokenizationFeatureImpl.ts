@@ -16,6 +16,7 @@ import { isWeb } from '../../../../base/common/platform.js';
 import * as resources from '../../../../base/common/resources.js';
 import * as types from '../../../../base/common/types.js';
 import { URI } from '../../../../base/common/uri.js';
+import { builtinExtensionsPath, FileAccess } from '../../../../base/common/network.js';
 import { StandardTokenType, TokenMetadata } from '../../../../editor/common/encodedTokenAttributes.js';
 import {
 	ITokenizationSupport,
@@ -52,6 +53,7 @@ import {
 import type { IGrammar, IOnigLib, IRawTheme } from 'vscode-textmate';
 import { IFontTokenOptions } from '../../../../platform/theme/common/themeService.js';
 import { loadTextMateWasm, resolveTextMateWasmUrl } from '../common/textMateAsset.js';
+import { ensureBuiltinVueGrammar, isBuiltinVueGrammar } from '../common/builtinVueGrammar.js';
 
 const isTauri = !!(globalThis as any).__SIDEX_TAURI__;
 
@@ -174,17 +176,19 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 				const validatedGrammar = this._validateGrammarDefinition(extension, grammar);
 				if (validatedGrammar) {
 					this._grammarDefinitions.push(validatedGrammar);
-					if (validatedGrammar.language) {
-						const lazyTokenizationSupport = new LazyTokenizationSupport(() =>
-							this._createTokenizationSupport(validatedGrammar.language!)
-						);
-						this._tokenizersRegistrations.add(lazyTokenizationSupport);
-						this._tokenizersRegistrations.add(
-							TokenizationRegistry.registerFactory(validatedGrammar.language, lazyTokenizationSupport)
-						);
-					}
 				}
 			}
+		}
+		if (globalThis._VSCODE_FILE_ROOT && this._languageService.isRegisteredLanguageId('vue')) {
+			this._grammarDefinitions = ensureBuiltinVueGrammar(this._grammarDefinitions, FileAccess.asBrowserUri(builtinExtensionsPath), this._languageService.languageIdCodec);
+			const vue = this._grammarDefinitions.find(isBuiltinVueGrammar);
+			this._logService.info(`[SideX-TextMate] Vue lexical grammar selected source=${vue?.sourceExtensionId} scope=${vue?.scopeName} resource=${vue?.location}`);
+		}
+		const registeredLanguages = new Set(this._grammarDefinitions.flatMap(def => def.language ? [def.language] : []));
+		for (const language of registeredLanguages) {
+			const lazyTokenizationSupport = new LazyTokenizationSupport(() => this._createTokenizationSupport(language));
+			this._tokenizersRegistrations.add(lazyTokenizationSupport);
+			this._tokenizersRegistrations.add(TokenizationRegistry.registerFactory(language, lazyTokenizationSupport));
 		}
 
 		this._threadedBackgroundTokenizerFactory.setGrammarDefinitions(this._grammarDefinitions);
@@ -418,7 +422,7 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 			);
 
 			trace.ready();
-			this._logService.info(`[SideX-TextMate] grammar ready language=${languageId}`);
+			this._logService.info(`[SideX-TextMate] grammar ready language=${languageId} source=${r.sourceExtensionId ?? 'unknown'} embedded=${r.containsEmbeddedLanguages}`);
 			return new TokenizationSupportWithLineLimit(encodedLanguageId, tokenization, store, maxTokenizationLineLength);
 		} catch (err) {
 			trace.failed();

@@ -1,0 +1,89 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import ts from 'typescript';
+import onig from 'vscode-oniguruma';
+import textmate from 'vscode-textmate';
+import { URI } from '../../src/vs/base/common/uri.ts';
+import { LanguagesRegistry } from '../../src/vs/editor/common/services/languagesRegistry.ts';
+import { TMGrammarFactory } from '../../src/vs/workbench/services/textMate/common/TMGrammarFactory.ts';
+
+const descriptors = JSON.parse(fs.readFileSync('extensions-meta.json', 'utf8'));
+const base = URI.parse('tauri://localhost/extensions');
+const registry = new LanguagesRegistry(false);
+registry.setDynamicLanguages(descriptors.flatMap(d => d.packageJSON.contributes?.languages ?? []));
+const codec = registry.languageIdCodec;
+const definitions = descriptors.flatMap(d => (d.packageJSON.contributes?.grammars ?? []).map(g => ({
+  ...g, location: URI.joinPath(base, d.extensionPath, g.path),
+  sourceExtensionId: `${d.packageJSON.publisher}.${d.packageJSON.name}`,
+  embeddedLanguages: Object.fromEntries(Object.entries(g.embeddedLanguages ?? {}).map(([scope, id]) => [scope, codec.encodeLanguageId(id)])),
+  tokenTypes: {}, balancedBracketSelectors: ['*'], unbalancedBracketSelectors: []
+})));
+const bundled = definitions.find(g => g.sourceExtensionId === 'sidex.vue-basics');
+const brokenOfficial = scopeName => ({ ...bundled, sourceExtensionId: 'Vue.volar', scopeName, location: URI.file('/installed/Vue.volar/syntaxes/vue.json') });
+const theme = descriptors.find(d => d.packageJSON.name === 'theme-defaults');
+const dark = theme.packageJSON.contributes.themes.find(t => t.id === 'Default Dark Modern');
+function themeRules(file) {
+  const {config, error} = ts.parseConfigFileTextToJson(file, fs.readFileSync(file, 'utf8'));
+  assert.equal(error, undefined);
+  return [...(config.include ? themeRules(path.resolve(path.dirname(file), config.include)) : []), ...(config.tokenColors ?? [])];
+}
+const settings = themeRules(path.join('extensions', theme.extensionPath, dark.path));
+const wasm = fs.readFileSync('public/onig.wasm');
+const makeFactory = async (defs, failBuiltin = false) => {
+  await onig.loadWASM(wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength));
+  const reads = [];
+  const logs = [];
+  const factory = new TMGrammarFactory({ logTrace: msg => logs.push(msg), logError: (msg) => logs.push(msg), async readFile(uri) {
+    reads.push(uri.toString());
+    if (uri.scheme === 'file' || (failBuiltin && uri.path.includes('/vue-basics/'))) throw new Error('resource unavailable');
+    return fs.readFileSync(uri.path.slice(1), 'utf8');
+  } }, defs, textmate, Promise.resolve({ createOnigScanner: p => new onig.OnigScanner(p), createOnigString: s => new onig.OnigString(s) }));
+  return {factory, reads, logs};
+};
+
+async function assertVueColors(factory) {
+  factory.setTheme({settings}, undefined);
+  const result = await factory.createGrammar('vue', codec.encodeLanguageId('vue'));
+  assert.equal(result.sourceExtensionId, 'sidex.vue-basics');
+  assert.ok(result.grammar);
+  const tokens = result.grammar.tokenizeLine('<template><div v-if="count > 42">{{ count }}</div></template>', result.initialState).tokens;
+  assert.ok(tokens.some(t => t.scopes.some(s => s.includes('entity.name.tag'))));
+  assert.ok(tokens.some(t => t.scopes.some(s => s.includes('constant.numeric'))));
+  const embedded = result.grammar.tokenizeLine('<script setup lang="ts">const amount = 42;</script>', result.initialState).tokens;
+  assert.ok(embedded.some(t => t.scopes.some(s => s.includes('constant.numeric'))));
+  const start = result.grammar.tokenizeLine2('<script setup lang="ts">', result.initialState);
+  const colored = result.grammar.tokenizeLine2('const amount: number = 42; // comment', start.ruleStack).tokens;
+  const foregrounds = new Set();
+  for (let index = 1; index < colored.length; index += 2) foregrounds.add((colored[index] >>> 15) & 0x1ff);
+  assert.ok(foregrounds.size >= 3, `expected distinct first-paint foregrounds: ${[...foregrounds]}`);
+}
+
+test('Vue highlighting survives official-extension scope collisions in either extension order', async () => {
+  for (const foreign of [brokenOfficial('text.html.vue'), brokenOfficial('source.vue')]) {
+    for (const defs of [[...definitions, foreign], [foreign, ...definitions]]) {
+      const {factory, reads} = await makeFactory(defs);
+      try { await assertVueColors(factory); assert.ok(!reads.some(url => url.includes('/installed/Vue.volar/'))); }
+      finally { factory.dispose(); }
+    }
+  }
+});
+
+test('Vue grammar remains usable when the packaged Vue grammar URL cannot be read', async () => {
+  const {factory, logs} = await makeFactory(definitions, true);
+  try { await assertVueColors(factory); assert.ok(logs.some(msg => /bundled Vue fallback/i.test(msg))); }
+  finally { factory.dispose(); }
+});
+
+test('Vue is a default language before extension scanning, and missing contribution is restored', async () => {
+  const { builtinVueLanguage, ensureBuiltinVueGrammar } = await import('../../src/vs/workbench/services/textMate/common/builtinVueGrammar.ts');
+  const cold = new LanguagesRegistry(false);
+  cold.setDynamicLanguages([builtinVueLanguage(base)]);
+  try { assert.equal(cold.guessLanguageIdByFilepathOrFirstLine(URI.file('/workspace/App.vue'))[0], 'vue'); }
+  finally { cold.dispose(); }
+  const withoutVue = definitions.filter(g => g.language !== 'vue');
+  const augmented = ensureBuiltinVueGrammar([...withoutVue, brokenOfficial('text.html.vue')], base, codec);
+  const {factory} = await makeFactory(augmented);
+  try { await assertVueColors(factory); } finally { factory.dispose(); }
+});

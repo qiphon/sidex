@@ -7,6 +7,7 @@ import { Disposable } from '../../../../base/common/lifecycle.js';
 import { URI } from '../../../../base/common/uri.js';
 import { IValidEmbeddedLanguagesMap, IValidGrammarDefinition, TMScopeRegistry } from './TMScopeRegistry.js';
 import type { IGrammar, IOnigLib, IRawTheme, Registry, StateStack } from 'vscode-textmate';
+import { bundledVueGrammarContent, isBuiltinVueGrammar, prioritizeBuiltinVueGrammar } from './builtinVueGrammar.js';
 
 interface ITMGrammarFactoryHost {
 	logTrace(msg: string): void;
@@ -58,8 +59,16 @@ export class TMGrammarFactory extends Disposable {
 					const location = grammarDefinition.location;
 					try {
 						const content = await this._host.readFile(location);
-						return vscodeTextmate.parseRawGrammar(content, location.path);
+						const parsed = vscodeTextmate.parseRawGrammar(content, location.path);
+						if (isBuiltinVueGrammar(grammarDefinition) && (parsed.scopeName !== scopeName || !parsed.patterns?.length)) {
+							throw new Error('Invalid bundled Vue root grammar');
+						}
+						return parsed;
 					} catch (e) {
+						if (isBuiltinVueGrammar(grammarDefinition)) {
+							this._host.logError(`[SideX-TextMate] Using bundled Vue fallback after resource load failure: ${location}`, e);
+							return vscodeTextmate.parseRawGrammar(bundledVueGrammarContent(), 'vue.tmLanguage.json');
+						}
 						this._host.logError(`Unable to load and parse grammar for scope ${scopeName} from ${location}`, e);
 						return null;
 					}
@@ -76,7 +85,7 @@ export class TMGrammarFactory extends Disposable {
 			})
 		);
 
-		for (const validGrammar of grammarDefinitions) {
+		for (const validGrammar of prioritizeBuiltinVueGrammar(grammarDefinitions)) {
 			this._scopeRegistry.register(validGrammar);
 
 			if (validGrammar.injectTo) {
