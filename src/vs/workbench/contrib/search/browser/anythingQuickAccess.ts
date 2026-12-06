@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import './media/anythingQuickAccess.css';
+import { startupSpan } from '../../../../../startup-log.js';
 import {
 	IQuickInputButton,
 	IKeyMods,
@@ -602,7 +603,7 @@ export class AnythingQuickAccessProvider extends PickerQuickAccessProvider<IAnyt
 		}
 
 		// Perform filtering
-		const editorHistoryScorerAccessor = query.containsPathSeparator || ((globalThis as any).__SIDEX_TAURI__ === true && (query.values?.length ?? 0) > 1)
+		const editorHistoryScorerAccessor = query.containsPathSeparator
 			? quickPickItemScorerAccessor
 			: this.labelOnlyEditorHistoryPickAccessor; // Only match on label of the editor unless the search includes path separators
 		const editorHistoryPicks: Array<IAnythingQuickPickItem> = [];
@@ -757,8 +758,8 @@ export class AnythingQuickAccessProvider extends PickerQuickAccessProvider<IAnyt
 	}
 
 	private async getFileSearchResults(query: IPreparedQuery, token: CancellationToken): Promise<URI[]> {
-		// Native file search understands all query pieces and scores relative
-		// paths, so filter before its result cap instead of losing candidates.
+		// The desktop provider scores the entire candidate snapshot with the
+		// workbench scorer, so submit the complete query before limiting results.
 		if ((globalThis as any).__SIDEX_TAURI__ === true) {
 			const result = await this.doGetFileSearchResults(query.original, token);
 			return token.isCancellationRequested ? [] : result.results.map(match => match.resource);
@@ -1314,30 +1315,35 @@ export class AnythingQuickAccessProvider extends PickerQuickAccessProvider<IAnyt
 		}
 
 		// Open editor (typed)
-		if (isEditorInput(resourceOrEditor)) {
-			await this.editorService.openEditor(resourceOrEditor, editorOptions, targetGroup);
-		}
-
-		// Open editor (untyped)
-		else {
-			let resourceEditorInput: IResourceEditorInput;
-			if (URI.isUri(resourceOrEditor)) {
-				resourceEditorInput = {
-					resource: resourceOrEditor,
-					options: editorOptions
-				};
-			} else {
-				resourceEditorInput = {
-					...resourceOrEditor,
-					options: {
-						...resourceOrEditor.options,
-						...editorOptions
-					}
-				};
+		const trace = startupSpan('quick-open-open');
+		try {
+			if (isEditorInput(resourceOrEditor)) {
+				const editor = await this.editorService.openEditor(resourceOrEditor, editorOptions, targetGroup);
+				if (editor) { trace.ready(); } else { trace.failed(); }
 			}
 
-			await this.editorService.openEditor(resourceEditorInput, targetGroup);
-		}
+			// Open editor (untyped)
+			else {
+				let resourceEditorInput: IResourceEditorInput;
+				if (URI.isUri(resourceOrEditor)) {
+					resourceEditorInput = {
+						resource: resourceOrEditor,
+						options: editorOptions
+					};
+				} else {
+					resourceEditorInput = {
+						...resourceOrEditor,
+						options: {
+							...resourceOrEditor.options,
+							...editorOptions
+						}
+					};
+				}
+
+				const editor = await this.editorService.openEditor(resourceEditorInput, targetGroup);
+				if (editor) { trace.ready(); } else { trace.failed(); }
+			}
+		} catch (error) { trace.failed(); throw error; }
 	}
 
 	//#endregion

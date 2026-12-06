@@ -75,3 +75,31 @@ fn quick_open_prefers_filename_and_keeps_excluded_directories_out() {
     assert!(results.iter().all(|r| !r.path.contains("node_modules") && !r.path.contains(".hidden")));
     assert_eq!(search_files(dir.path(), "  ", None).len(), 3);
 }
+
+#[test]
+fn vscode_candidate_discovery_obeys_ignore_options_without_hardcoded_build_excludes() {
+    use sidex_workspace::search::{quick_open_file_candidates, QuickOpenOptions};
+    let dir = fixture(&[".gitignore", ".vscode/settings.json", "src/main.ts", "dist/output.js", "ignored/no.ts", "node_modules/pkg/index.js"]);
+    fs::write(dir.path().join(".gitignore"), "ignored/\n").unwrap();
+    let paths = quick_open_file_candidates(dir.path(), &QuickOpenOptions::default()).unwrap();
+    assert!(paths.iter().any(|p| p.ends_with(".vscode/settings.json") || p.ends_with(".vscode\\settings.json")));
+    assert!(paths.iter().any(|p| p.ends_with("output.js")));
+    assert!(!paths.iter().any(|p| p.ends_with("no.ts")));
+    let options = QuickOpenOptions { disregard_ignore_files: true, prune_directories: vec!["node_modules".into()], ..Default::default() };
+    let paths = quick_open_file_candidates(dir.path(), &options).unwrap();
+    assert!(paths.iter().any(|p| p.ends_with("no.ts")));
+    assert!(!paths.iter().any(|p| p.contains("node_modules")));
+}
+
+#[test]
+fn vscode_candidate_discovery_includes_all_files_and_deep_nesting() {
+    use sidex_workspace::search::{quick_open_file_candidates, QuickOpenOptions};
+    let dir = fixture(&[]);
+    for i in 0..700 { fs::write(dir.path().join(format!("item{i:03}.ts")), "").unwrap(); }
+    let deep = dir.path().join(vec!["nested"; 24].join("/")).join("deep.ts");
+    fs::create_dir_all(deep.parent().unwrap()).unwrap();
+    fs::write(&deep, "").unwrap();
+    let paths = quick_open_file_candidates(dir.path(), &QuickOpenOptions::default()).unwrap();
+    assert_eq!(paths.len(), 701);
+    assert!(paths.iter().any(|p| p.ends_with("deep.ts")));
+}

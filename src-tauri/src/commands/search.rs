@@ -71,6 +71,20 @@ pub async fn search_files(
         .collect())
 }
 
+/// Enumerate workspace files for the existing VS Code Quick Open scorer.
+#[tauri::command]
+pub async fn quick_open_file_candidates(
+    root: String,
+    options: sidex_workspace::search::QuickOpenOptions,
+) -> Result<Vec<String>, String> {
+    let trace = crate::startup::StartupScope::start("quick-open-index");
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        sidex_workspace::search::quick_open_file_candidates(Path::new(&root), &options)
+    }).await.map_err(|e| e.to_string())??;
+    trace.ready();
+    Ok(result)
+}
+
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub fn search_text(

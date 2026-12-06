@@ -817,6 +817,7 @@ pub fn run() {
             commands::get_shell_integration_dir,
             commands::setup_zsh_dotdir,
             commands::search_files,
+            commands::quick_open_file_candidates,
             commands::search_text,
             commands::create_window,
             commands::close_window,

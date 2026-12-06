@@ -26,3 +26,7 @@ Search for `service=highlight-` to follow the initial theme and syntax pipeline:
 SideX defaults `editor.definitionLinkOpensInPeek` to `true`, so Ctrl/Cmd-click opens the existing Peek Definition widget even for a single definition. F12 retains normal direct navigation; users can override the setting. The widget shows the file name, workspace-relative directory and read-only source preview. Click the title to open the file or press Escape to close the widget.
 
 Search for `service=definition-` to trace `definition-lookup` (provider lookup), `definition-peek` (mouse gesture dispatch), `definition-preview` (resolved target model and range applied to the embedded editor), and `definition-open-target` (opening the actual editor). A superseded or closed preview reports `failed` and releases its model; no file paths, source code, or arbitrary error payloads are included in these events.
+
+## Quick Open (Cmd/Ctrl+P)
+
+Native file discovery (`quick-open-index`) obeys workspace ignore and safe directory-pruning settings and returns untruncated candidates. The workbench shares candidate discovery between keystrokes, invalidates its snapshot when files or ignore rules change, and applies its own fuzzy scorer before taking the top 512 results. Search the log for `quick-open-query`, `quick-open-rank`, and `quick-open-open` for the query, scoring, and editor-opening stages. Cancelled searches may report `failed`; logs do not include search text or file paths.

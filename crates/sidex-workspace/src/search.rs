@@ -1063,6 +1063,48 @@ pub struct FileSearchOptions {
     pub exclude: Option<Vec<String>>,
 }
 
+/// File discovery for the workbench Quick Open scorer. Discovery intentionally
+/// does not rank or truncate: the workbench owns the final VS Code scores.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct QuickOpenOptions {
+    pub disregard_ignore_files: bool,
+    pub disregard_global_ignore_files: bool,
+    pub disregard_parent_ignore_files: bool,
+    pub ignore_symlinks: bool,
+    pub prune_directories: Vec<String>,
+}
+
+pub fn quick_open_file_candidates(root: &Path, options: &QuickOpenOptions) -> Result<Vec<String>, String> {
+    if !root.is_dir() { return Err("Quick Open root is not a directory".into()); }
+    let use_ignores = !options.disregard_ignore_files;
+    let prune = options.prune_directories.clone();
+    let mut paths = Vec::new();
+    for result in WalkBuilder::new(root)
+        .hidden(false)
+        .ignore(use_ignores)
+        .git_ignore(use_ignores)
+        .git_exclude(use_ignores)
+        .git_global(use_ignores && !options.disregard_global_ignore_files)
+        .parents(use_ignores && !options.disregard_parent_ignore_files)
+        .require_git(false)
+        .follow_links(!options.ignore_symlinks)
+        .filter_entry(move |entry| {
+            entry.depth() == 0 || !entry.file_type().is_some_and(|ft| ft.is_dir()) ||
+                !prune.iter().any(|name| entry.file_name() == std::ffi::OsStr::new(name))
+        })
+        .build()
+    {
+        let Ok(entry) = result else { continue; };
+        if entry.file_type().is_some_and(|ft| ft.is_file()) {
+            paths.push(entry.path().to_string_lossy().into_owned());
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    Ok(paths)
+}
+
 fn should_skip_entry(entry: &walkdir::DirEntry, include_hidden: bool) -> bool {
     let name = entry.file_name().to_string_lossy();
     if !include_hidden && name.starts_with('.') {
