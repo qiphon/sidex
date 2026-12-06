@@ -23,7 +23,76 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  prepare-wasm:
+    name: Prepare shared WASM extensions
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Verify release checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          expected=$(git rev-parse "${GITHUB_SHA}^{commit}")
+          echo "Release source: ${GITHUB_REF_NAME} @ ${actual}"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Release checkout does not match the triggering commit"
+            exit 1
+          fi
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+
+      - name: Resolve WASM dependencies
+        working-directory: extensions-rust
+        run: cargo generate-lockfile
+
+      - name: Cache WASM compilation
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-wasm32-wasip2
+          workspaces: extensions-rust -> target
+          cache-workspace-crates: true
+
+      - name: Build WASM extensions
+        working-directory: extensions-rust
+        run: >-
+          cargo build --locked --release --target wasm32-wasip2
+          -p typescript-language-extension
+          -p rust-language-extension
+          -p go-language-extension
+          -p python-language-extension
+          -p cpp-language-extension
+
+      - name: Verify WASM extensions
+        run: bun scripts/verify-release-wasm.mjs
+
+      - name: Upload shared WASM extensions
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-wasm-${{ github.sha }}
+          path: |
+            extensions-rust/target/wasm32-wasip2/release/typescript_language_extension.wasm
+            extensions-rust/target/wasm32-wasip2/release/rust_language_extension.wasm
+            extensions-rust/target/wasm32-wasip2/release/go_language_extension.wasm
+            extensions-rust/target/wasm32-wasip2/release/python_language_extension.wasm
+            extensions-rust/target/wasm32-wasip2/release/cpp_language_extension.wasm
+          if-no-files-found: error
+          retention-days: 1
+
   build:
+    needs: prepare-wasm
     strategy:
       fail-fast: false
       matrix:
@@ -59,6 +128,10 @@ jobs:
             artifact_name: linux-x64
 
     runs-on: ${{ matrix.platform }}
+    env:
+      GOCACHE: ${{ github.workspace }}/.cache/go-build
+      GOMODCACHE: ${{ github.workspace }}/.cache/go-mod
+      BUN_INSTALL_CACHE_DIR: ${{ github.workspace }}/.cache/bun
 
     steps:
       - uses: actions/checkout@v4
@@ -89,22 +162,44 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_targets }},wasm32-wasip2
+          targets: ${{ matrix.rust_targets }}
 
-      - name: Install wasm target
-        run: rustup target add wasm32-wasip2
+      - name: Cache native Rust compilation
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+          workspaces: . -> target
 
-      - name: Build sidex-extension-sdk
-        run: cargo build --release -p sidex-extension-sdk
+      - name: Cache Bun downloads
+        uses: actions/cache@v4
+        with:
+          path: .cache/bun
+          key: release-bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'package.json', 'scripts/stage-typescript-runtime.js') }}
 
-      - name: Build WASM extensions
-        working-directory: extensions-rust
-        run: |
-          cargo build --release --target wasm32-wasip2 -p typescript-language-extension
-          cargo build --release --target wasm32-wasip2 -p rust-language-extension
-          cargo build --release --target wasm32-wasip2 -p go-language-extension
-          cargo build --release --target wasm32-wasip2 -p python-language-extension
-          cargo build --release --target wasm32-wasip2 -p cpp-language-extension
+      - name: Cache Go compilation
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/go-build
+            .cache/go-mod
+          key: release-go-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('sidexai/sidex-server/go.mod', 'sidexai/sidex-server/go.sum', 'scripts/go-toolchain.js', 'scripts/stage-ai-server.js', 'sidexai/sidex-server/**/*.go') }}
+          restore-keys: |
+            release-go-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
+
+      - name: Restore built-in extension catalog
+        uses: actions/cache@v4
+        with:
+          path: extensions
+          key: release-extensions-${{ runner.os }}-${{ hashFiles('scripts/setup-extensions.mjs', 'scripts/generate-extension-meta.js', 'resources/builtin-extensions/**') }}
+
+      - name: Download shared WASM extensions
+        uses: actions/download-artifact@v4
+        with:
+          name: release-wasm-${{ github.sha }}
+          path: extensions-rust/target/wasm32-wasip2/release
+
+      - name: Verify WASM extensions
+        run: bun scripts/verify-release-wasm.mjs
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -183,9 +278,6 @@ jobs:
             echo "Created placeholder shell-integration directory"
           fi
 
-      - name: Build frontend
-        run: bun run build
-
       - name: Ensure Tauri bundle resources exist
         shell: bash
         run: |
@@ -210,6 +302,8 @@ jobs:
       #   run: security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
 
       - name: Build Tauri app
+        # The default Tauri beforeBuildCommand runs build:desktop (including
+        # the complete release tests and frontend build). Do not build twice.
         timeout-minutes: 60
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
