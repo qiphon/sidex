@@ -13,6 +13,12 @@ on:
         required: true
         default: "0.1.3"
 
+# Only branch pushes supersede older runs of this workflow on the same branch.
+# Manual releases and tag releases each get their own independent group.
+concurrency:
+  group: ${{ github.event_name == 'push' && github.ref_type == 'branch' && format('sidex-release-push-{0}', github.ref) || format('sidex-release-isolated-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
