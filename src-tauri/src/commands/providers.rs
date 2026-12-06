@@ -854,6 +854,7 @@ pub fn accounts_connect(
     store: State<'_, Arc<SecretsStore>>,
     provider: String,
 ) -> Result<(), String> {
+    let check = (provider == "openai").then(|| crate::startup::StartupScope::start("codex-native-account-check"));
     let detected = detect_login(&provider);
     if detected.expired {
         return Err(format!(
@@ -865,7 +866,13 @@ pub fn accounts_connect(
             "No usable {provider} CLI login was found on this machine."
         ));
     }
-    set_cli_opt_in(&store, &provider, true)
+    if let Some(span) = check { span.ready(); }
+    let persist = (provider == "openai").then(|| crate::startup::StartupScope::start("codex-native-opt-in-write"));
+    let result = set_cli_opt_in(&store, &provider, true);
+    if let Some(span) = persist {
+        if result.is_ok() { span.ready(); } else { span.failed(); }
+    }
+    result
 }
 
 /// Disconnect an account: clear the opt-in set by `accounts_connect`.
@@ -875,7 +882,12 @@ pub fn accounts_disconnect(
     store: State<'_, Arc<SecretsStore>>,
     provider: String,
 ) -> Result<(), String> {
-    set_cli_opt_in(&store, &provider, false)
+    let trace = (provider == "openai").then(|| crate::startup::StartupScope::start("codex-native-opt-in-clear"));
+    let result = set_cli_opt_in(&store, &provider, false);
+    if let Some(span) = trace {
+        if result.is_ok() { span.ready(); } else { span.failed(); }
+    }
+    result
 }
 
 /// What's known about a CLI login without holding the credential itself.

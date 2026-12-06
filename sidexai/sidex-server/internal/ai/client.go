@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -203,7 +204,33 @@ func (c *Client) StreamChat(messages []Message, tools []ToolDef, systemPrompt st
 }
 
 // StreamChatWithOptions streams a chat completion via OpenRouter (OpenAI-compatible SSE).
-func (c *Client) StreamChatWithOptions(messages []Message, tools []ToolDef, systemPrompt string, opts *StreamOptions, onChunk func(StreamChunk)) error {
+func (c *Client) StreamChatWithOptions(messages []Message, tools []ToolDef, systemPrompt string, opts *StreamOptions, onChunk func(StreamChunk)) (err error) {
+	started := time.Now()
+	log.Print("[Startup] service=ai-provider-stream state=starting elapsed_ms=0")
+	log.Print("[Startup] service=ai-provider-first-response state=starting elapsed_ms=0")
+	firstResponse := false
+	streamError := false
+	defer func() {
+		if !firstResponse {
+			log.Printf("[Startup] service=ai-provider-first-response state=failed elapsed_ms=%d", time.Since(started).Milliseconds())
+		}
+		state := "ready"
+		if err != nil || streamError {
+			state = "failed"
+		}
+		log.Printf("[Startup] service=ai-provider-stream state=%s elapsed_ms=%d", state, time.Since(started).Milliseconds())
+	}()
+	forward := onChunk
+	onChunk = func(chunk StreamChunk) {
+		if chunk.Type == "error" {
+			streamError = true
+		}
+		if !firstResponse && ((chunk.Type == "text" && chunk.Content != "") || chunk.Type == "tool_calls_complete") {
+			firstResponse = true
+			log.Printf("[Startup] service=ai-provider-first-response state=ready elapsed_ms=%d", time.Since(started).Milliseconds())
+		}
+		forward(chunk)
+	}
 	// Anthropic's own API is not OpenAI-shaped; it needs the Messages API.
 	if c.provider == "" {
 		if p := ProviderFromModelID(c.model); p == "anthropic" || p == "openai" || p == "google" {

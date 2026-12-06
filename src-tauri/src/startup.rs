@@ -81,7 +81,7 @@ pub fn forward_child_event(line: &str) -> bool {
     let Some(service) = parts.next().and_then(|p| p.strip_prefix("service=")) else { return false; };
     let Some(state) = parts.next().and_then(|p| p.strip_prefix("state=")) else { return false; };
     let Some(elapsed) = parts.next().and_then(|p| p.strip_prefix("elapsed_ms=")).and_then(|p| p.parse::<u64>().ok()) else { return false; };
-    if parts.next().is_some() || elapsed > 86_400_000 || !matches!(state, "starting" | "ready" | "failed") || !matches!(service, "extension-websocket" | "extension-worker" | "http" | "ai-directories" | "ai-pricing-scheduler" | "ai-state-store" | "ai-usage" | "ai-postgres" | "ai-sessions" | "ai-index" | "ai-api") { return false; }
+    if parts.next().is_some() || elapsed > 86_400_000 || !matches!(state, "starting" | "ready" | "failed") || !matches!(service, "extension-websocket" | "extension-worker" | "http" | "ai-directories" | "ai-pricing-scheduler" | "ai-state-store" | "ai-usage" | "ai-postgres" | "ai-sessions" | "ai-index" | "ai-api" | "ai-provider-stream" | "ai-provider-first-response") { return false; }
     frontend_event(service, state, elapsed);
     true
 }
@@ -94,6 +94,8 @@ mod tests {
     fn forwards_only_allowlisted_metadata() {
         assert!(forward_child_event("2026/12/05 12:00:00 [Startup] service=http state=ready elapsed_ms=17"));
         assert!(forward_child_event("[ext-host] [Startup] service=extension-worker state=starting elapsed_ms=0"));
+        assert!(forward_child_event("[Startup] service=ai-provider-stream state=failed elapsed_ms=9"));
+        assert!(forward_child_event("[Startup] service=ai-provider-first-response state=ready elapsed_ms=3"));
         for line in ["service=unknown state=ready elapsed_ms=1", "service=http state=unknown elapsed_ms=1", "service=http state=ready elapsed_ms=-1", "service=http state=ready elapsed_ms=86400001", "service=http state=ready elapsed_ms=1 extra=secret"] {
             assert!(!forward_child_event(&format!("[Startup] {line}")));
         }

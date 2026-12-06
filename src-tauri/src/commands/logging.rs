@@ -9,7 +9,8 @@ use std::sync::Mutex;
 #[tauri::command]
 pub fn startup_report(service: String, state: String, elapsed_ms: u64) -> Result<(), String> {
     const SERVICES: &[&str] = &["frontend-boot", "nls", "workbench-modules", "rust-bridge", "workbench-services", "workbench", "extension-client", "extension-providers", "ai-chat-client", "highlight-theme-restore", "highlight-theme-load", "highlight-grammar-registration", "highlight-oniguruma", "highlight-grammar", "highlight-palette", "highlight-first-tokens", "highlight-worker", "highlight-worker-theme", "highlight-model-tokens", "definition-lookup", "definition-peek", "definition-preview", "definition-open-target", "quick-open-query", "quick-open-rank", "quick-open-open"];
-    if !SERVICES.contains(&service.as_str()) || !matches!(state.as_str(), "starting" | "ready" | "failed") || elapsed_ms > 86_400_000 {
+    const AI_SERVICES: &[&str] = &["codex-account-discovery", "codex-account-consent", "codex-account-connect", "codex-account-disconnect", "codex-account-available", "codex-account-expired", "codex-account-opt-in", "codex-model-catalog", "codex-model-fallback", "ai-credential-restart", "ai-restart-ipc", "ai-restart-health", "ai-chat-send", "ai-chat-first-frame", "ai-chat-turn", "ai-chat-invalid-frame", "ai-chat-reconnect", "ai-chat-socket-closed", "ai-chat-first-text", "ai-model-refresh", "ai-model-selection-stale"];
+    if !(SERVICES.contains(&service.as_str()) || AI_SERVICES.contains(&service.as_str())) || !matches!(state.as_str(), "starting" | "ready" | "failed") || elapsed_ms > 86_400_000 {
         return Err("invalid startup event".into());
     }
     crate::startup::frontend_event(&service, &state, elapsed_ms);

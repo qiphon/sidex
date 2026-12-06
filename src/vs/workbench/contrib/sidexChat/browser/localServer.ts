@@ -7,6 +7,8 @@
  *  to open a socket — chat, autocomplete and inline edit.
  *--------------------------------------------------------------------------------------------*/
 
+import { diagnosticSpan } from '../../../../../ai-diagnostics.js';
+
 export interface IServerEndpoint {
 	wsUrl: string;
 	httpUrl: string;
@@ -154,10 +156,17 @@ export async function restartServer(): Promise<IServerEndpoint> {
 		return cached;
 	}
 	let restarted = false;
+	const ipc = diagnosticSpan('ai-restart-ipc');
+	const health = diagnosticSpan('ai-restart-health');
 	try {
-		applyEndpoint(await invoke('server_restart'));
+		const result = await invoke('server_restart');
+		applyEndpoint(result);
 		restarted = true;
+		ipc.ready();
+		if (isValidEndpoint(result) && result.running && result.port > 0) { health.ready(); } else { health.failed(); }
 	} catch {
+		ipc.failed();
+		health.failed();
 		// The IPC call itself failed, so unlike a `running: false` reply we
 		// have no idea what state the server is in — it may not have been
 		// touched at all. Leave the cache as-is and skip the reconnect

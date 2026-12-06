@@ -3,6 +3,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { startupSpan } from '../../../../../startup-log.js';
+import { diagnosticSpan, traceDiagnostic } from '../../../../../ai-diagnostics.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
@@ -163,6 +164,9 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	static INSTANCE: SidexChatService | null = null;
 
 	private _ws: WebSocket | null = null;
+	private _chatTurnTrace: ReturnType<typeof diagnosticSpan> | undefined;
+	private _chatFirstFrameTrace: ReturnType<typeof diagnosticSpan> | undefined;
+	private _chatFirstTextTrace: ReturnType<typeof diagnosticSpan> | undefined;
 	private _messages: IChatMessage[] = [];
 	private _revertedMessages: IChatMessage[] = [];
 	private _connectionState: ConnectionState = 'disconnected';
@@ -505,13 +509,15 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 					}
 					this._handleChunk(raw as IStreamChunk);
 				} catch {
-					// ignore parse errors
+					diagnosticSpan('ai-chat-invalid-frame').failed();
 				}
 			};
 
 			this._ws.onclose = (event) => {
 				trace.failed();
 				if (this._ws !== socket) { return; }
+				this._finishChatDiagnostics(false);
+				diagnosticSpan('ai-chat-socket-closed').failed();
 				console.warn('[sidex-ws] CLOSED code:', event.code, 'reason:', event.reason, 'wasClean:', event.wasClean);
 				this._ws = null;
 				this._setConnectionState('disconnected');
@@ -536,6 +542,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	}
 
 	disconnect(): void {
+		this._finishChatDiagnostics(false);
 		if (this._reconnectTimer) {
 			clearTimeout(this._reconnectTimer);
 			this._reconnectTimer = null;
@@ -555,10 +562,12 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		this._enqueueUserMessage(text);
 
 		if (!this._ws || this._connectionState !== 'connected') {
+			const reconnectTrace = diagnosticSpan('ai-chat-reconnect');
 			console.warn('[sidex-ws] Not connected, attempting reconnect...');
 			this.connect();
 			const disposable = this._onDidChangeConnectionState.event((state) => {
 				if (state === 'connected') {
+					reconnectTrace.ready();
 					disposable.dispose();
 					this.sendMessage(text);
 				}
@@ -566,6 +575,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			setTimeout(() => {
 				disposable.dispose();
 				if (this._connectionState !== 'connected') {
+					reconnectTrace.failed();
 					this._setStreaming(false);
 					this._onDidReceiveChunk.fire({
 						type: 'error',
@@ -577,11 +587,14 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		}
 
 		this._setStreaming(true);
+		const sendTrace = diagnosticSpan('ai-chat-send');
 		void this._sendWithContext(text).catch(() => {
+			sendTrace.failed();
+			this._finishChatDiagnostics(false);
 			console.warn('[SideX-AI] message send failed');
 			this._setStreaming(false);
 			this._onDidReceiveChunk.fire({ type: 'error', content: 'Unable to send your message to the AI server. Please reconnect and retry.' } as IStreamChunk);
-		});
+		}).then(() => sendTrace.ready());
 	}
 
 	/** Show the user's turn immediately, even if the socket is down. */
@@ -758,6 +771,10 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		}
 
 		this._ws.send(JSON.stringify(payload));
+		this._finishChatDiagnostics(false);
+		this._chatTurnTrace = diagnosticSpan('ai-chat-turn');
+		this._chatFirstFrameTrace = diagnosticSpan('ai-chat-first-frame');
+		this._chatFirstTextTrace = diagnosticSpan('ai-chat-first-text');
 		console.info('[SideX-AI] message sent to local server');
 	}
 
@@ -1617,7 +1634,24 @@ ${prompt}`,
 		}
 	}
 
+	private _finishChatDiagnostics(success: boolean): void {
+		if (success) { this._chatTurnTrace?.ready(); } else { this._chatTurnTrace?.failed(); }
+		this._chatFirstFrameTrace?.failed();
+		this._chatFirstTextTrace?.failed();
+		this._chatTurnTrace = undefined;
+		this._chatFirstFrameTrace = undefined;
+		this._chatFirstTextTrace = undefined;
+	}
+
 	private _handleChunk(chunk: IStreamChunk): void {
+		if (chunk.type === 'text' && chunk.content) {
+			this._chatFirstTextTrace?.ready();
+			this._chatFirstTextTrace = undefined;
+		}
+		if (chunk.type !== 'error' && chunk.type !== 'done') {
+			this._chatFirstFrameTrace?.ready();
+			this._chatFirstFrameTrace = undefined;
+		}
 		this._onDidReceiveChunk.fire(chunk);
 
 		switch (chunk.type) {
@@ -1735,6 +1769,7 @@ ${prompt}`,
 			break;
 
 		case 'done':
+			this._finishChatDiagnostics(true);
 				if (this._currentAssistantMessage) {
 					this._persistAssistantMessage(this._currentAssistantMessage);
 				}
@@ -1751,6 +1786,7 @@ ${prompt}`,
 				break;
 
 			case 'error':
+				this._finishChatDiagnostics(false);
 				// Don't pollute the chat with error messages — emit a separate event
 				// so the view can show it as a dismissible banner above the input.
 				this._onDidReceiveChunk.fire({ type: 'error', content: chunk.error || 'An unexpected error occurred.' } as IStreamChunk);
@@ -1846,6 +1882,7 @@ ${prompt}`,
 	}
 
 	private _setStreaming(streaming: boolean): void {
+		if (!streaming) { this._finishChatDiagnostics(false); }
 		if (this._isStreaming !== streaming) {
 			this._isStreaming = streaming;
 			this._onDidChangeStreaming.fire(streaming);
@@ -2033,7 +2070,10 @@ ${prompt}`,
 		const tauriInvoke = (globalThis as { __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } }).__TAURI_INTERNALS__?.invoke;
 
 		Promise.all([
-			fetch(httpUrl + '/v1/models').then(r => r.json()).catch(() => []),
+			traceDiagnostic('ai-model-refresh', async () => {
+				const response = await fetch(httpUrl + '/v1/models');
+				return { ok: response.ok, models: await response.json() };
+			}, value => value.ok && Array.isArray(value.models) && value.models.length > 0).then(value => value.models).catch(() => []),
 			tauriInvoke
 				? tauriInvoke('settings_get', { section: 'sidex.models.enabled' })
 					.then(raw => {
@@ -2090,7 +2130,7 @@ ${prompt}`,
 					const id = typeof entry === 'string' ? entry : entry?.id;
 					if (id && !models.find(m => m.id === id)) {
 						const name = typeof entry === 'object' && entry?.name ? entry.name : id;
-						models = [...models, { id, name, provider: 'custom' }];
+						models = [...models, { id, name, provider: 'custom', contextWindow: contextWindowForModel(id) }];
 					}
 				}
 			}
@@ -2109,6 +2149,7 @@ ${prompt}`,
 		const effective = this._availableModels;
 		const stillOffered = effective.some(m => m.id === this._serverModel);
 		if (!stillOffered && effective.length > 0) {
+			diagnosticSpan('ai-model-selection-stale').ready();
 			const preferred = effective.find(m => /sonnet/i.test(m.id))
 				|| effective.find(m => /haiku/i.test(m.id))
 				|| effective[0];

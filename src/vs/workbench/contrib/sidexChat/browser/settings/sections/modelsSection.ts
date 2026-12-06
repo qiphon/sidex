@@ -2,6 +2,8 @@ import type { SettingsSection } from '../sidexSettingsPanel.js';
 import { restartServer } from '../../localServer.js';
 import { showConfirmDialog } from '../../components/confirmDialog.js';
 import { createProductMark, productMarkKind } from '../productMarks.js';
+import { createCustomDropdown, type DropdownOption } from '../sidexSettingsStyles.js';
+import { diagnosticSpan, traceDiagnostic } from '../../../../../../../ai-diagnostics.js';
 
 type Invoke = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
 
@@ -672,9 +674,17 @@ export class ModelsSection implements SettingsSection {
 
 		const [local, accounts, statuses] = await Promise.all([
 			this._invoke('providers_detect_local').catch(() => []) as Promise<LocalServerInfo[]>,
-			this._invoke('accounts_list').catch(() => []) as Promise<AccountInfo[]>,
+			traceDiagnostic('codex-account-discovery', () => this._invoke!('accounts_list') as Promise<AccountInfo[]>).catch(() => []),
 			this._invoke('providers_status').catch(() => []) as Promise<ProviderStatusInfo[]>,
 		]);
+		const codex = accounts.find(account => account.provider === 'openai');
+		if (codex) {
+			const available = diagnosticSpan('codex-account-available');
+			if (codex.available) { available.ready(); } else { available.failed(); }
+			if (codex.expired) { diagnosticSpan('codex-account-expired').failed(); }
+			const optIn = diagnosticSpan('codex-account-opt-in');
+			if (codex.connected) { optIn.ready(); } else { optIn.failed(); }
+		}
 
 		// --- local model servers ---
 		if (local.length === 0) {
@@ -829,7 +839,8 @@ export class ModelsSection implements SettingsSection {
 	private async _setAccountConnected(account: AccountInfo, connect: boolean, statusEl: HTMLElement): Promise<void> {
 		if (!this._invoke) { return; }
 
-		if (!await this._confirmAccountChange(account, connect)) { return; }
+		const isCodex = account.provider === 'openai';
+		if (!await traceDiagnostic('codex-account-consent', () => this._confirmAccountChange(account, connect), confirmed => confirmed, isCodex)) { return; }
 
 		statusEl.textContent = connect
 			? `Connecting your ${account.displayName} account…`
@@ -837,7 +848,7 @@ export class ModelsSection implements SettingsSection {
 		statusEl.style.color = '';
 
 		try {
-			await this._invoke(connect ? 'accounts_connect' : 'accounts_disconnect', { provider: account.provider });
+			await traceDiagnostic(connect ? 'codex-account-connect' : 'codex-account-disconnect', () => this._invoke!(connect ? 'accounts_connect' : 'accounts_disconnect', { provider: account.provider }), undefined, isCodex);
 			// A freshly connected account is useless without models, so pull in
 			// what it can actually reach before re-rendering. Caught locally,
 			// not by the catch below: a model-listing hiccup right after connect
@@ -923,7 +934,7 @@ export class ModelsSection implements SettingsSection {
 		const scrollTop = scroller?.scrollTop ?? 0;
 
 		try {
-			await restartServer();
+			await traceDiagnostic('ai-credential-restart', () => restartServer(), endpoint => endpoint.running && endpoint.port > 0);
 		} catch { /* the chat panel surfaces the disconnected state on its own */ }
 		await this._refreshProviderStatus();
 		if (this._apiKeysContainer) { this._renderApiKeysSection(this._apiKeysContainer); }
@@ -976,11 +987,12 @@ export class ModelsSection implements SettingsSection {
 		if (!this._invoke) { return 0; }
 		let models: ProviderModel[] = [];
 		try {
-			models = (await this._invoke('providers_list_models', { provider }) as ProviderModel[]) || [];
+			models = (await traceDiagnostic('codex-model-catalog', () => this._invoke!('providers_list_models', { provider }) as Promise<ProviderModel[]>, list => Array.isArray(list) && list.length > 0, provider === 'openai')) || [];
 		} catch {
 			models = [];
 		}
 		if (models.length === 0) {
+			diagnosticSpan('codex-model-fallback', provider === 'openai').ready();
 			models = ModelsSection.FALLBACK_ACCOUNT_MODELS[provider] ?? [];
 		}
 		// Record names even for models already known, so a stale entry added by
