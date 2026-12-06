@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { copyExtensionCatalog } from './setup-extensions.mjs';
 
 const DIST_DIR = 'dist';
 const ASSETS_DIR = path.join(DIST_DIR, 'assets');
@@ -40,7 +41,7 @@ function getFileSizes(dir, extension) {
 
 // Copy extensions
 if (fs.existsSync('extensions')) {
-  fs.cpSync('extensions', path.join(DIST_DIR, 'extensions'), { recursive: true, force: true });
+  copyExtensionCatalog('extensions', path.join(DIST_DIR, 'extensions'));
 }
 if (fs.existsSync('extensions-meta.json')) {
   fs.copyFileSync('extensions-meta.json', path.join(DIST_DIR, 'extensions-meta.json'));

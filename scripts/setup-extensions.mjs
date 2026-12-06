@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readSync, closeSync, readdirSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, closeSync, readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { execFileSync } from 'node:child_process';
@@ -41,6 +41,30 @@ export function downloadArchive(url, target, run = execFileSync) {
   ], { stdio: 'inherit' });
 }
 
+export function extractArchive(stage, run = execFileSync) {
+  // GNU tar in Git for Windows treats "C:..." as a remote archive host.
+  // Use only a relative archive name and the process working directory.
+  const fixture = `${subtree}/terminal-suggest/src/test/fixtures/symlink-test`;
+  run('tar', ['-xzf', 'vscode.tar.gz', '--exclude', fixture, '--exclude', `${fixture}/*`, subtree], {
+    cwd: stage, stdio: 'inherit',
+  });
+}
+
+export function copyExtensionCatalog(source, destination, log = console) {
+  // Upstream source includes symlink test fixtures. A copied link can point
+  // into the deleted extraction directory and break Tauri's asset traversal.
+  // Never bundle symlinks in the WebView's static extension resources.
+  mkdirSync(destination, { recursive: true });
+  cpSync(source, destination, {
+    recursive: true, force: true,
+    filter(path) {
+      if (!lstatSync(path).isSymbolicLink()) return true;
+      log.warn(`Skipping non-portable extension symlink: ${path}`);
+      return false;
+    },
+  });
+}
+
 function verifyGzip(archive) {
   const fd = openSync(archive, 'r');
   try {
@@ -63,8 +87,7 @@ export function setupBuiltinExtensions({
     return;
   }
   const publish = source => {
-    mkdirSync(destination, { recursive: true });
-    cpSync(source, destination, { recursive: true, force: true });
+    copyExtensionCatalog(source, destination, log);
     log.log(`Done — ${countCatalog(destination)} extensions installed.`);
   };
   for (const candidate of candidates) {
@@ -88,7 +111,7 @@ export function setupBuiltinExtensions({
           download(url, archive);
           verifyGzip(archive);
           log.log('Extracting and validating extension catalog...');
-          execFileSync('tar', ['-xzf', archive, '-C', stage, subtree], { stdio: 'inherit' });
+          extractArchive(stage);
           if (!hasFullCatalog(catalog)) throw new Error('Archive contains an incomplete extension catalog');
         } catch (error) {
           lastError = error;

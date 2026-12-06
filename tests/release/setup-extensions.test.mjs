@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, existsSync, rmSync, symlinkSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
@@ -24,7 +24,7 @@ async function fixture(run) {
     const subtree = `vscode-${VSCODE_VERSION}/extensions`;
     catalog(join(source, subtree));
     const archive = join(root, 'valid.tar.gz');
-    execFileSync('tar', ['-czf', archive, '-C', source, subtree]);
+    execFileSync('tar', ['-czf', '../valid.tar.gz', subtree], { cwd: source });
     await run({ root, archive, setup: options => setupBuiltinExtensions({ root, candidates: [], log, ...options }) });
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -86,4 +86,40 @@ test('curl rejects HTTP errors and has bounded retries and timeouts', async () =
   for (const flag of ['--fail', '--location', '--retry', '--retry-all-errors', '--connect-timeout', '--max-time', '--retry-max-time']) {
     expect(args).toContain(flag);
   }
+});
+
+test('archive extraction uses a local relative filename, even on a Windows drive', async () => {
+  const { extractArchive } = await import('../../scripts/setup-extensions.mjs');
+  const stage = 'C:\\Users\\runner\\AppData\\Local\\Temp\\sidex';
+  let call;
+  extractArchive(stage, (command, args, options) => { call = { command, args, options }; });
+  expect(call.command).toBe('tar');
+  expect(call.args[1]).toBe('vscode.tar.gz');
+  expect(call.options.cwd).toBe(stage);
+  expect(call.args.some(arg => arg.includes('terminal-suggest/src/test/fixtures/symlink-test'))).toBe(true);
+});
+
+test('source-only symlink fixtures are excluded from the extracted extension catalog', () => fixture(({ root, archive, setup }) => {
+  const fixtureDir = join(root, 'source', 'vscode-1.115.0', 'extensions', 'terminal-suggest', 'src', 'test', 'fixtures', 'symlink-test');
+  mkdirSync(fixtureDir, { recursive: true });
+  writeFileSync(join(fixtureDir, 'fixture.txt'), 'not a runtime asset');
+  execFileSync('tar', ['-czf', '../valid.tar.gz', 'vscode-1.115.0/extensions'], { cwd: join(root, 'source') });
+  setup({ download(_url, target) { copyFileSync(archive, target); } });
+  expect(existsSync(join(root, 'extensions', 'terminal-suggest', 'src', 'test', 'fixtures', 'symlink-test', 'fixture.txt'))).toBe(false);
+}));
+
+test.skipIf(process.platform === 'win32')('copying local or cached extensions never publishes dangling symlinks to dist', async () => {
+  const { copyExtensionCatalog } = await import('../../scripts/setup-extensions.mjs');
+  await fixture(({ root, setup }) => {
+    const source = join(root, 'local');
+    catalog(source);
+    const link = join(source, 'extra-0', 'broken.sh');
+    symlinkSync('missing.sh', link);
+    setup({ candidates: [source], download() { throw new Error('unexpected network'); } });
+    expect(() => lstatSync(join(root, 'extensions', 'extra-0', 'broken.sh'))).toThrow();
+    symlinkSync('missing.sh', join(root, 'extensions', 'extra-1', 'broken.sh'));
+    copyExtensionCatalog(join(root, 'extensions'), join(root, 'dist', 'extensions'), log);
+    expect(() => lstatSync(join(root, 'dist', 'extensions', 'extra-1', 'broken.sh'))).toThrow();
+    expect(existsSync(join(root, 'dist', 'extensions', 'extra-0', 'package.json'))).toBe(true);
+  });
 });
