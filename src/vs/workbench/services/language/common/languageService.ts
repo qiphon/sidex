@@ -11,7 +11,7 @@ import {
 import { joinPath } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
 import { builtinExtensionsPath, FileAccess } from '../../../../base/common/network.js';
-import { builtinVueLanguage } from '../../textMate/common/builtinVueGrammar.js';
+import { builtinVueLanguages } from '../../textMate/common/builtinVueGrammar.js';
 import { ILanguageExtensionPoint, ILanguageService } from '../../../../editor/common/languages/language.js';
 import { LanguageService } from '../../../../editor/common/services/languageService.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
@@ -303,11 +303,11 @@ export class WorkbenchLanguageService extends LanguageService {
 		this._extensionService = extensionService;
 		// Restored .vue documents must have a language before the async extension
 		// scan completes. The user's files.associations still takes precedence.
-		const vueLanguage = builtinVueLanguage(globalThis._VSCODE_FILE_ROOT ? FileAccess.asBrowserUri(builtinExtensionsPath) : undefined);
-		this._registry.setDynamicLanguages([vueLanguage]);
+		const vueLanguages = builtinVueLanguages(globalThis._VSCODE_FILE_ROOT ? FileAccess.asBrowserUri(builtinExtensionsPath) : undefined);
+		this._registry.setDynamicLanguages(vueLanguages);
 
 		languagesExtPoint.setHandler((extensions: readonly IExtensionPointUser<IRawLanguageExtensionPoint[]>[]) => {
-			const allValidLanguages: ILanguageExtensionPoint[] = [vueLanguage];
+			const allValidLanguages: ILanguageExtensionPoint[] = [...vueLanguages];
 
 			for (let i = 0, len = extensions.length; i < len; i++) {
 				const extension = extensions[i];

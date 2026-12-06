@@ -126,6 +126,13 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 		this._styleElement.className = 'vscode-tokens-styles';
 
 		this._logService.info('[SideX-TextMate] TextMateTokenizationFeature constructed');
+		// Register the small packaged grammar catalog immediately, without waiting
+		// for extension discovery or an extension-host startup. Later extension
+		// contributions replace the provisional factories and replay live models.
+		if (globalThis._VSCODE_FILE_ROOT && this._languageService.isRegisteredLanguageId('vue')) {
+			this._handleGrammarsExtPoint([]);
+			this._logService.info('[SideX-TextMate] Vue bootstrap grammar and embedded languages registered');
+		}
 		grammarsExtPoint.setHandler(extensions => {
 			this._logService.info(
 				`[SideX-TextMate] grammarsExtPoint delivered ${extensions.length} extension(s) with grammars`

@@ -87,3 +87,45 @@ test('Vue is a default language before extension scanning, and missing contribut
   const {factory} = await makeFactory(augmented);
   try { await assertVueColors(factory); } finally { factory.dispose(); }
 });
+
+test('cold start without extension contributions still colors all Vue embedded languages', async () => {
+  const { builtinVueLanguages, ensureBuiltinVueGrammar } = await import('../../src/vs/workbench/services/textMate/common/builtinVueGrammar.ts');
+  const cold = new LanguagesRegistry(false);
+  try {
+    cold.setDynamicLanguages(builtinVueLanguages(base));
+    for (const id of ['vue', 'html', 'typescript', 'typescriptreact', 'javascript', 'javascriptreact', 'css', 'scss']) {
+      assert.ok(cold.isRegisteredLanguageId(id), `early language missing: ${id}`);
+    }
+    const defs = ensureBuiltinVueGrammar([], base, cold.languageIdCodec);
+    for (const scope of ['text.html.vue', 'text.html.basic', 'source.ts', 'source.tsx', 'source.js', 'source.js.jsx', 'source.css', 'source.css.scss']) {
+      assert.ok(defs.some(def => def.scopeName === scope), `early grammar missing: ${scope}`);
+    }
+    const {factory} = await makeFactory(defs);
+    try {
+      factory.setTheme({settings}, undefined);
+      const result = await factory.createGrammar('vue', cold.languageIdCodec.encodeLanguageId('vue'));
+      let state = result.initialState;
+      const tokenize = line => {
+        const tokens = result.grammar.tokenizeLine(line, state);
+        state = tokens.ruleStack;
+        return tokens.tokens;
+      };
+      const samples = [
+        ['<template><div v-if="count > 42">{{ count }}</div></template>', 'constant.numeric'],
+        ['<script setup lang="ts">', 'entity.name.tag'],
+        ['const amount: number = 42;', 'constant.numeric'],
+        ['</script>', 'entity.name.tag'],
+        ['<style scoped lang="scss">', 'entity.name.tag'],
+        ['$accent: red;', 'variable'],
+      ];
+      for (const [line, scope] of samples) assert.ok(tokenize(line).some(t => t.scopes.some(s => s.includes(scope))), `${line}: ${scope}`);
+    } finally { factory.dispose(); }
+  } finally { cold.dispose(); }
+});
+
+test('workbench registers packaged fallback grammars before waiting for the extension point', () => {
+  const source = fs.readFileSync('src/vs/workbench/services/textMate/browser/textMateTokenizationFeatureImpl.ts', 'utf8');
+  assert.match(source, /this\._handleGrammarsExtPoint\(\[\]\);[\s\S]*?grammarsExtPoint\.setHandler/);
+  const languageService = fs.readFileSync('src/vs/workbench/services/language/common/languageService.ts', 'utf8');
+  assert.match(languageService, /builtinVueLanguages\([\s\S]*?_registry\.setDynamicLanguages\([\s\S]*?languagesExtPoint\.setHandler/);
+});
