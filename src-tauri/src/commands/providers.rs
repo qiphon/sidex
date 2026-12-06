@@ -500,6 +500,81 @@ fn resolve_direct_credential(store: &SecretsStore, id: &str) -> Option<ResolvedP
     None
 }
 
+const SELF_CHECK_CONSENT: &str = "sidex.self-check.ai-enabled";
+
+#[tauri::command]
+pub fn self_check_ai_enabled(store: State<'_, Arc<SecretsStore>>) -> Result<bool, String> {
+    store.inner.get_plain(SELF_CHECK_CONSENT)
+        .map(|v| v.as_deref() == Some("1"))
+        .map_err(|_| "Self-check preference unavailable".to_string())
+}
+
+#[tauri::command]
+pub fn self_check_set_ai_enabled(store: State<'_, Arc<SecretsStore>>, enabled: bool) -> Result<(), String> {
+    store.inner.set_plain(SELF_CHECK_CONSENT, if enabled { "1" } else { "0" })
+        .map_err(|_| "Could not save self-check preference".to_string())
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelfCheckObservation {
+    id: String,
+    status: String,
+}
+
+fn valid_self_check_observations(observations: &[SelfCheckObservation]) -> bool {
+    const IDS: [&str; 4] = ["ai-server", "extension-host", "editor-tokenization", "startup-services"];
+    observations.len() == IDS.len() && IDS.iter().all(|id| {
+        observations.iter().filter(|o| o.id.as_str() == *id).count() == 1
+    }) && observations.iter().all(|o| matches!(o.status.as_str(), "ok" | "warning" | "error" | "unknown"))
+}
+
+/// Read-only analysis using a public API key. The private CLI-account endpoint,
+/// custom provider URLs, user files, raw logs and agent tools are not involved.
+#[tauri::command]
+pub async fn self_check_ai_summary(
+    store: State<'_, Arc<SecretsStore>>,
+    observations: Vec<SelfCheckObservation>,
+) -> Result<String, String> {
+    if !valid_self_check_observations(&observations) {
+        return Err("Invalid self-check observations".into());
+    }
+    if store.inner.get_plain(SELF_CHECK_CONSENT).ok().flatten().as_deref() != Some("1") || provider_disabled(&store, "openai") {
+        return Err("AI self-check disabled".into());
+    }
+    static REQUEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _request = REQUEST.try_lock().map_err(|_| "Self-check already in progress".to_string())?;
+    let credential = resolve_direct_credential(&store, "openai")
+        .filter(|c| c.base_url.trim_end_matches('/') == "https://api.openai.com/v1" && c.auth_mode == AUTH_API_KEY)
+        .ok_or_else(|| "Official OpenAI API key required".to_string())?;
+    let key = credential.api_key.ok_or_else(|| "OpenAI API key required".to_string())?;
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(25))
+        .redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "AI client unavailable".to_string())?;
+    let payload = serde_json::json!({
+        "model": "gpt-5.6-sol",
+        "instructions": "Summarize the SideX diagnostic status list in Chinese. Explain likely issues and safe manual next steps. Distinguish unknown from failed. Do not claim to have inspected other data or fixed anything. No tools or command execution.",
+        "input": serde_json::to_string(&observations).map_err(|_| "Diagnostic serialization failed")?,
+        "reasoning": {"effort": "none"},
+        "store": false,
+        "max_output_tokens": 600
+    });
+    let response = client.post("https://api.openai.com/v1/responses").bearer_auth(key)
+        .header("Content-Type", "application/json").body(payload.to_string()).send().await
+        .map_err(|_| "AI analysis request failed".to_string())?;
+    if !response.status().is_success() { return Err("AI analysis unavailable".into()); }
+    let body: serde_json::Value = serde_json::from_str(&response.text().await.map_err(|_| "AI response unavailable")?)
+        .map_err(|_| "Invalid AI response")?;
+    if body.get("status").and_then(|v| v.as_str()) != Some("completed") { return Err("AI analysis incomplete".into()); }
+    let summary: String = body.get("output").and_then(|v| v.as_array()).into_iter().flatten()
+        .filter(|item| item.get("type").and_then(|v| v.as_str()) == Some("message"))
+        .flat_map(|item| item.get("content").and_then(|v| v.as_array()).into_iter().flatten())
+        .filter(|item| item.get("type").and_then(|v| v.as_str()) == Some("output_text"))
+        .filter_map(|item| item.get("text").and_then(|v| v.as_str()))
+        .collect::<Vec<_>>().join("\n").chars().take(4000).collect();
+    if summary.trim().is_empty() { return Err("AI response empty".into()); }
+    Ok(summary)
+}
+
 /// A connected Claude Code / Codex login. Independent of the API-key toggle:
 /// Connect is the opt-in, not the Anthropic/OpenAI row above it.
 fn resolve_cli_credential(store: &SecretsStore, id: &str) -> Option<ResolvedProvider> {
@@ -1600,6 +1675,17 @@ pub fn server_env(store: &SecretsStore) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_check_accepts_only_complete_fixed_statuses() {
+        let observations = |ids: &[&str], status: &str| ids.iter().map(|id| SelfCheckObservation { id: (*id).to_string(), status: status.to_string() }).collect::<Vec<_>>();
+        let ids = ["ai-server", "extension-host", "editor-tokenization", "startup-services"];
+        assert!(valid_self_check_observations(&observations(&ids, "ok")));
+        assert!(!valid_self_check_observations(&observations(&ids, "raw error")));
+        assert!(!valid_self_check_observations(&observations(&ids[..3], "ok")));
+        assert!(!valid_self_check_observations(&observations(&["ai-server", "ai-server", "editor-tokenization", "startup-services"], "error")));
+        assert!(!valid_self_check_observations(&observations(&["ai-server", "extension-host", "editor-tokenization", "private-path"], "unknown")));
+    }
 
     #[test]
     fn catalog_ids_are_unique() {

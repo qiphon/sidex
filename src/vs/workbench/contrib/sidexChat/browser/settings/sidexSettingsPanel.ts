@@ -15,6 +15,7 @@ import { ToolsSection } from './sections/toolsSection.js';
 import { IndexingSection } from './sections/indexingSection.js';
 import { ConfigurationSection } from './sections/configurationSection.js';
 import { BackupSection } from './sections/backupSection.js';
+import { SelfCheckSection } from './sections/selfCheckSection.js';
 
 export interface NavItem {
 	type?: 'separator';
@@ -38,6 +39,7 @@ const NAV_ITEMS: NavItem[] = [
 	{ id: 'rules', label: 'Customizations', icon: 'codicon-file-text' },
 	{ id: 'tools', label: 'Tools & MCPs', icon: 'codicon-tools' },
 	{ id: 'configuration', label: 'Configuration', icon: 'codicon-gear' },
+	{ id: 'self-check', label: 'AI 自检', icon: 'codicon-pulse' },
 	{ id: 'backup', label: '百度云备份', icon: 'codicon-cloud-upload' },
 	{ type: 'separator' },
 	{ id: 'preferences', label: 'Preferences', icon: 'codicon-settings' },
@@ -676,6 +678,14 @@ export class SidexSettingsPanel extends Disposable {
 		configSec.render(configWrapper);
 		this._sections.push(configSec);
 
+		const selfCheckWrapper = document.createElement('div');
+		selfCheckWrapper.id = 'section-self-check';
+		selfCheckWrapper.className = 'sidex-settings-scroll-section';
+		this._content.appendChild(selfCheckWrapper);
+		const selfCheckSec = new SelfCheckSection(this._getTauriInvoke());
+		selfCheckSec.render(selfCheckWrapper);
+		this._sections.push(selfCheckSec);
+
 		const backupWrapper = document.createElement('div');
 		backupWrapper.id = 'section-backup';
 		backupWrapper.className = 'sidex-settings-scroll-section';
@@ -733,7 +743,7 @@ export class SidexSettingsPanel extends Disposable {
 	close(): void {
 		if (!this._isOpen) { return; }
 		for (const section of this._sections) {
-			if (section instanceof BackupSection) { section.dispose(); }
+			if (section instanceof BackupSection || section instanceof SelfCheckSection) { section.dispose(); }
 		}
 		this._isOpen = false;
 		this._overlay.style.display = 'none';

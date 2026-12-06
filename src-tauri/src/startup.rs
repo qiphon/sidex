@@ -6,6 +6,24 @@ use std::time::Instant;
 struct TraceState {
     enabled: bool,
     early: Vec<(bool, String)>,
+    health: std::collections::BTreeMap<&'static str, &'static str>,
+}
+
+// Only critical, fixed startup stages are retained; per-request diagnostics,
+// optional actions and arbitrary log text are intentionally excluded.
+const HEALTH_SERVICES: &[&str] = &[
+    "frontend-boot", "nls", "workbench-modules", "rust-bridge", "workbench-services", "workbench",
+    "extension-client", "extension-providers", "ai-chat-client", "extension-supervisor", "extension-diagnostics",
+    "settings-state", "wasm-runtime", "textmate", "logging", "app-data",
+    "highlight-theme-restore", "highlight-theme-load", "highlight-grammar-registration", "highlight-oniguruma",
+    "highlight-grammar", "highlight-palette", "highlight-first-tokens", "highlight-worker", "highlight-worker-theme",
+];
+
+pub fn health_snapshot() -> serde_json::Value {
+    let trace = trace_state().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let failed: Vec<_> = trace.health.iter().filter(|(_, state)| **state == "failed").map(|(service, _)| *service).collect();
+    let starting: Vec<_> = trace.health.iter().filter(|(_, state)| **state == "starting").map(|(service, _)| *service).collect();
+    serde_json::json!({ "observed": trace.health.len(), "failed": failed, "starting": starting })
 }
 
 fn trace_state() -> &'static Mutex<TraceState> {
@@ -16,6 +34,9 @@ fn trace_state() -> &'static Mutex<TraceState> {
 fn write_event(service: &str, state: &str, elapsed_ms: u128) {
     let message = format!("[Startup] service={service} state={state} elapsed_ms={elapsed_ms}");
     let mut trace = trace_state().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let (Some(&service), Some(&state)) = (HEALTH_SERVICES.iter().find(|&&s| s == service), ["starting", "ready", "failed"].iter().find(|&&s| s == state)) {
+        trace.health.insert(service, state);
+    }
     if trace.enabled {
         if state == "failed" { log::warn!(target: "sidex_navigation", "{message}"); }
         else { log::info!(target: "sidex_navigation", "{message}"); }
@@ -89,6 +110,16 @@ pub fn forward_child_event(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_snapshot_retains_only_known_latest_stage_status() {
+        frontend_event("highlight-palette", "failed", 1);
+        frontend_event("private-path", "failed", 1);
+        assert!(health_snapshot()["failed"].as_array().unwrap().iter().any(|v| v == "highlight-palette"));
+        assert!(!health_snapshot().to_string().contains("private-path"));
+        frontend_event("highlight-palette", "ready", 2);
+        assert!(!health_snapshot()["failed"].as_array().unwrap().iter().any(|v| v == "highlight-palette"));
+    }
 
     #[test]
     fn forwards_only_allowlisted_metadata() {

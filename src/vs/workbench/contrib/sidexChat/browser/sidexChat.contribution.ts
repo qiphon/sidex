@@ -109,6 +109,7 @@ registerAction2(class extends Action2 {
 
 // Register the status bar entries on startup
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
+import './selfCheckContribution.js';
 import { IDisposable } from '../../../../base/common/lifecycle.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { ICodeEditorService } from '../../../../editor/browser/services/codeEditorService.js';

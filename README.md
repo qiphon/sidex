@@ -83,6 +83,14 @@ Anthropic is called through its native Messages API (`/v1/messages`); every othe
 
 Credentials reach the agent server only through its process environment (`SIDEX_PROVIDER_<PROVIDER>_KEY` / `_BASE_URL` / `_AUTH`), set fresh each time the app starts or restarts it. They're never written to a config file and never sent to the webview.
 
+### Startup self-check
+
+Open **SideX Settings → AI 自检** to see the latest startup diagnostic report, run another check, or save a JSON report. Local checks run once after the workbench has restored, without blocking startup. They inspect the local AI server, extension host, observed critical startup/highlighting stages, and user-level tokenization configuration. Unavailable observations are distinguished from failures.
+
+Optional AI suggestions use the public OpenAI Responses API (`gpt-5.6-sol`) and the OpenAI API key already configured in Models or `OPENAI_API_KEY`. Enable this explicitly in the self-check panel; usage may be billed. A Codex CLI subscription login alone does not enable these additional API requests. Only fixed diagnostic IDs and status codes are sent, never source files, paths, raw logs or credentials in the prompt. The AI has no tools and cannot edit files or settings. Local checks and exports remain available if the network or AI provider fails.
+
+For an invalid `editor.maxTokenizationLineLength` user setting, the report offers a preview of restoring the built-in default (5000). A change requires confirmation and rechecks the current value before writing. No workspace/project settings are changed automatically.
+
 > **Claude Code / Codex CLI logins** are optional, per provider, and off by default. SideX talks to Anthropic and ChatGPT with the same first-party client identity those CLIs use, so a connected login can run models. Usage still counts against that subscription. A billed API key in Settings → Models is the path that does not depend on a CLI login or the provider's consumer terms.
 
 ### Security: this server runs commands on your machine

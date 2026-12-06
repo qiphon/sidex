@@ -6,6 +6,8 @@ At the beginning of every SideX task, read `.agents/skills/sidex-development/SKI
 
 ## Key Commands
 
+The default development and delivery branch is `fix-vue`. For subsequent changes, switch to `fix-vue` and verify its upstream is `origin/fix-vue` before editing, unless the user explicitly requests another branch. Do not push development changes to `fix-ts` by default.
+
 ```bash
 # Install and setup
 bun install --frozen-lockfile
