@@ -8,6 +8,7 @@ import { URI } from '../../../../base/common/uri.js';
 import { IValidEmbeddedLanguagesMap, IValidGrammarDefinition, TMScopeRegistry } from './TMScopeRegistry.js';
 import type { IGrammar, IOnigLib, IRawTheme, Registry, StateStack } from 'vscode-textmate';
 import { bundledVueGrammarContent, isBuiltinVueGrammar, prioritizeBuiltinVueGrammar } from './builtinVueGrammar.js';
+import { vueHighlightSpan, vueScopeSpan } from '../../../../../vue-highlight-log.js';
 
 interface ITMGrammarFactoryHost {
 	logTrace(msg: string): void;
@@ -51,23 +52,36 @@ export class TMGrammarFactory extends Disposable {
 			new vscodeTextmate.Registry({
 				onigLib: onigLib,
 				loadGrammar: async (scopeName: string) => {
+					const readTrace = vueScopeSpan(scopeName, 'read');
 					const grammarDefinition = this._scopeRegistry.getGrammarDefinition(scopeName);
 					if (!grammarDefinition) {
+						readTrace.failed();
 						this._host.logTrace(`No grammar found for scope ${scopeName}`);
 						return null;
 					}
 					const location = grammarDefinition.location;
+					let parseTrace: ReturnType<typeof vueScopeSpan> | undefined;
 					try {
 						const content = await this._host.readFile(location);
+						readTrace.ready();
+						parseTrace = vueScopeSpan(scopeName, 'parse');
 						const parsed = vscodeTextmate.parseRawGrammar(content, location.path);
 						if (isBuiltinVueGrammar(grammarDefinition) && (parsed.scopeName !== scopeName || !parsed.patterns?.length)) {
 							throw new Error('Invalid bundled Vue root grammar');
 						}
+						parseTrace.ready();
 						return parsed;
 					} catch (e) {
+						readTrace.failed();
+						parseTrace?.failed();
 						if (isBuiltinVueGrammar(grammarDefinition)) {
 							this._host.logError(`[SideX-TextMate] Using bundled Vue fallback after resource load failure: ${location}`, e);
-							return vscodeTextmate.parseRawGrammar(bundledVueGrammarContent(), 'vue.tmLanguage.json');
+							const fallback = vueHighlightSpan('vue-highlight-fallback');
+							try {
+								const parsed = vscodeTextmate.parseRawGrammar(bundledVueGrammarContent(), 'vue.tmLanguage.json');
+								fallback.ready();
+								return parsed;
+							} catch (error) { fallback.failed(); throw error; }
 						}
 						this._host.logError(`Unable to load and parse grammar for scope ${scopeName} from ${location}`, e);
 						return null;

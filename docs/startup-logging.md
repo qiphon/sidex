@@ -21,6 +21,25 @@ Early native events are retained in a bounded buffer until persistent logging is
 
 Search for `service=highlight-` to follow the initial theme and syntax pipeline: `highlight-theme-restore`, `highlight-theme-load`, `highlight-grammar-registration`, `highlight-oniguruma`, `highlight-grammar`, `highlight-palette`, `highlight-first-tokens`, and `highlight-model-tokens`. If asynchronous tokenization is enabled, `highlight-worker` and `highlight-worker-theme` report worker initialization and theme acknowledgment. A model may be initialized again when the final theme is published; this is expected. Workbench logs also include grammar counts, palette size and the first encoded token/foreground counts, without logging source text. A canceled model initialization may report `failed` when superseded by the final theme.
 
+## Vue highlighting diagnostics
+
+On the `fix-vue` branch, search `sidex-navigation.log` for `service=vue-highlight-`. Reopen a `.vue` file that contains template directives, a TypeScript script and a style block, without switching themes. The log captures the following stages:
+
+| Stage suffix | What to check |
+|---|---|
+| `language`, `registration` | Vue language and grammar factories registered before or after extension discovery. |
+| `model-language-mismatch` | A `.vue` model is using another language, including an explicit user association. |
+| `read-vue`, `parse-vue` | Resource access and grammar parsing are separate stages; a read failure does not imply a parse failure. |
+| `read-ts`, `parse-ts`, `read-html`, `parse-css`, etc. | Loading of individual embedded grammars, including TSX, JSX and SCSS. |
+| `fallback` | Recovery using the bundled Vue grammar after a load error. |
+| `grammar`, `palette`, `first-tokens` | Tokenizer creation, theme CSS publication and first nonempty encoded tokens. |
+| `embedded-ts`, `embedded-css`, etc. | The tokenizer encountered the corresponding embedded language. |
+| `model-waiting`, `model-no-support`, `model-too-large`, `model-initial-state` | Model is waiting on a lazy factory, lacks a tokenizer, exceeds its size limit, or failed to initialize a tokenizer. |
+| `worker`, `main-thread` | Selected tokenizer path; worker failure causes models to recreate their tokenizer on the main thread. |
+| `model-tokens`, `model-sample-multicolor`, `model-sample-single-color` | First token change applied to the actual model and the number of distinct foreground categories in its first changed-line sample. A single-color sample can be normal (for example a blank line or comment). |
+
+For example, `read-vue failed` followed by `fallback ready` indicates resource recovery. If `grammar ready` occurs but `model-tokens` never becomes ready, investigate token application. Repeated `starting` events after extension discovery or theme changes represent a new tokenizer initialization. The normal console also reports token and foreground counts for the first sample. Persistent events contain only fixed stage names, status and elapsed milliseconds; they never contain document paths or contents.
+
 ## Definition preview
 
 SideX defaults `editor.definitionLinkOpensInPeek` to `true`, so Ctrl/Cmd-click opens the existing Peek Definition widget even for a single definition. F12 retains normal direct navigation; users can override the setting. The widget shows the file name, workspace-relative directory and read-only source preview. Click the title to open the file or press Escape to close the widget.

@@ -5,6 +5,7 @@
 
 import { onUnexpectedError } from '../../../../base/common/errors.js';
 import { startupSpan } from '../../../../../startup-log.js';
+import { vueHighlightSpan } from '../../../../../vue-highlight-log.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { MutableDisposable, DisposableMap } from '../../../../base/common/lifecycle.js';
 import { countEOL } from '../../core/misc/eolCounter.js';
@@ -37,6 +38,7 @@ import { AbstractSyntaxTokenBackend, AttachedViewHandler, AttachedViews } from '
 /** For TextMate */
 export class TokenizerSyntaxTokenBackend extends AbstractSyntaxTokenBackend {
 	private _highlightTrace: ReturnType<typeof startupSpan> | undefined;
+	private _vueHighlightTrace: ReturnType<typeof vueHighlightSpan> | undefined;
 	private _tokenizer: TokenizerWithStateStoreAndTextModel | null = null;
 	protected _backgroundTokenizationState: BackgroundTokenizationState = BackgroundTokenizationState.InProgress;
 	protected readonly _onDidChangeBackgroundTokenizationState: Emitter<void> = this._register(new Emitter<void>());
@@ -100,6 +102,12 @@ export class TokenizerSyntaxTokenBackend extends AbstractSyntaxTokenBackend {
 	public todo_resetTokenization(fireTokenChangeEvent: boolean = true): void {
 		this._highlightTrace?.failed();
 		this._highlightTrace = undefined;
+		this._vueHighlightTrace?.failed();
+		this._vueHighlightTrace = undefined;
+		const isVue = this.getLanguageId() === 'vue';
+		if (!isVue && this._textModel.uri.path.toLowerCase().endsWith('.vue')) {
+			vueHighlightSpan('vue-highlight-model-language-mismatch').failed();
+		}
 		this._tokens.flush();
 		this._debugBackgroundTokens?.flush();
 		if (this._debugBackgroundStates) {
@@ -119,16 +127,21 @@ export class TokenizerSyntaxTokenBackend extends AbstractSyntaxTokenBackend {
 
 		const initializeTokenization = (): [ITokenizationSupport, IState] | [null, null] => {
 			if (this._textModel.isTooLargeForTokenization()) {
+				vueHighlightSpan('vue-highlight-model-too-large', isVue).failed();
 				return [null, null];
 			}
 			const tokenizationSupport = TokenizationRegistry.get(this.getLanguageId());
 			if (!tokenizationSupport) {
+				if (TokenizationRegistry.isResolved(this.getLanguageId())) {
+					vueHighlightSpan('vue-highlight-model-no-support', isVue).failed();
+				} else { vueHighlightSpan('vue-highlight-model-waiting', isVue).ready(); }
 				return [null, null];
 			}
 			let initialState: IState;
 			try {
 				initialState = tokenizationSupport.getInitialState();
 			} catch (e) {
+				vueHighlightSpan('vue-highlight-model-initial-state', isVue).failed();
 				onUnexpectedError(e);
 				return [null, null];
 			}
@@ -138,6 +151,7 @@ export class TokenizerSyntaxTokenBackend extends AbstractSyntaxTokenBackend {
 		const [tokenizationSupport, initialState] = initializeTokenization();
 		if (tokenizationSupport && initialState) {
 			this._highlightTrace = startupSpan('highlight-model-tokens');
+			this._vueHighlightTrace = vueHighlightSpan('vue-highlight-model-tokens', isVue);
 			this._tokenizer = new TokenizerWithStateStoreAndTextModel(
 				this._textModel.getLineCount(),
 				tokenizationSupport,
@@ -188,11 +202,14 @@ export class TokenizerSyntaxTokenBackend extends AbstractSyntaxTokenBackend {
 				this._backgroundTokenizer.value = tokenizationSupport.createBackgroundTokenizer(this._textModel, b);
 			}
 			if (!this._backgroundTokenizer.value && !this._textModel.isTooLargeForTokenization()) {
+				vueHighlightSpan('vue-highlight-main-thread', isVue).ready();
 				this._backgroundTokenizer.value = this._defaultBackgroundTokenizer = new DefaultBackgroundTokenizer(
 					this._tokenizer,
 					b
 				);
 				this._defaultBackgroundTokenizer.handleChanges();
+			} else if (this._backgroundTokenizer.value) {
+				vueHighlightSpan('vue-highlight-worker', isVue).ready();
 			}
 
 			if (
@@ -228,6 +245,7 @@ export class TokenizerSyntaxTokenBackend extends AbstractSyntaxTokenBackend {
 
 	public override dispose(): void {
 		this._highlightTrace?.failed();
+		this._vueHighlightTrace?.failed();
 		super.dispose();
 	}
 
@@ -264,6 +282,16 @@ export class TokenizerSyntaxTokenBackend extends AbstractSyntaxTokenBackend {
 		if (changes.length > 0) {
 			this._highlightTrace?.ready();
 			this._highlightTrace = undefined;
+			if (this._vueHighlightTrace && this.getLanguageId() === 'vue') {
+				const line = changes[0].fromLineNumber;
+				const sample = this._tokens.getTokens('vue', line - 1, this._textModel.getLineContent(line));
+				const colors = new Set<number>();
+				for (let i = 0; i < sample.getCount(); i++) { colors.add(sample.getForeground(i)); }
+				console.info(`[SideX-Vue] first model token update tokens=${sample.getCount()} foregrounds=${colors.size}`);
+				vueHighlightSpan(colors.size > 1 ? 'vue-highlight-model-sample-multicolor' : 'vue-highlight-model-sample-single-color').ready();
+			}
+			this._vueHighlightTrace?.ready();
+			this._vueHighlightTrace = undefined;
 			this._onDidChangeTokens.fire({ semanticTokensApplied: false, ranges: changes });
 		}
 

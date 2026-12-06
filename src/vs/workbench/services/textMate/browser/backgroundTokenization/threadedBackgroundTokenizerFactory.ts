@@ -5,6 +5,7 @@
 
 import { canASAR } from '../../../../../amdX.js';
 import { startupSpan } from '../../../../../../startup-log.js';
+import { vueHighlightSpan } from '../../../../../../vue-highlight-log.js';
 import { DisposableStore, IDisposable, toDisposable } from '../../../../../base/common/lifecycle.js';
 import {
 	AppResourcePath,
@@ -282,6 +283,7 @@ export class ThreadedBackgroundTokenizerFactory implements IDisposable {
 
 	private _fallbackToMainThread(): void {
 		if (this._workerFailed) { return; }
+		vueHighlightSpan('vue-highlight-worker', this._grammarDefinitions.some(def => def.language === 'vue')).failed();
 		this._workerFailed = true;
 		this._disposeWorker();
 		// Existing models recreate their tokenizer and use the default idle tokenizer.

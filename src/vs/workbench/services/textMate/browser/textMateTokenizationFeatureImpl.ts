@@ -5,6 +5,7 @@
 
 import { importAMDNodeModule } from '../../../../amdX.js';
 import { startupSpan } from '../../../../../startup-log.js';
+import { vueHighlightSpan, logVueEmbeddedLanguage } from '../../../../../vue-highlight-log.js';
 import { IModelService } from '../../../../editor/common/services/model.js';
 import * as domStylesheets from '../../../../base/browser/domStylesheets.js';
 import { equals as equalArray } from '../../../../base/common/arrays.js';
@@ -169,6 +170,7 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 
 	private _handleGrammarsExtPoint(extensions: readonly IExtensionPointUser<ITMSyntaxExtensionPoint[]>[]): void {
 		const trace = startupSpan('highlight-grammar-registration');
+		const vueTrace = vueHighlightSpan('vue-highlight-registration');
 		this._grammarDefinitions = null;
 		if (this._grammarFactory) {
 			this._grammarFactory.dispose();
@@ -207,6 +209,7 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 			TokenizationRegistry.getOrCreate(createdMode);
 		}
 		this._logService.info(`[SideX-TextMate] registered grammars=${this._grammarDefinitions.length} replayed_languages=${requested.size}`);
+		if (registeredLanguages.has('vue')) { vueTrace.ready(); } else { vueTrace.failed(); }
 		trace.ready();
 	}
 
@@ -365,10 +368,13 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 	}
 
 	private async _createTokenizationSupport(languageId: string): Promise<(ITokenizationSupport & IDisposable) | null> {
+		const vueTrace = vueHighlightSpan('vue-highlight-grammar', languageId === 'vue');
 		if (!this._languageService.isRegisteredLanguageId(languageId)) {
+			vueTrace.failed();
 			return null;
 		}
 		if (!this._canCreateGrammarFactory()) {
+			vueTrace.failed();
 			return null;
 		}
 
@@ -376,12 +382,14 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 		try {
 			const grammarFactory = await this._getOrCreateGrammarFactory();
 			if (!grammarFactory.has(languageId)) {
+				vueTrace.failed();
 				trace.failed();
 				return null;
 			}
 			const encodedLanguageId = this._languageService.languageIdCodec.encodeLanguageId(languageId);
 			const r = await grammarFactory.createGrammar(languageId, encodedLanguageId);
 			if (!r.grammar) {
+				vueTrace.failed();
 				trace.failed();
 				return null;
 			}
@@ -393,7 +401,8 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 			);
 			const store = new DisposableStore();
 			const firstTokens = startupSpan('highlight-first-tokens');
-			store.add({ dispose: () => firstTokens.failed() });
+			const vueTokens = vueHighlightSpan('vue-highlight-first-tokens', languageId === 'vue');
+			store.add({ dispose: () => { firstTokens.failed(); vueTokens.failed(); } });
 			const tokenization = store.add(
 				new TextMateTokenizationSupport(
 					r.grammar,
@@ -415,11 +424,13 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 						for (let i = 1; i < tokens.length; i += 2) { foregrounds.add(TokenMetadata.getForeground(tokens[i])); }
 						this._logService.info(`[SideX-TextMate] first tokens language=${languageId} tokens=${tokens.length / 2} foregrounds=${foregrounds.size}`);
 						firstTokens.ready();
+						vueTokens.ready();
 					}
 				)
 			);
 			store.add(
 				tokenization.onDidEncounterLanguage(encodedLanguageId => {
+					if (languageId === 'vue') { logVueEmbeddedLanguage(this._languageService.languageIdCodec.decodeLanguageId(encodedLanguageId)); }
 					if (!this._encounteredLanguages[encodedLanguageId]) {
 						const languageId = this._languageService.languageIdCodec.decodeLanguageId(encodedLanguageId);
 						this._encounteredLanguages[encodedLanguageId] = true;
@@ -429,9 +440,11 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 			);
 
 			trace.ready();
+			vueTrace.ready();
 			this._logService.info(`[SideX-TextMate] grammar ready language=${languageId} source=${r.sourceExtensionId ?? 'unknown'} embedded=${r.containsEmbeddedLanguages}`);
 			return new TokenizationSupportWithLineLimit(encodedLanguageId, tokenization, store, maxTokenizationLineLength);
 		} catch (err) {
+			vueTrace.failed();
 			trace.failed();
 			if (err.message && err.message === missingTMGrammarErrorMessage) {
 				return null;
@@ -459,6 +472,7 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 		}
 		this._currentTheme = { name: colorTheme.label, settings: colorTheme.tokenColors };
 		const trace = startupSpan('highlight-palette');
+		const vuePalette = vueHighlightSpan('vue-highlight-palette', this._languageService.isRegisteredLanguageId('vue'));
 		this._currentTokenColorMap = colorTheme.tokenColorMap;
 		this._currentTokenFontMap = colorTheme.tokenFontMap;
 
@@ -473,6 +487,7 @@ export class TextMateTokenizationFeature extends Disposable implements ITextMate
 		}
 		TokenizationRegistry.setColorMap(colorMap);
 		this._logService.info(`[SideX-TextMate] published palette colors=${colorMap.length} rules=${this._currentTheme.settings.length} css_bytes=${colorCssRules.length + fontCssRules.length}`);
+		if (colorMap.length > 2 && colorCssRules.length > 0) { vuePalette.ready(); } else { vuePalette.failed(); }
 		trace.ready();
 	}
 

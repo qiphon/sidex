@@ -12,6 +12,7 @@ import { joinPath } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
 import { builtinExtensionsPath, FileAccess } from '../../../../base/common/network.js';
 import { builtinVueLanguages } from '../../textMate/common/builtinVueGrammar.js';
+import { vueHighlightSpan } from '../../../../../vue-highlight-log.js';
 import { ILanguageExtensionPoint, ILanguageService } from '../../../../editor/common/languages/language.js';
 import { LanguageService } from '../../../../editor/common/services/languageService.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
@@ -304,7 +305,9 @@ export class WorkbenchLanguageService extends LanguageService {
 		// Restored .vue documents must have a language before the async extension
 		// scan completes. The user's files.associations still takes precedence.
 		const vueLanguages = builtinVueLanguages(globalThis._VSCODE_FILE_ROOT ? FileAccess.asBrowserUri(builtinExtensionsPath) : undefined);
+		const vueTrace = vueHighlightSpan('vue-highlight-language');
 		this._registry.setDynamicLanguages(vueLanguages);
+		if (this.isRegisteredLanguageId('vue')) { vueTrace.ready(); } else { vueTrace.failed(); }
 
 		languagesExtPoint.setHandler((extensions: readonly IExtensionPointUser<IRawLanguageExtensionPoint[]>[]) => {
 			const allValidLanguages: ILanguageExtensionPoint[] = [...vueLanguages];

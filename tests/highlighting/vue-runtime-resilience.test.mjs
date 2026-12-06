@@ -76,6 +76,24 @@ test('Vue grammar remains usable when the packaged Vue grammar URL cannot be rea
   finally { factory.dispose(); }
 });
 
+test('Vue runtime logs distinguish resource read failure from successful fallback and embedded grammar loading', async () => {
+  const previous = globalThis.__TAURI_INTERNALS__;
+  const events = [];
+  globalThis.__TAURI_INTERNALS__ = {invoke: async (command, args) => { if (command === 'startup_report') events.push(args); }};
+  try {
+    const {factory} = await makeFactory(definitions, true);
+    try {
+      await assertVueColors(factory);
+      const observed = (service, state) => events.some(e => e.service === service && e.state === state);
+      assert.ok(observed('vue-highlight-read-vue', 'failed'));
+      assert.ok(observed('vue-highlight-fallback', 'ready'));
+      assert.ok(observed('vue-highlight-read-ts', 'ready'));
+      assert.ok(observed('vue-highlight-parse-ts', 'ready'));
+      assert.ok(events.every(e => Object.keys(e).sort().join(',') === 'elapsedMs,service,state'));
+    } finally { factory.dispose(); }
+  } finally { globalThis.__TAURI_INTERNALS__ = previous; }
+});
+
 test('Vue is a default language before extension scanning, and missing contribution is restored', async () => {
   const { builtinVueLanguage, ensureBuiltinVueGrammar } = await import('../../src/vs/workbench/services/textMate/common/builtinVueGrammar.ts');
   const cold = new LanguagesRegistry(false);
