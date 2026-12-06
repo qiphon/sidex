@@ -41,10 +41,9 @@ After completing any code modification task, **must push to remote**:
 - Use project skill: `.agents/skills/sidex-development/SKILL.md`
 - Check `git status --porcelain=v1 -b` - if ahead of remote, auto push
 - Push command: `git push` or `git push -u origin <branch>`
-- After GitHub Actions confirms a run for the pushed SHA, cancel older queued or running push-triggered runs for that workflow on the same branch. Follow the canonical skill to check scope and verify cancellation.
-- After each successful push, check GitHub Actions for the exact remote SHA every 3 minutes, with a maximum of 40 minutes of elapsed monitoring time per development task. Diagnose and repair code-caused failures while time remains, re-test, re-commit and re-push without resetting the deadline. At the deadline, report the last observed status and stop polling; do not cancel the remote build. Follow the canonical skill for blockers and cancellation.
-- As soon as all required GitHub Actions jobs for the latest pushed SHA are confirmed successful, immediately stop polling and report the result. Do not perform another wait or confirmation check; 40 minutes is only an upper limit.
-- As soon as any required job or step fails, immediately stop polling that SHA and begin diagnosis and repair. Do not wait for the other platforms or poll the failed SHA again. Resume monitoring only for a newly pushed repair SHA, within the original deadline.
+- After the last successful push in a development task, wait **15 minutes (900 seconds)** from push completion, then perform exactly one GitHub Actions status check for the latest remote SHA. Do not make an immediate Actions query, repeat the check, or poll while any job is queued or running. Cancel any pending check for a superseded push and reset the 15-minute timer for the new final SHA.
+- Report the result of that single check even if jobs are still running or no workflow has been dispatched. If any required job failed, inspect its available logs and repair code-caused failures; only a newly pushed repair commit starts another independent 15-minute single-check timer. Do not check the same SHA again automatically.
+- Use workflow concurrency to handle superseded runs; do not add status polling for cancellation. Follow the canonical skill for blockers and any explicitly requested manual cancellation or verification.
 - Workflow changes (`.github/workflows/`) require explicit user approval; do not push a partial change when the matching workflow migration is necessary for CI.
 
 ## Important Constraints
