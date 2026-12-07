@@ -748,6 +748,14 @@ pub async fn extension_platform_bootstrap(
     >,
 ) -> Result<serde_json::Value, String> {
     let started = std::time::Instant::now();
+    // Multiple desktop windows share a single supervisor and WASM runtime.
+    // Only callers which overlapped the current bootstrap reuse its snapshot.
+    let mut bootstrap_result = supervisor.bootstrap_result.lock().await;
+    if let Some((completed_at, result)) = bootstrap_result.as_ref() {
+        if *completed_at >= started {
+            return Ok(result.clone());
+        }
+    }
     log::info!(target: "sidex_navigation", "[ExtPlatform] bootstrap received");
     log::info!(target: "sidex_navigation", "[ExtPlatform] catalog scan started");
     let paths = extension_search_paths(&app);
@@ -846,7 +854,7 @@ pub async fn extension_platform_bootstrap(
                     Ok(()) => loaded += 1,
                     Err(error) => {
                         failed += 1;
-                        log::warn!("[platform] failed to load WASM ext {}: {error}", manifest.id);
+                        log::warn!(target: "sidex_navigation", "[ExtPlatform] failed to load WASM ext {}: {error}", manifest.id);
                     }
                 }
             }
@@ -892,6 +900,7 @@ pub async fn extension_platform_bootstrap(
         "initDataJson": init_data_json,
     });
     log::info!(target: "sidex_navigation", "[ExtPlatform] bootstrap complete js_listening={} typescript_component_loaded={typescript_loaded} background_wasm={background_wasm} elapsed_ms={}", port.is_some(), started.elapsed().as_millis());
+    *bootstrap_result = Some((std::time::Instant::now(), bootstrap.clone()));
     Ok(bootstrap)
 }
 

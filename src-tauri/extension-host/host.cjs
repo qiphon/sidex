@@ -5069,6 +5069,7 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
     log(`failed to parse init data: ${e.message}`);
   }
 
+  const initialActivations = [];
   if (initData && initData.extensions) {
     const skipPrefixes = [
       'anysphere.cursor',
@@ -5110,15 +5111,30 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
           activationEvents.includes('*') ||
           activationEvents.length === 0
         ) {
-          host._activateExtension(manifest.id).catch((e) => {
-            log(`auto-activate failed ${manifest.id}: ${e.message}`);
-          });
+          initialActivations.push(manifest.id);
         }
       } catch (e) {
         log(`load extension failed ${extPath}: ${e.message}`);
       }
     }
   }
+
+  let initialActivationsScheduled = false;
+  const scheduleInitialActivations = () => {
+    if (initialActivationsScheduled) return;
+    initialActivationsScheduled = true;
+    // Yield between plugin modules; synchronous plugin loading must not hold
+    // the initial IPC state response behind the entire extension catalog.
+    const runNext = () => {
+      const extensionId = initialActivations.shift();
+      if (!extensionId) return;
+      host._activateExtension(extensionId).catch(e => log(`auto-activate failed ${extensionId}: ${e.message}`));
+      setImmediate(runNext);
+    };
+    setImmediate(runNext);
+  };
+  const startupFallback = setTimeout(scheduleInitialActivations, 2000);
+  startupFallback.unref?.();
 
   setTimeout(() => {
     if (!host._initialEditorsReceived) {
@@ -5179,6 +5195,7 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
       const reply = host.handleMessage(msg);
       if (reply && typeof reply.then === 'function') reply.then(send, fail);
       else send(reply);
+      if (msg.type === 'getExtensionState') scheduleInitialActivations();
     } catch { fail(); }
   });
 

@@ -171,6 +171,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}>();
 	private _connected = false;
 	private _handshakeSeen = false;
+	private _workerReady = false;
+	private readonly _pendingInstalledExtensions = new Map<string, InstallExtensionResult>();
 	private _handshakeTimer: ReturnType<typeof setTimeout> | undefined;
 	private _providerRegistrations: IDisposable[] = [];
 	private readonly _providerRequestQueue = new ProviderRequestQueue();
@@ -273,18 +275,24 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	private async _hotLoadInstalledExtension(result: InstallExtensionResult): Promise<void> {
 		const extId = result.identifier.id;
+		const key = extId.toLowerCase();
+		if (!this._connected || !this._workerReady) {
+			this._pendingInstalledExtensions.set(key, result);
+			this.logService.info(`[ExtHost] Queued hot-load for ${extId} until worker readiness`);
+			return;
+		}
 		try {
 			const { invoke } = await import('@tauri-apps/api/core');
 
 			const source = result.source;
 			let installed: { id: string; path: string } | undefined;
 
-			if (source && !URI.isUri(source) && (source as IGalleryExtension).assets?.download?.uri) {
+			if (result.local?.location.scheme === 'file') {
+				installed = { id: extId, path: result.local.location.fsPath };
+			} else if (source && !URI.isUri(source) && (source as IGalleryExtension).assets?.download?.uri) {
 				const downloadUrl = (source as IGalleryExtension).assets.download.uri;
 				this.logService.info(`[ExtHost] Downloading extension ${extId} from gallery`);
 				installed = await invoke<{ id: string; path: string }>('install_extension_from_url', { url: downloadUrl });
-			} else if (result.local?.location.scheme === 'file') {
-				installed = { id: extId, path: result.local.location.fsPath };
 			}
 
 			if (!installed?.path) {
@@ -307,6 +315,12 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._send({ id: this._nextId(), type: 'activateExtension', params: { extensionId: loadResult.extensionId } });
 			}
 		} catch (err: any) {
+			if (!this._connected || !this._workerReady) {
+				if (!this._pendingInstalledExtensions.has(key)) {
+					this._pendingInstalledExtensions.set(key, result);
+				}
+				return;
+			}
 			this.logService.warn(`[ExtHost] Failed to hot-load ${extId}: ${err?.message ?? err}`);
 		}
 	}
@@ -326,6 +340,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	private async _removeUninstalledExtension(event: DidUninstallExtensionEvent): Promise<void> {
 		const extId = event.identifier.id;
+		this._pendingInstalledExtensions.delete(extId.toLowerCase());
 		try {
 			const { invoke } = await import('@tauri-apps/api/core');
 			await invoke('uninstall_extension', { extensionId: extId });
@@ -854,6 +869,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			ws.onopen = () => {
 				this._connected = true;
 				this._handshakeSeen = false;
+				this._workerReady = false;
 				this._reconnectAttempts = 0;
 				this.logService.info('[ExtHost] WebSocket open; waiting for handshake');
 				const workspaceFolders = this.workspaceContextService
@@ -863,9 +879,6 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					.filter(uri => uri.scheme === 'file')
 					.map(uri => uri.fsPath);
 				this._send({ id: this._nextId(), type: 'initialize', params: { extensionPaths: [], workspaceFolders } });
-				this._syncOpenDocuments();
-				this._syncActiveEditor();
-				this._startEditorTracking();
 			};
 
 			ws.onmessage = (event) => {
@@ -1046,7 +1059,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				break;
 			}
 			case 'sidex:handshake':
-				this._onHandshake(msg as HandshakeMessage);
+				void this._onHandshake(msg as HandshakeMessage).catch(error => this.logService.warn('[ExtHost] Handshake initialization failed', error));
 				break;
 			case 'extensionActivated':
 				this._activatedCount++;
@@ -1488,7 +1501,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		return undefined;
 	}
 
-	private _onHandshake(msg: HandshakeMessage): void {
+	private _onHandshake(msg: HandshakeMessage): Promise<void> {
 		clearTimeout(this._handshakeTimer);
 		this._handshakeSeen = true;
 		this._extensionCount = msg.extensionCount;
@@ -1500,36 +1513,51 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._capabilityRetryTimer = undefined;
 		this.logService.info(`[ExtHost] handshake received extensions=${msg.extensionCount}; waiting for extension worker state`);
 
-		this._request('resetPanels', {}, { timeoutMs: 3000, allowBeforeHandshake: true }).catch(() => {});
-
-		for (const ext of msg.extensions) {
-			this._send({ id: this._nextId(), type: 'activateExtension', params: { extensionId: ext.id } });
-		}
-
-		this._syncExtensionState();
-
-		setTimeout(() => {
-			if (!this._capabilitiesQueried) {
-				this._queryAndRegisterProviders();
+		const socket = this._ws;
+		const waitForWorker = async (attempt: number): Promise<void> => {
+			const ready = await this._syncExtensionState();
+			if (socket !== this._ws || !this._handshakeSeen) { return; }
+			if (!ready) {
+				if (attempt < 5) {
+					setTimeout(() => {
+						if (socket === this._ws && this._handshakeSeen) {
+							void waitForWorker(attempt + 1).catch(error => this.logService.warn('[ExtHost] Worker readiness retry failed', error));
+						}
+					}, 1000);
+				}
+				return;
 			}
-		}, 3000);
+			this._request('resetPanels', {}, { timeoutMs: 3000, allowBeforeHandshake: true }).catch(() => {});
+			this._syncOpenDocuments();
+			this._syncActiveEditor();
+			this._startEditorTracking();
+			for (const ext of msg.extensions) {
+				this._send({ id: this._nextId(), type: 'activateExtension', params: { extensionId: ext.id } });
+			}
+			setTimeout(() => {
+				if (socket === this._ws && this._handshakeSeen && !this._capabilitiesQueried) {
+					this._queryAndRegisterProviders();
+				}
+			}, 3000);
+		};
+		return waitForWorker(0);
 	}
 
-	private _syncExtensionState(): void {
+	private _syncExtensionState(): Promise<boolean> {
 		const trace = startupSpan('extension-client');
 		const socket = this._ws;
 		const started = Date.now();
-		this._request<{
+		return this._request<{
 			commands: string[];
 			webviewViewProviders: string[];
 			customEditorProviders: string[];
 		}>('getExtensionState', {}, { timeoutMs: 5000, allowBeforeHandshake: true }).then(
 			(state) => {
-				if (socket !== this._ws) { trace.failed(); return; }
+				if (socket !== this._ws) { trace.failed(); return false; }
 				if (!state) {
 					trace.failed();
 					this.logService.warn('[ExtHost] JS extension host did not confirm readiness: empty extension state');
-					return;
+					return false;
 				}
 				for (const cmd of state.commands) {
 					this._onCommandRegistered(cmd);
@@ -1538,17 +1566,24 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					this._onRegisterWebviewViewProvider(viewId);
 				}
 				const kiloCmds = state.commands.filter(c => c.startsWith('kilo-code'));
+				this._workerReady = true;
+				for (const [key, result] of this._pendingInstalledExtensions) {
+					this._pendingInstalledExtensions.delete(key);
+					void this._hotLoadInstalledExtension(result);
+				}
 				trace.ready();
 				this.logService.info(`[ExtHost] JS extension host ready commands=${state.commands.length} kilo_commands=${kiloCmds.length} webview_providers=${state.webviewViewProviders.length} elapsed_ms=${Date.now() - started}`);
 				if (kiloCmds.length > 0) {
 					this.logService.info(`[ExtHost] Kilo commands: ${kiloCmds.join(', ')}`);
 				}
+				return true;
 			},
 			() => {
 				trace.failed();
 				if (socket === this._ws) {
 					this.logService.warn(`[ExtHost] JS extension host did not confirm readiness: getExtensionState failed elapsed_ms=${Date.now() - started}`);
 				}
+				return false;
 			}
 		);
 	}
@@ -1565,6 +1600,10 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		try {
 			const caps = await this._request<ProviderCapabilities>('getProviderCapabilities');
 			if (socket !== this._ws || !this._handshakeSeen) { trace.failed(); return; }
+			if (!this._workerReady) {
+				await this._syncExtensionState();
+				if (socket !== this._ws || !this._handshakeSeen) { trace.failed(); return; }
+			}
 			this.logService.info(`[SideX-JS] provider capabilities kinds=${Object.keys(caps ?? {}).length} elapsed_ms=${Date.now() - started}`);
 			if (!caps || Object.keys(caps).length === 0) {
 				trace.failed();

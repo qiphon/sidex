@@ -3,7 +3,7 @@
 use crate::{
     document_sync::compute_incremental_changes,
     stdio_process::StdioProcess,
-    tsserver::{decode_file_uri, project_root},
+    tsserver::{decode_file_uri, project_root, record_workspace_alias, restore_workspace_paths},
 };
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::{Path, PathBuf}};
@@ -22,6 +22,7 @@ pub fn select_backend(preference: Option<&str>, native_available: bool, wasm_ava
 pub struct TsrsSession {
     client: StdioProcess,
     documents: HashMap<String, (String, String, u32)>,
+    workspace_aliases: HashMap<PathBuf, PathBuf>,
 }
 
 impl TsrsSession {
@@ -41,9 +42,14 @@ impl TsrsSession {
         }
         log::info!(target: "sidex_navigation", "[Startup] service=tsrs state=ready elapsed_ms={}", started.elapsed().as_millis());
         failure.complete();
+        let mut workspace_aliases = HashMap::new();
+        if let Ok(root) = decode_file_uri(root_uri) {
+            record_workspace_alias(&root, &mut workspace_aliases);
+        }
         Ok(Self {
             client,
             documents: HashMap::new(),
+            workspace_aliases,
         })
     }
 
@@ -115,7 +121,9 @@ impl TsrsSession {
         {
             return Err(format!("TSRS does not advertise {capability}"));
         }
-        self.client.request(method, params)
+        let mut result = self.client.request(method, params)?;
+        restore_workspace_paths(&mut result, &self.workspace_aliases);
+        Ok(result)
     }
 }
 

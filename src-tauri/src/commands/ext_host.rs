@@ -54,6 +54,7 @@ pub struct ExtensionPlatformRuntimeState {
 /// lifecycle operations: spawn, stop, restart, crash tracking.
 pub struct ExtensionPlatformSupervisor {
     inner: Mutex<SupervisorState>,
+    pub(crate) bootstrap_result: tokio::sync::Mutex<Option<(Instant, serde_json::Value)>>,
 }
 
 struct SupervisorState {
@@ -68,6 +69,7 @@ impl ExtensionPlatformSupervisor {
                 session: None,
                 total_crashes: 0,
             }),
+            bootstrap_result: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -327,34 +329,32 @@ fn spawn_host_process(
         }
     };
 
-    let port = {
+    let (port_tx, port_rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
-        let bytes_read = reader
-            .read_line(&mut line)
-            .map_err(|e| {
-                log::warn!(target: "sidex_navigation", "[ExtPlatform] JS host port read failed kind={:?}", e.kind());
-                format!("failed to read extension host port: {e}{}", recent_stderr())
-            })?;
-        if bytes_read == 0 {
-            log::warn!(target: "sidex_navigation", "[ExtPlatform] JS host exited before reporting a port");
+        let result = match reader.read_line(&mut line) {
+            Ok(0) => Err("extension host exited before sending port message".to_string()),
+            Ok(_) => serde_json::from_str::<PortMessage>(line.trim())
+                .map(|msg| msg.port)
+                .map_err(|error| format!("bad port message: {error}")),
+            Err(error) => Err(format!("failed to read extension host port: {error}")),
+        };
+        let _ = port_tx.send(result);
+    });
+    let port = match port_rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(result) => result,
+        Err(error) => Err(format!("extension host port wait failed: {error}")),
+    };
+    let port = match port {
+        Ok(port) => port,
+        Err(error) => {
+            log::warn!(target: "sidex_navigation", "[ExtPlatform] JS host did not report a valid port");
             let _ = child.kill();
-            return Err(format!(
-                "extension host exited before sending port message (init_data_file={}).{}",
-                init_data_file.display(),
-                recent_stderr()
-            ));
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&init_data_file);
+            return Err(format!("{error}{}", recent_stderr()));
         }
-        let trimmed = line.trim();
-        let msg: PortMessage = serde_json::from_str(trimmed).map_err(|e| {
-            log::warn!(target: "sidex_navigation", "[ExtPlatform] JS host reported an invalid port message");
-            format!(
-                "bad port message: {e} (got {:?}).{}",
-                trimmed,
-                recent_stderr()
-            )
-        })?;
-        msg.port
     };
 
     log::info!(target: "sidex_navigation", "[ExtPlatform] JS host listening port={port} elapsed_ms={}", started.elapsed().as_millis());

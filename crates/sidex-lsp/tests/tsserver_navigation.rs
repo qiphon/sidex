@@ -1,13 +1,15 @@
 use serde_json::json;
 use sidex_lsp::{js_runtime::JsRuntimeKind, tsserver::{decode_file_uri, open_arguments, parse_request, TsServerProcess}};
-use std::{fs, path::{Path, PathBuf}};
+use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
+
+static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
         let p=std::env::temp_dir().join(format!("sidex-ts-nav 测试 {}",std::process::id()));
         // Each test runs in an isolated fixture directory with a unique suffix.
-        let p=p.with_extension(format!("{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let p=p.with_extension(format!("{}-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(), NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir(&p).unwrap(); Self(p)
     }
     fn write(&self, name:&str, text:&str)->PathBuf {let p=self.0.join(name);fs::create_dir_all(p.parent().unwrap()).unwrap();fs::write(&p,text).unwrap();p}
@@ -63,6 +65,24 @@ fn actual_tsserver_cross_file_node_modules_alias_and_unsaved_document() {
     server.notify("open",&open_arguments(&b,&unsaved,"typescript",&roots).unwrap()).unwrap();
     let dep=server.request("definition",&query(5)).unwrap();
     assert_eq!(dep["body"][0]["file"],d.to_str().unwrap(),"{dep}");
+}
+
+#[test]
+#[cfg(unix)]
+fn actual_tsserver_definition_preserves_the_open_workspace_alias() {
+    let f = Fixture::new();
+    let source = f.write("physical/src/main.ts", "import { value } from 'demo';\nvalue();\n");
+    f.write("physical/tsconfig.json", r#"{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"}}"#);
+    f.write("physical/node_modules/demo/package.json", r#"{"name":"demo","version":"1.0.0","types":"index.d.ts"}"#);
+    f.write("physical/node_modules/demo/index.d.ts", "export declare function value(): number;\n");
+    let alias = f.0.join("workspace");
+    std::os::unix::fs::symlink(f.0.join("physical"), &alias).unwrap();
+    let file = alias.join("src/main.ts");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules/typescript/lib/tsserver.js").canonicalize().unwrap();
+    let mut server = start_bun_tsserver(&script);
+    server.notify("open", &open_arguments(&file, &fs::read_to_string(source).unwrap(), "typescript", &[alias.to_string_lossy().into_owned()]).unwrap()).unwrap();
+    let definition = server.request("definition", &json!({"file":file,"line":2,"offset":2})).unwrap();
+    assert_eq!(definition["body"][0]["file"], alias.join("node_modules/demo/index.d.ts").to_str().unwrap(), "{definition}");
 }
 
 #[test]

@@ -81,6 +81,23 @@ test('failure cooldown avoids repeatedly querying an unavailable primary endpoin
 	assert.deepEqual(calls, [primary, fallback, fallback, primary, fallback]);
 });
 
+test('primary HTTP 502 recovers through Open VSX and retains results during the cooldown', async () => {
+	let time = 0;
+	const router = new MarketplaceQueryRouter(() => time);
+	const calls = [];
+	const request = async url => {
+		calls.push(url);
+		return url === primary ? response('bad gateway', 502) : response(valid([{ extensionId: 'Vue.volar' }]));
+	};
+	for (let i = 0; i < 2; i++) {
+		const result = await router.query(primary, request, logger(), () => false);
+		assert.equal(result.url, fallback);
+		assert.equal(result.extensions[0].extensionId, 'Vue.volar');
+		time += 1000;
+	}
+	assert.deepEqual(calls, [primary, fallback, fallback]);
+});
+
 test('cancelled request never starts the fallback', async () => {
 	let cancelled = false;
 	const calls = [];

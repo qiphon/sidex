@@ -704,6 +704,20 @@ export class WebExtensionsScannerService extends Disposable implements IWebExten
 		metadata: Metadata,
 		profileLocation: URI
 	): Promise<IScannedExtension> {
+		if ((globalThis as any).__SIDEX_TAURI__ === true) {
+			const { invoke } = await import('@tauri-apps/api/core');
+			const installed = await invoke<{ id: string; version: string; path: string }>('install_extension_from_url', { url: galleryExtension.assets.download.uri });
+			if (installed.id.toLowerCase() !== galleryExtension.identifier.id.toLowerCase() || installed.version !== galleryExtension.version) {
+				throw new Error(`Downloaded extension does not match ${galleryExtension.identifier.id}@${galleryExtension.version}`);
+			}
+			const webExtension = await this.toWebExtension(
+				URI.file(installed.path), galleryExtension.identifier, undefined, undefined, undefined,
+				galleryExtension.assets.readme ? URI.parse(galleryExtension.assets.readme.uri) : undefined,
+				galleryExtension.assets.changelog ? URI.parse(galleryExtension.assets.changelog.uri) : undefined,
+				metadata
+			);
+			return this.addWebExtension(webExtension, profileLocation);
+		}
 		const webExtension = await this.toWebExtensionFromGallery(galleryExtension, metadata);
 		return this.addWebExtension(webExtension, profileLocation);
 	}
@@ -857,8 +871,26 @@ export class WebExtensionsScannerService extends Disposable implements IWebExten
 					? 1
 					: semver.rcompare(a.version, b.version)
 		);
+		/** Restore local resource roots for older desktop profiles which persisted remote gallery URLs. */
+		let nativeExtensions: { id: string; version: string; path: string }[] = [];
+		if ((globalThis as any).__SIDEX_TAURI__ === true) {
+			try {
+				const { invoke } = await import('@tauri-apps/api/core');
+				nativeExtensions = await invoke<typeof nativeExtensions>('list_installed_extensions');
+			} catch (error) {
+				this.logService.warn('Could not scan native installed extensions', error);
+			}
+		}
 		const result = new Map<string, IScannedExtension>();
-		for (const webExtension of installedExtensions) {
+		for (let webExtension of installedExtensions) {
+			const native = nativeExtensions.find(extension => extension.id.toLowerCase() === webExtension.identifier.id.toLowerCase() && extension.version === webExtension.version);
+			if (native && webExtension.location.scheme !== 'file') {
+				try {
+					webExtension = await this.toWebExtension(URI.file(native.path), webExtension.identifier, undefined, undefined, undefined, webExtension.readmeUri, webExtension.changelogUri, webExtension.metadata);
+				} catch (error) {
+					this.logService.warn(`Could not resolve local resources for ${webExtension.identifier.id}`, error);
+				}
+			}
 			const existing = result.get(webExtension.identifier.id.toLowerCase());
 			if (existing && semver.gt(existing.manifest.version, webExtension.version)) {
 				continue;

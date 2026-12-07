@@ -43,6 +43,8 @@
 ### Language Model & Chat
 - `vscode.lm.selectChatModels` returns `[]`
 - `vscode.chat.createChatParticipant` is a stub
+- `vscode.chat.registerChatSessionItemProvider` and `vscode.lm.registerChatModelProvider` are currently no-op registrations.
+- The `openai.chatgpt` extension requests the `chatSessionsProvider` and `languageModelProxy` proposed APIs. SideX's desktop host does not implement those contracts end to end, so the proposals remain unavailable in a packaged build. Granting proposed-API permission alone does not implement these features; use an extension version that does not depend on them until the host supports them.
 
 ### Tab Groups
 - `vscode.window.tabGroups` returns an empty stub

@@ -188,6 +188,7 @@ pub struct TsServerProcess {
     seq: u32,
     started: Instant,
     ready: bool,
+    workspace_aliases: HashMap<PathBuf, PathBuf>,
 }
 impl TsServerProcess {
     pub fn start(bun: &Path, script: &Path) -> Result<Self, String> {
@@ -252,6 +253,7 @@ impl TsServerProcess {
             seq: 0,
             started,
             ready: false,
+            workspace_aliases: HashMap::new(),
         })
     }
     fn next(&mut self) -> Result<u32, String> {
@@ -273,6 +275,11 @@ impl TsServerProcess {
             .map_err(|e| e.to_string())
     }
     pub fn notify(&mut self, command: &str, args: &Value) -> Result<(), String> {
+        if command == "open" {
+            if let Some(root) = args["projectRootPath"].as_str().map(Path::new) {
+                record_workspace_alias(root, &mut self.workspace_aliases);
+            }
+        }
         let seq = self.next()?;
         self.send(seq, command, args)
     }
@@ -282,7 +289,7 @@ impl TsServerProcess {
     pub fn request_result(&mut self, command: &str, args: &Value) -> Result<Value, TsServerRequestError> {
         let seq = self.next().map_err(TsServerRequestError::Connection)?;
         self.expected.store(seq, Ordering::Release);
-        let result = (|| {
+        let mut result = (|| {
             self.send(seq, command, args).map_err(TsServerRequestError::Connection)?;
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -303,11 +310,84 @@ impl TsServerProcess {
             }
         })();
         self.expected.store(0, Ordering::Release);
+        if let Ok(response) = &mut result {
+            // tsserver resolves dependency declarations through realpath. Use
+            // the open workspace identity so model URIs don't diverge for the
+            // same file (e.g. macOS /var and /private/var or symlinked roots).
+            if let Some(body) = response.get_mut("body") {
+                restore_workspace_paths(body, &self.workspace_aliases);
+            }
+        }
         if !self.ready && result.is_ok() {
             self.ready = true;
             log::info!(target: "sidex_navigation", "[Startup] service=tsserver state=ready elapsed_ms={}", self.started.elapsed().as_millis());
         }
         result
+    }
+}
+
+pub(crate) fn record_workspace_alias(root: &Path, aliases: &mut HashMap<PathBuf, PathBuf>) {
+    if let Ok(canonical) = root.canonicalize() {
+        aliases.insert(canonical, root.to_path_buf());
+    }
+}
+
+fn restore_workspace_path(path: &Path, aliases: &HashMap<PathBuf, PathBuf>) -> Option<PathBuf> {
+    aliases.iter()
+        .filter_map(|(canonical, original)| path.strip_prefix(canonical).ok().map(|suffix| (canonical, original.join(suffix))))
+        .max_by_key(|(canonical, _)| canonical.components().count())
+        .map(|(_, original)| original)
+        .filter(|original| original != path)
+}
+
+pub(crate) fn restore_workspace_paths(value: &mut Value, aliases: &HashMap<PathBuf, PathBuf>) {
+    match value {
+        Value::Array(items) => {
+            for item in items { restore_workspace_paths(item, aliases); }
+        }
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                if key == "file" {
+                    if let Some(path) = field.as_str().map(Path::new) {
+                        if let Some(original) = restore_workspace_path(path, aliases) {
+                            if let Some(original) = original.to_str() { *field = json!(original); }
+                        }
+                    }
+                } else if key == "uri" || key == "targetUri" {
+                    if let Some(path) = field.as_str().and_then(|uri| decode_file_uri(uri).ok()) {
+                        if let Some(original) = restore_workspace_path(&path, aliases) {
+                            if let Ok(uri) = url::Url::from_file_path(original) { *field = json!(uri.to_string()); }
+                        }
+                    }
+                } else {
+                    restore_workspace_paths(field, aliases);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod workspace_path_tests {
+    use super::*;
+
+    #[test]
+    fn restores_lsp_location_and_link_uris_without_touching_external_targets() {
+        let base = std::env::temp_dir();
+        let canonical = base.join("sidex-real-workspace");
+        let original = base.join("sidex-opened-workspace");
+        let uri = |path: PathBuf| url::Url::from_file_path(path).unwrap().to_string();
+        let outside = uri(base.join("other-workspace/index.ts"));
+        let mut locations = json!([
+            { "uri": uri(canonical.join("a.d.ts")) },
+            { "targetUri": uri(canonical.join("b.d.ts")) },
+            { "uri": outside },
+        ]);
+        restore_workspace_paths(&mut locations, &HashMap::from([(canonical, original.clone())]));
+        assert_eq!(locations[0]["uri"], uri(original.join("a.d.ts")));
+        assert_eq!(locations[1]["targetUri"], uri(original.join("b.d.ts")));
+        assert_eq!(locations[2]["uri"], outside);
     }
 }
 impl Drop for TsServerProcess {
