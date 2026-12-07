@@ -4,8 +4,24 @@ import fs from 'node:fs';
 import ts from 'typescript';
 
 const source = fs.readFileSync('src/vs/workbench/contrib/sidexChat/browser/sidexChatService.ts','utf8');
+
+function extractServerInfoMethod(input) {
+  const normalized=input.replace(/\r\n?/g,'\n');
+  const start=normalized.indexOf('private _doFetchServerInfo(');
+  const end=normalized.indexOf('\n}\n\nexport function contextWindowForModel',start);
+  assert.ok(start >= 0 && end > start,'expected to find the complete _doFetchServerInfo method');
+  return normalized.slice(start,end);
+}
+
+test('chat model test harness extracts the service method from Windows CRLF sources',()=>{
+  const windowsSource=source.replace(/\r?\n/g,'\r\n');
+  const method=extractServerInfoMethod(windowsSource);
+  assert.ok(method.includes('private _doFetchServerInfo('));
+  assert.ok(!method.includes('export function contextWindowForModel'));
+});
+
 function harness(models, fetchModels = async()=>({ok:true,json:async()=>models})) {
-  const method=source.slice(source.indexOf('private _doFetchServerInfo('),source.indexOf('\n}\n\nexport function contextWindowForModel'));
+  const method=extractServerInfoMethod(source);
   const code=ts.transpileModule(`class SidexChatService { static DEFAULT_MODEL='anthropic/old'; static MODEL_STORAGE_KEY='model'; ${method} }`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
   const storage={getItem:()=> 'anthropic/old',setItem:()=>{}};
   const Chat=new Function('fetch','localStorage','contextWindowForModel',`${code}; return SidexChatService;`)(fetchModels,storage,()=>128000);
