@@ -38,6 +38,26 @@ test('definition lookup, preview load and target opening have fixed persistent l
   }
 });
 
+test('Cmd+Click cancels pending hover and dispatches the definition action on the clicked editor', async () => {
+  const source = read(root + 'link/goToDefinitionAtPosition.ts');
+  const method = source.slice(source.indexOf('private async gotoDefinition('), source.indexOf('private isInPeekEditor('));
+  const code = ts.transpileModule(`class Gesture { ${method} }`, {compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+  const calls=[];
+  class DefinitionAction {
+    constructor(config) { this.config=config; }
+    run() { calls.push('focused-editor'); }
+    runEditorCommand(_accessor, editor) { calls.push(['clicked-editor',editor,this.config.openInPeek]); return Promise.resolve(); }
+  }
+  const Gesture=new Function('DefinitionAction','EditorOption','startupSpan',`${code}; return Gesture;`)(DefinitionAction,{definitionLinkOpensInPeek:1},()=>({ready(){},failed(){}}));
+  const gesture=new Gesture();
+  gesture.editor={setPosition(p){calls.push(['position',p]);},getOption(){return true;},invokeWithinContext(fn){return fn({});}};
+  gesture.isInPeekEditor=()=>false;
+  gesture.cancelPendingDefinition=()=>calls.push('cancel-hover');
+  const position={lineNumber:65,column:15};
+  await gesture.gotoDefinition(position,false);
+  assert.deepEqual(calls,['cancel-hover',['position',position],['clicked-editor',gesture.editor,true]]);
+});
+
 // Exercise the actual widget method in isolation with a delayed model resolver.
 // The DOM/editor and native IPC are replaced by small recording stubs.
 function previewHarness() {

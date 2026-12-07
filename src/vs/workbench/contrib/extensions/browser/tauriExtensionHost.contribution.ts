@@ -25,6 +25,7 @@ import type {
 	CompletionList,
 	Hover,
 	Location,
+	LocationLink,
 	DocumentSymbol,
 	CodeActionList,
 	CodeLensList,
@@ -119,6 +120,11 @@ function toVscRange(r: { start: { line: number; character: number }; end: { line
 		endLineNumber: r.end.line + 1,
 		endColumn: r.end.character + 1,
 	};
+}
+
+function isWireRange(r: any): boolean {
+	const valid = (p: any) => p && Number.isSafeInteger(p.line) && p.line >= 0 && Number.isSafeInteger(p.character) && p.character >= 0;
+	return !!(r && valid(r.start) && valid(r.end) && (r.end.line > r.start.line || (r.end.line === r.start.line && r.end.character >= r.start.character)));
 }
 
 function isSyncedModelScheme(scheme: string): boolean {
@@ -534,7 +540,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		const positionParams = (position: Position) => ({ line: position.lineNumber - 1, character: position.column - 1 });
 		const locations = async (command: string, model: ITextModel, position: Position, token: _CancellationToken) => {
 			const result = await this._nativeTsQuery<any[]>(command, model, token, positionParams(position));
-			return result?.map(location => this._convertLocation(location)) ?? [];
+			return this._convertLocations(result);
 		};
 		this._wasmProviderRegistrations.push(
 			this.languageFeatures.typeDefinitionProvider.register(selector, {
@@ -724,6 +730,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 		this._wasmProviderRegistrations.push(
 			this.languageFeatures.definitionProvider.register(wasmLanguages, {
+				_sideXNativeDefinition: true,
 				provideDefinition: (model, position, _token) => {
 					const version = model.getVersionId();
 					const provideDefinition = async () => {
@@ -748,8 +755,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 								this.logService.info(`[SideX-TS] definition discarded or empty cancelled=${_token.isCancellationRequested} count=${Array.isArray(result) ? result.length : 0} elapsed_ms=${Date.now() - started}`);
 								return null;
 							}
-							this.logService.info(`[SideX-TS] definition success count=${result.length} elapsed_ms=${Date.now() - started}`);
-							return result.map((l: any) => this._convertLocation(l));
+							const locations = this._convertLocations(result);
+							this.logService.info(`[SideX-TS] definition ${locations.length ? 'success' : 'invalid result'} count=${locations.length} elapsed_ms=${Date.now() - started}`);
+							return locations;
 						} catch (error) {
 							this.logService.warn('[SideX-TS] WASM definition request failed', error);
 							return null;
@@ -769,7 +777,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 						await this._syncWasmModel(model);
 						const result = await wasmProvideReferencesAll(model.uri.toString(), model.getLanguageId(), version, position.lineNumber - 1, position.column - 1);
 						if (token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId() || !Array.isArray(result)) { return []; }
-						return result.map((location: any) => this._convertLocation(location));
+						return this._convertLocations(result);
 					} catch { return []; }
 				},
 			})
@@ -2086,12 +2094,13 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private async _provideDefinition(model: ITextModel, position: Position): Promise<Location | Location[] | null> {
 		try {
 			const result = await this._request<any>('provideDefinition', modelToParams(model, position));
-			return result ? this._convertLocations(result) : this._fallbackDefinition(model, position);
+			const locations = this._convertLocations(result);
+			return locations.length ? locations : isTypeScriptModel(model) ? null : this._fallbackDefinition(model, position);
 		} catch (error) {
 			if (this._shouldLogFailureBurst('definition-error', 3000)) {
 				this.logService.warn(`[ExtHost] definition error ${(error as Error)?.message ?? String(error)}`);
 			}
-			return this._fallbackDefinition(model, position);
+			return isTypeScriptModel(model) ? null : this._fallbackDefinition(model, position);
 		}
 	}
 
@@ -2107,7 +2116,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private async _provideReferences(model: ITextModel, position: Position): Promise<Location[]> {
 		try {
 			const result = await this._request<any[]>('provideReferences', modelToParams(model, position));
-			return Array.isArray(result) ? result.map(l => this._convertLocation(l)) : [];
+			return this._convertLocations(result);
 		} catch {
 			return [];
 		}
@@ -3391,17 +3400,20 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		} as CompletionItem;
 	}
 
-	private _convertLocation(loc: any): Location {
-		return {
-			uri: URI.parse(loc.uri),
-			range: toVscRange(loc.range),
-		};
+	private _convertLocation(loc: any): LocationLink | null {
+		const uri = loc?.targetUri ?? loc?.uri;
+		const range = loc?.targetRange ?? loc?.range;
+		if (typeof uri !== 'string' || !uri || !isWireRange(range)) { return null; }
+		try {
+			const result: LocationLink = { uri: URI.parse(uri, true), range: toVscRange(range) };
+			if (isWireRange(loc.targetSelectionRange)) { result.targetSelectionRange = toVscRange(loc.targetSelectionRange); }
+			if (isWireRange(loc.originSelectionRange)) { result.originSelectionRange = toVscRange(loc.originSelectionRange); }
+			return result;
+		} catch { return null; }
 	}
 
-	private _convertLocations(result: any): Location | Location[] {
-		return Array.isArray(result)
-			? result.map(l => this._convertLocation(l))
-			: this._convertLocation(result);
+	private _convertLocations(result: any): LocationLink[] {
+		return (Array.isArray(result) ? result : [result]).map(l => this._convertLocation(l)).filter((l): l is LocationLink => l !== null);
 	}
 
 	private _convertDocumentSymbol(s: any): DocumentSymbol {

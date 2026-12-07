@@ -1657,6 +1657,8 @@ export type Definition = Location | Location[] | LocationLink[];
  * and peek definition features.
  */
 export interface DefinitionProvider {
+	/** SideX: prefer the native TS route for local JS/TS documents. */
+	readonly _sideXNativeDefinition?: boolean;
 	/**
 	 * Provide the definition of the symbol at the given position and document.
 	 */

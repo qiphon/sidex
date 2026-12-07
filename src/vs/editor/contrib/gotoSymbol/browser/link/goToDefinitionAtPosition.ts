@@ -41,7 +41,7 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 	private readonly toUnhook = new DisposableStore();
 	private readonly toUnhookForKeyboard = new DisposableStore();
 	private readonly linkDecorations: IEditorDecorationsCollection;
-	private currentWordAtPosition: IWordAtPosition | null = null;
+	private currentWordAtPosition: (IWordAtPosition & { lineNumber: number; version: number; model: ITextModel }) | null = null;
 	private previousPromise: CancelablePromise<LocationLink[] | null> | null = null;
 
 	constructor(
@@ -78,8 +78,7 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 
 		this.toUnhook.add(
 			linkGesture.onCancel(() => {
-				this.removeLinkDecorations();
-				this.currentWordAtPosition = null;
+				this.cancelPendingDefinition();
 			})
 		);
 	}
@@ -104,16 +103,14 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 		// widget is clean and will only show declarations per next request.
 		this.toUnhookForKeyboard.add(
 			this.editor.onDidChangeCursorPosition(() => {
-				this.currentWordAtPosition = null;
-				this.removeLinkDecorations();
+				this.cancelPendingDefinition();
 				this.toUnhookForKeyboard.clear();
 			})
 		);
 		this.toUnhookForKeyboard.add(
 			this.editor.onKeyDown((e: IKeyboardEvent) => {
 				if (e) {
-					this.currentWordAtPosition = null;
-					this.removeLinkDecorations();
+					this.cancelPendingDefinition();
 					this.toUnhookForKeyboard.clear();
 				}
 			})
@@ -127,8 +124,7 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 		}
 
 		if (!this.editor.hasModel() || !this.isEnabled(mouseEvent, withKey)) {
-			this.currentWordAtPosition = null;
-			this.removeLinkDecorations();
+			this.cancelPendingDefinition();
 			return;
 		}
 
@@ -142,16 +138,19 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 		this.toUnhookForKeyboard.clear();
 
 		// Find word at mouse position
-		const word = position ? this.editor.getModel()?.getWordAtPosition(position) : null;
-		if (!word) {
-			this.currentWordAtPosition = null;
-			this.removeLinkDecorations();
+		const model = this.editor.getModel();
+		const word = position ? model?.getWordAtPosition(position) : null;
+		if (!model || !word) {
+			this.cancelPendingDefinition();
 			return;
 		}
 
 		// Return early if word at position is still the same
 		if (
 			this.currentWordAtPosition &&
+			this.currentWordAtPosition.model === model &&
+			this.currentWordAtPosition.version === model.getVersionId() &&
+			this.currentWordAtPosition.lineNumber === position.lineNumber &&
 			this.currentWordAtPosition.startColumn === word.startColumn &&
 			this.currentWordAtPosition.endColumn === word.endColumn &&
 			this.currentWordAtPosition.word === word.word
@@ -159,7 +158,8 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 			return;
 		}
 
-		this.currentWordAtPosition = word;
+		this.cancelPendingDefinition();
+		this.currentWordAtPosition = { ...word, model, lineNumber: position.lineNumber, version: model.getVersionId() };
 
 		// Find definition and decorate word if found
 		const state = new EditorState(
@@ -170,23 +170,19 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 				CodeEditorStateFlag.Scroll
 		);
 
-		if (this.previousPromise) {
-			this.previousPromise.cancel();
-			this.previousPromise = null;
-		}
-
-		this.previousPromise = createCancelablePromise(token => this.findDefinition(position, token));
+		const request = this.previousPromise = createCancelablePromise(token => this.findDefinition(position, token));
 
 		let results: LocationLink[] | null;
 		try {
-			results = await this.previousPromise;
+			results = await request;
 		} catch (error) {
-			onUnexpectedError(error);
+			if (this.previousPromise === request) { this.cancelPendingDefinition(); onUnexpectedError(error); }
 			return;
 		}
 
+		if (this.previousPromise !== request) { return; }
 		if (!results || !results.length || !state.validate(this.editor)) {
-			this.removeLinkDecorations();
+			this.cancelPendingDefinition();
 			return;
 		}
 
@@ -217,7 +213,11 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 				return;
 			}
 
+			// The destination's content preview is optional; the valid definition
+			// must remain clickable even when the preview cannot be loaded.
+			this.addDecoration(linkRange, undefined);
 			return this.textModelResolverService.createModelReference(result.uri).then(ref => {
+				if (this.previousPromise !== request || !state.validate(this.editor)) { ref.dispose(); return; }
 				if (!ref.object || !ref.object.textEditorModel) {
 					ref.dispose();
 					return;
@@ -241,7 +241,7 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 					previewValue ? new MarkdownString().appendCodeblock(languageId ? languageId : '', previewValue) : undefined
 				);
 				ref.dispose();
-			});
+			}, () => { /* retain the link if the optional preview is unavailable */ });
 		}
 	}
 
@@ -308,6 +308,14 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 		this.linkDecorations.clear();
 	}
 
+	private cancelPendingDefinition(): void {
+		const previous = this.previousPromise;
+		this.previousPromise = null;
+		previous?.cancel();
+		this.currentWordAtPosition = null;
+		this.removeLinkDecorations();
+	}
+
 	private isEnabled(mouseEvent: ClickLinkMouseEvent, withKey?: ClickLinkKeyboardEvent): boolean {
 		return (
 			this.editor.hasModel() &&
@@ -330,6 +338,7 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 	}
 
 	private async gotoDefinition(position: Position, openToSide: boolean): Promise<unknown> {
+		this.cancelPendingDefinition();
 		this.editor.setPosition(position);
 		return this.editor.invokeWithinContext(accessor => {
 			const canPeek =
@@ -338,9 +347,9 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 				{ openToSide, openInPeek: canPeek, muteMessage: true },
 				{ title: { value: '', original: '' }, id: '', precondition: undefined }
 			);
-			if (!canPeek) { return action.run(accessor); }
+			if (!canPeek) { return action.runEditorCommand(accessor, this.editor); }
 			const trace = startupSpan('definition-peek');
-			return Promise.resolve(action.run(accessor)).then(result => { trace.ready(); return result; }, error => { trace.failed(); throw error; });
+			return Promise.resolve(action.runEditorCommand(accessor, this.editor)).then(result => { trace.ready(); return result; }, error => { trace.failed(); throw error; });
 		});
 	}
 
@@ -350,6 +359,7 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 	}
 
 	public dispose(): void {
+		this.cancelPendingDefinition();
 		this.toUnhook.dispose();
 		this.toUnhookForKeyboard.dispose();
 	}

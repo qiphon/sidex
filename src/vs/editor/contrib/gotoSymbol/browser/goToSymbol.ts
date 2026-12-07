@@ -7,8 +7,10 @@ import { coalesce } from '../../../../base/common/arrays.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { onUnexpectedExternalError } from '../../../../base/common/errors.js';
 import { matchesSomeScheme, Schemas } from '../../../../base/common/network.js';
+import { URI } from '../../../../base/common/uri.js';
 import { registerModelAndPositionCommand } from '../../../browser/editorExtensions.js';
 import { Position } from '../../../common/core/position.js';
+import { Range } from '../../../common/core/range.js';
 import { LanguageFeatureRegistry } from '../../../common/languageFeatureRegistry.js';
 import {
 	DeclarationProvider,
@@ -24,6 +26,9 @@ import { ILanguageFeaturesService } from '../../../common/services/languageFeatu
 import { ReferencesModel } from './referencesModel.js';
 
 function shouldIncludeLocationLink(sourceModel: ITextModel, loc: LocationLink): boolean {
+	if (!loc || !URI.isUri(loc.uri) || !Range.isIRange(loc.range)) { return false; }
+	const { startLineNumber, startColumn, endLineNumber, endColumn } = loc.range;
+	if (![startLineNumber, startColumn, endLineNumber, endColumn].every(n => Number.isSafeInteger(n) && n > 0) || endLineNumber < startLineNumber || (endLineNumber === startLineNumber && endColumn < startColumn)) { return false; }
 	// Always allow the location if the request comes from a document with the same scheme.
 	if (loc.uri.scheme === sourceModel.uri.scheme) {
 		return true;
@@ -49,13 +54,14 @@ async function getLocationLinks<T>(
 	position: Position,
 	registry: LanguageFeatureRegistry<T>,
 	recursive: boolean,
-	provide: (provider: T, model: ITextModel, position: Position) => ProviderResult<LocationLink | LocationLink[]>
+	provide: (provider: T, model: ITextModel, position: Position) => ProviderResult<LocationLink | LocationLink[]>,
+	providers?: T[]
 ): Promise<LocationLink[]> {
-	const provider = registry.ordered(model, recursive);
+	const provider = providers ?? registry.ordered(model, recursive);
 
 	// get results
 	const promises = provider.map((provider): Promise<LocationLink | LocationLink[] | undefined> => {
-		return Promise.resolve(provide(provider, model, position)).then(undefined, err => {
+		return Promise.resolve().then(() => provide(provider, model, position)).then(undefined, err => {
 			onUnexpectedExternalError(err);
 			return undefined;
 		});
@@ -65,16 +71,30 @@ async function getLocationLinks<T>(
 	return coalesce(values.flat()).filter(loc => shouldIncludeLocationLink(model, loc));
 }
 
-export function getDefinitionsAtPosition(
+export async function getDefinitionsAtPosition(
 	registry: LanguageFeatureRegistry<DefinitionProvider>,
 	model: ITextModel,
 	position: Position,
 	recursive: boolean,
 	token: CancellationToken
 ): Promise<LocationLink[]> {
-	return getLocationLinks(model, position, registry, recursive, (provider, model, position) => {
-		return provider.provideDefinition(model, position, token);
-	});
+	if (token.isCancellationRequested) { return []; }
+	const provide = (provider: DefinitionProvider, model: ITextModel, position: Position) => provider.provideDefinition(model, position, token);
+	// Third-party providers can be slow, malformed or fail after native TS has
+	// already found the definition. Do not let them block Cmd+Click or F12.
+	if (model.uri.scheme === 'file' && ['typescript', 'typescriptreact', 'javascript', 'javascriptreact'].includes(model.getLanguageId())) {
+		const providers = registry.ordered(model, recursive);
+		const native = providers.filter(p => p._sideXNativeDefinition === true);
+		if (native.length) {
+			const results = await getLocationLinks(model, position, registry, recursive, provide, native);
+			if (token.isCancellationRequested) { return []; }
+			if (results.length) { return results; }
+			const fallback = await getLocationLinks(model, position, registry, recursive, provide, providers.filter(p => p._sideXNativeDefinition !== true));
+			return token.isCancellationRequested ? [] : fallback;
+		}
+	}
+	const results = await getLocationLinks(model, position, registry, recursive, provide);
+	return token.isCancellationRequested ? [] : results;
 }
 
 export function getDeclarationsAtPosition(

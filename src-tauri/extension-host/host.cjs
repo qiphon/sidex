@@ -1326,7 +1326,7 @@ class ExtensionHost extends EventEmitter {
       .filter((p) => this._matchSelector(p.selector, doc))
       .map((p, idx) => {
         try {
-          return Promise.resolve(callFn(p.provider));
+          return Promise.resolve(callFn(p.provider)).catch(() => null);
         } catch (e) {
           return Promise.resolve(null);
         }
@@ -1432,10 +1432,10 @@ class ExtensionHost extends EventEmitter {
             merged = (merged || []).concat(
               items.map((s) => ({ name: s.name, kind: s.kind, location: serializeLocation(s.location) })),
             );
-          } else if (Array.isArray(r)) {
-            merged = (merged || []).concat(r.map(serializeLocation));
           } else {
-            merged = serializeLocation(r);
+            // Definition providers may return either Location or LocationLink[],
+            // including a mixture across providers. Keep every valid result.
+            merged = (merged || []).concat((Array.isArray(r) ? r : [r]).map(serializeLocation).filter(Boolean));
           }
         }
         this.emit('event', { id, result: merged });
@@ -1774,7 +1774,15 @@ function serializeHover(h) {
 }
 function serializeLocation(loc) {
   if (!loc) return null;
-  return { uri: loc.uri?.toString?.() || '', range: loc.range };
+  const validPosition = p => p && Number.isSafeInteger(p.line) && p.line >= 0 && Number.isSafeInteger(p.character) && p.character >= 0;
+  const validRange = r => r && validPosition(r.start) && validPosition(r.end) && (r.end.line > r.start.line || (r.end.line === r.start.line && r.end.character >= r.start.character));
+  const uri = (loc.targetUri ?? loc.uri)?.toString?.();
+  const range = loc.targetRange ?? loc.range;
+  if (typeof uri !== 'string' || !/^[a-z][a-z0-9+.-]*:/i.test(uri) || !validRange(range)) return null;
+  const result = { uri, range };
+  if (validRange(loc.targetSelectionRange)) result.targetSelectionRange = loc.targetSelectionRange;
+  if (validRange(loc.originSelectionRange)) result.originSelectionRange = loc.originSelectionRange;
+  return result;
 }
 function serializeDocumentSymbol(s) {
   return {
