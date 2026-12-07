@@ -9,6 +9,7 @@ import { onUnexpectedError } from '../../../../../base/common/errors.js';
 import { KeyChord, KeyCode, KeyMod } from '../../../../../base/common/keyCodes.js';
 import { DisposableStore } from '../../../../../base/common/lifecycle.js';
 import { ICodeEditor } from '../../../../browser/editorBrowser.js';
+import { EditorContributionInstantiation, registerEditorContribution } from '../../../../browser/editorExtensions.js';
 import { ICodeEditorService } from '../../../../browser/services/codeEditorService.js';
 import { EditorOption } from '../../../../common/config/editorOptions.js';
 import { Position } from '../../../../common/core/position.js';
@@ -356,6 +357,23 @@ export abstract class ReferencesController implements IEditorContribution {
 		).then(editor => { if (editor) { trace.ready(); } else { trace.failed(); } }, error => { trace.failed(); onUnexpectedError(error); });
 	}
 }
+
+// The common reference controller needs a concrete workbench registration.
+// Without it, a successful definition lookup silently disposes its model.
+class WorkbenchReferencesController extends ReferencesController {
+	constructor(
+		editor: ICodeEditor,
+		@IContextKeyService contextKeyService: IContextKeyService,
+		@ICodeEditorService editorService: ICodeEditorService,
+		@INotificationService notificationService: INotificationService,
+		@IInstantiationService instantiationService: IInstantiationService,
+		@IStorageService storageService: IStorageService,
+		@IConfigurationService configurationService: IConfigurationService
+	) {
+		super(true, editor, contextKeyService, editorService, notificationService, instantiationService, storageService, configurationService);
+	}
+}
+registerEditorContribution(ReferencesController.ID, WorkbenchReferencesController, EditorContributionInstantiation.BeforeFirstInteraction);
 
 function withController(accessor: ServicesAccessor, fn: (controller: ReferencesController) => void): void {
 	const outerEditor = getOuterEditor(accessor);

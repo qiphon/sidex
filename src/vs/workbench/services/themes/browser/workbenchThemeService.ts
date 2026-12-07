@@ -39,6 +39,7 @@ import { createStyleSheet } from '../../../../base/browser/domStylesheets.js';
 import { IBrowserWorkbenchEnvironmentService } from '../../environment/browser/environmentService.js';
 import { IFileService, FileChangeType } from '../../../../platform/files/common/files.js';
 import { URI } from '../../../../base/common/uri.js';
+import { builtinExtensionsPath, FileAccess } from '../../../../base/common/network.js';
 import * as resources from '../../../../base/common/resources.js';
 import { registerColorThemeSchemas } from '../common/colorThemeSchema.js';
 import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
@@ -87,36 +88,20 @@ const productIconThemeRulesClassName = 'contributedProductIconTheme';
 const themingRegistry = Registry.as<IThemingRegistry>(ThemingExtensions.ThemingContribution);
 
 function createBuiltInColorThemes(): ColorThemeData[] {
+	const root = resources.joinPath(FileAccess.asBrowserUri(builtinExtensionsPath), 'theme-defaults');
+	const extension = ExtensionData.fromName('vscode', 'theme-defaults', true);
+	// These locations match the packaged extension's manifest. Unlike a UI
+	// color-only placeholder, they load real TextMate rules and include files.
 	return [
-		ColorThemeData.createLoadedTheme(
-			`${ThemeTypeSelector.VS_DARK} sidex-builtin-dark-modern`,
-			'Dark Modern',
-			ThemeSettingDefaults.COLOR_THEME_DARK,
-			COLOR_THEME_DARK_INITIAL_COLORS,
-			nls.localize('darkModernDescription', 'Default dark theme')
-		),
-		ColorThemeData.createLoadedTheme(
-			`${ThemeTypeSelector.VS} sidex-builtin-light-modern`,
-			'Light Modern',
-			ThemeSettingDefaults.COLOR_THEME_LIGHT,
-			COLOR_THEME_LIGHT_INITIAL_COLORS,
-			nls.localize('lightModernDescription', 'Default light theme')
-		),
-		ColorThemeData.createLoadedTheme(
-			`${ThemeTypeSelector.HC_BLACK} sidex-builtin-hc-black`,
-			'Default High Contrast',
-			ThemeSettingDefaults.COLOR_THEME_HC_DARK,
-			undefined,
-			nls.localize('highContrastDescription', 'Default high contrast theme')
-		),
-		ColorThemeData.createLoadedTheme(
-			`${ThemeTypeSelector.HC_LIGHT} sidex-builtin-hc-light`,
-			'Default High Contrast Light',
-			ThemeSettingDefaults.COLOR_THEME_HC_LIGHT,
-			undefined,
-			nls.localize('highContrastLightDescription', 'Default high contrast light theme')
-		)
-	];
+		{ id: 'Default Dark Modern', label: 'Dark Modern', uiTheme: ThemeTypeSelector.VS_DARK, path: './themes/dark_modern.json' },
+		{ id: 'Default Light Modern', label: 'Light Modern', uiTheme: ThemeTypeSelector.VS, path: './themes/light_modern.json' },
+		{ id: 'Default Dark+', label: 'Dark+', uiTheme: ThemeTypeSelector.VS_DARK, path: './themes/dark_plus.json' },
+		{ id: 'Default Light+', label: 'Light+', uiTheme: ThemeTypeSelector.VS, path: './themes/light_plus.json' },
+		{ id: 'Visual Studio Dark', label: 'Visual Studio Dark', uiTheme: ThemeTypeSelector.VS_DARK, path: './themes/dark_vs.json' },
+		{ id: 'Visual Studio Light', label: 'Visual Studio Light', uiTheme: ThemeTypeSelector.VS, path: './themes/light_vs.json' },
+		{ id: 'Default High Contrast', label: 'Default High Contrast', uiTheme: ThemeTypeSelector.HC_BLACK, path: './themes/hc_black.json' },
+		{ id: 'Default High Contrast Light', label: 'Default High Contrast Light', uiTheme: ThemeTypeSelector.HC_LIGHT, path: './themes/hc_light.json' },
+	].map(theme => ColorThemeData.fromExtensionTheme({ ...theme, _watch: false }, resources.joinPath(root, theme.path), extension));
 }
 
 function validateThemeId(theme: string): string {
@@ -276,6 +261,14 @@ export class WorkbenchThemeService extends Disposable implements IWorkbenchTheme
 		}
 
 		const restoreTrace = startupSpan('highlight-theme-restore');
+		// The shipped theme can be loaded independently of third-party extension
+		// activation, which may take a minute or fail altogether.
+		const earlyTheme = this.colorThemeRegistry.findThemeBySettingsId(this.settings.colorTheme);
+		if (earlyTheme?.location) {
+			void this.setColorTheme(earlyTheme.id, undefined).then(theme => {
+				this.logService.info(`[SideX-TextMate] early theme ${theme ? 'loaded' : 'unavailable'} rules=${theme?.tokenColors.length ?? 0}`);
+			}).catch(error => this.logService.warn('[SideX-TextMate] early theme load failed', error));
+		}
 		extensionService.whenInstalledExtensionsRegistered().then(async _ => {
 			this.installConfigurationListener();
 			this.installPreferredSchemeListener();

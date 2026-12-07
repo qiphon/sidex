@@ -38,6 +38,13 @@ test('definition lookup, preview load and target opening have fixed persistent l
   }
 });
 
+test('desktop editor registers a concrete references controller so a successful result can open a peek', () => {
+  const source = read(root + 'peek/referencesController.ts');
+  assert.match(source, /class WorkbenchReferencesController extends ReferencesController/);
+  assert.match(source, /registerEditorContribution\(ReferencesController\.ID, WorkbenchReferencesController,/);
+  assert.match(read(root + 'goToCommands.ts'), /ReferencesController\.get\(editor\)/);
+});
+
 test('Cmd+Click cancels pending hover and dispatches the definition action on the clicked editor', async () => {
   const source = read(root + 'link/goToDefinitionAtPosition.ts');
   const method = source.slice(source.indexOf('private async gotoDefinition('), source.indexOf('private isInPeekEditor('));

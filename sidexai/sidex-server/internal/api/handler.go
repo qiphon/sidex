@@ -359,8 +359,8 @@ func (h *Handler) GetPlan(w http.ResponseWriter, r *http.Request) {
 //
 // When a provider is configured, the list comes from that provider's own
 // /models endpoint (Claude Code, Codex, Ollama, …) — not a hardcoded
-// snapshot in pricing.go. The static catalog is only a fallback when
-// nothing is configured or a live fetch fails.
+// snapshot in pricing.go. Never use pricing metadata to imply that an
+// account is authorized to access a model when discovery fails.
 func (h *Handler) ListModels(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(reachableModels())
@@ -368,20 +368,11 @@ func (h *Handler) ListModels(w http.ResponseWriter, r *http.Request) {
 
 func reachableModels() []cost.ModelInfo {
 	configured := ai.ConfiguredLocalProviders()
-	if len(configured) == 0 {
-		return cost.ListModels()
-	}
-
 	out := make([]cost.ModelInfo, 0, 32)
 	for _, cfg := range configured {
 		live, err := ai.ListRemoteModels(cfg)
+		log.Printf("[SideX-AI] model discovery provider=%s available=%t count=%d", cfg.Provider, err == nil && len(live) > 0, len(live))
 		if err != nil || len(live) == 0 {
-			for _, m := range cost.ListModels() {
-				if m.Provider == cfg.Provider {
-					m.Default = true
-					out = append(out, m)
-				}
-			}
 			continue
 		}
 		for _, rm := range live {
@@ -402,9 +393,7 @@ func reachableModels() []cost.ModelInfo {
 			})
 		}
 	}
-	if len(out) == 0 {
-		return cost.ListModels()
-	}
+	log.Printf("[SideX-AI] model discovery complete providers=%d models=%d", len(configured), len(out))
 	return out
 }
 

@@ -824,6 +824,13 @@ export class ChatInput extends Component {
 	/** Set the model shown in the footer. Renders the display name when known. */
 	setModel(model: string): void {
 		this._currentModel = model;
+		this.element.querySelectorAll<HTMLElement>('.sc-model-menu-item').forEach(item => {
+			item.classList.toggle('active', !!model && item.dataset.modelId === model);
+		});
+		if (!model) {
+			this._modelLabel.textContent = 'No model available';
+			return;
+		}
 		const known = this._modelCatalog.find(m => m.id === model);
 		const base = known?.name || model.replace(/^[a-z0-9-]+\//, '') || model;
 		this._modelLabel.textContent = this._reasoningLevel === 'None'
@@ -851,7 +858,7 @@ export class ChatInput extends Component {
 			empty.className = 'sc-model-menu-item';
 			empty.style.opacity = '0.7';
 			empty.style.cursor = 'default';
-			empty.textContent = 'No models enabled — enable models in Settings';
+			empty.textContent = 'No available models — check Settings → Models';
 			menu.appendChild(empty);
 		}
 

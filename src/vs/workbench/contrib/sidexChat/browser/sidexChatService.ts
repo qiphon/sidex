@@ -182,6 +182,8 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	private _lastPromptTokens = 0;
 	private _sessionCost = 0;
 	private _availableModels: Array<{ id: string; name: string; provider: string; contextWindow?: number }> = [];
+	private _modelRequestGeneration = 0;
+	private _modelRefreshInFlight: Promise<void> | undefined;
 	private _sessionGitStatus: string | null = null;
 	private _gitStatusSent = false;
 	private _osInfo: { platform: string; arch: string; shell: string } | null = null;
@@ -284,8 +286,13 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		// A restart we asked for is not an outage: drop the dead socket and
 		// reconnect straight away instead of backing off.
 		const onServerRestarted = () => {
+			this._modelRequestGeneration++;
+			this._modelRefreshInFlight = undefined;
+			this._availableModels = [];
+			this._onDidChangeModels.fire([]);
 			this.disconnect();
 			this.connect();
+			void this._fetchServerInfo();
 		};
 		window.addEventListener(SERVER_RESTARTED_EVENT, onServerRestarted);
 		this._register({ dispose: () => window.removeEventListener(SERVER_RESTARTED_EVENT, onServerRestarted) });
@@ -668,6 +675,17 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 
 	private async _sendWithContext(text: string): Promise<void> {
 		const originalSocket = this._ws;
+		if (!this._availableModels.some(m => m.id === this._serverModel)) {
+			await this._fetchServerInfo();
+			// A provider change may have superseded the request while it was in flight.
+			if (this._modelRefreshInFlight) { await this._modelRefreshInFlight; }
+		}
+		if (!this._availableModels.some(m => m.id === this._serverModel)) {
+			console.warn('[SideX-AI] chat blocked: no available model');
+			this._setStreaming(false);
+			this._onDidReceiveChunk.fire({ type: 'error', content: 'No available chat model. Check Settings → Models and configure an authorized provider API key if necessary. Account sign-in alone does not confirm model access.' } as IStreamChunk);
+			return;
+		}
 		let contextPrefix = '';
 		const codebaseMatch = text.match(/@codebase\s*(.*)/);
 		if (LOCAL_TOOLS_SUPPORTED() && this._contextIndexed && (this._useDynamicContext || codebaseMatch)) {
@@ -1986,7 +2004,8 @@ ${prompt}`,
 		// _fetchServerInfo uses plain HTTP (not the WS), so it works even when
 		// the chat socket is disconnected — toggling models in Settings must
 		// never be silently dropped.
-		this._fetchServerInfo();
+		this._modelRefreshInFlight = undefined;
+		void this._fetchServerInfo();
 	}
 
 	private _fetchOsInfo(): void {
@@ -2011,37 +2030,31 @@ ${prompt}`,
 		}).catch(() => { /* not critical */ });
 	}
 
-	private _fetchServerInfo(): void {
+	private _fetchServerInfo(): Promise<void> {
 		// The port is only known once the supervisor reports it; fetching before
 		// then goes to the default port and fails.
-		void resolveServerEndpoint().then(() => this._doFetchServerInfo());
+		if (this._modelRefreshInFlight) { return this._modelRefreshInFlight; }
+		const generation = ++this._modelRequestGeneration;
+		const pending = resolveServerEndpoint().then(() => this._doFetchServerInfo(generation)).finally(() => {
+			if (this._modelRefreshInFlight === pending) { this._modelRefreshInFlight = undefined; }
+		});
+		this._modelRefreshInFlight = pending;
+		return pending;
 	}
 
-	private _doFetchServerInfo(): void {
-		// Restore saved model or use default
-		try {
-			const saved = localStorage.getItem(SidexChatService.MODEL_STORAGE_KEY);
-			if (saved) {
-				this._serverModel = saved;
-			}
-		} catch { /* */ }
-		if (!this._serverModel) {
-			this._serverModel = SidexChatService.DEFAULT_MODEL;
-		}
-
+	private _doFetchServerInfo(generation = ++this._modelRequestGeneration): Promise<void> {
 		const httpUrl = this._serverUrl.replace(/^ws/, 'http');
 		const tauriInvoke = (globalThis as { __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } }).__TAURI_INTERNALS__?.invoke;
 
-		Promise.all([
-			fetch(httpUrl + '/v1/models').then(r => r.json()).catch(() => []),
-			tauriInvoke
-				? tauriInvoke('settings_get', { section: 'sidex.models.enabled' })
-					.then(raw => {
-						if (typeof raw === 'string') { try { return JSON.parse(raw); } catch { return null; } }
-						return raw;
-					})
-					.catch(() => null)
-				: Promise.resolve(null),
+		return Promise.all([
+			fetch(httpUrl + '/v1/models').then(r => {
+				if (r.ok) { return r.json(); }
+				console.warn(`[SideX-AI] model catalog HTTP status=${r.status}`);
+				return [];
+			}).catch(() => {
+				console.warn('[SideX-AI] model catalog request failed');
+				return [];
+			}),
 			tauriInvoke
 				? tauriInvoke('settings_get', { section: 'sidex.models.custom' })
 					.then(raw => {
@@ -2058,8 +2071,8 @@ ${prompt}`,
 					})
 					.catch(() => null)
 				: Promise.resolve(null),
-		]).then(([allModels, enabledRaw, customRaw, generalRaw]) => {
-			if (!Array.isArray(allModels)) { return; }
+		]).then(([allModels, customRaw, generalRaw]) => {
+			if (generation !== this._modelRequestGeneration) { return; }
 
 			let defaultModelId = SidexChatService.DEFAULT_MODEL;
 			if (generalRaw && typeof generalRaw === 'object') {
@@ -2068,15 +2081,9 @@ ${prompt}`,
 					defaultModelId = g.defaultModel.trim();
 				}
 			}
-			if (defaultModelId) {
-				SidexChatService.DEFAULT_MODEL = defaultModelId;
-				const saved = localStorage.getItem(SidexChatService.MODEL_STORAGE_KEY);
-				if (!saved) {
-					this._serverModel = defaultModelId;
-				}
-			}
+			SidexChatService.DEFAULT_MODEL = defaultModelId;
 
-			let models = (allModels as Array<{ id: string; name: string; provider: string; default?: boolean; context_window?: number; contextWindow?: number }>).map(m => ({
+			let models = ((Array.isArray(allModels) ? allModels : []) as Array<{ id: string; name: string; provider: string; default?: boolean; context_window?: number; contextWindow?: number }>).filter(m => m && typeof m.id === 'string' && m.id.length > 0).map(m => ({
 				id: m.id,
 				name: m.name,
 				provider: m.provider,
@@ -2088,9 +2095,9 @@ ${prompt}`,
 			if (Array.isArray(customRaw)) {
 				for (const entry of customRaw as Array<string | { id?: string; name?: string }>) {
 					const id = typeof entry === 'string' ? entry : entry?.id;
-					if (id && !models.find(m => m.id === id)) {
+					if (id && models.some(m => m.provider === 'openrouter') && !models.find(m => m.id === id)) {
 						const name = typeof entry === 'object' && entry?.name ? entry.name : id;
-						models = [...models, { id, name, provider: 'custom' }];
+						models = [...models, { id, name, provider: 'custom', contextWindow: contextWindowForModel(id) }];
 					}
 				}
 			}
@@ -2099,22 +2106,19 @@ ${prompt}`,
 			// Codex, Ollama, …). Do not filter it down to a hardcoded ID
 			// allowlist — that hides new snapshots the moment a provider
 			// ships them. Custom IDs the user typed are already merged above.
+			if (!models.some(m => m.id === this._serverModel)) {
+				const preferred = models.find(m => m.id === defaultModelId)
+					|| models.find(m => /sonnet/i.test(m.id))
+					|| models.find(m => /haiku/i.test(m.id))
+					|| models[0];
+				this._serverModel = preferred?.id ?? '';
+			}
 			this._availableModels = models;
-			this._onDidChangeModels.fire(this._availableModels);
-
-		// Keep the user's pick when it is still in the live list. Anthropic
-		// returns Opus first; blindly adopting that on every fetch is how a
-		// connected Claude login ends up on a model the current window has
-		// already exhausted.
-		const effective = this._availableModels;
-		const stillOffered = effective.some(m => m.id === this._serverModel);
-		if (!stillOffered && effective.length > 0) {
-			const preferred = effective.find(m => /sonnet/i.test(m.id))
-				|| effective.find(m => /haiku/i.test(m.id))
-				|| effective[0];
-			this._serverModel = preferred.id;
-			try { localStorage.setItem(SidexChatService.MODEL_STORAGE_KEY, this._serverModel); } catch { /* */ }
-		}
+			if (this._serverModel) {
+				try { localStorage.setItem(SidexChatService.MODEL_STORAGE_KEY, this._serverModel); } catch { /* */ }
+			}
+			console.info(`[SideX-AI] model catalog ready count=${models.length} selected=${!!this._serverModel}`);
+			this._onDidChangeModels.fire(models);
 		});
 	}
 }

@@ -1,0 +1,71 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import ts from 'typescript';
+
+const source = fs.readFileSync('src/vs/workbench/contrib/sidexChat/browser/sidexChatService.ts','utf8');
+function harness(models, fetchModels = async()=>({ok:true,json:async()=>models})) {
+  const method=source.slice(source.indexOf('private _doFetchServerInfo('),source.indexOf('\n}\n\nexport function contextWindowForModel'));
+  const code=ts.transpileModule(`class SidexChatService { static DEFAULT_MODEL='anthropic/old'; static MODEL_STORAGE_KEY='model'; ${method} }`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+  const storage={getItem:()=> 'anthropic/old',setItem:()=>{}};
+  const Chat=new Function('fetch','localStorage','contextWindowForModel',`${code}; return SidexChatService;`)(fetchModels,storage,()=>128000);
+  const chat=new Chat(); chat._serverUrl='ws://127.0.0.1:7433'; chat._serverModel='anthropic/old'; chat._availableModels=[]; chat._modelRequestGeneration=0;
+  let publish;
+  const notified=new Promise(resolve=>publish=resolve);
+  chat._onDidChangeModels={fire:items=>publish({items,selected:chat._serverModel})};
+  return {chat,notified};
+}
+test('model refresh selects a live model before notifying the chat UI',async()=>{
+  const {chat,notified}=harness([{id:'openai/test-model',name:'Test',provider:'openai'}]);
+  chat._doFetchServerInfo();
+  const state=await notified;
+  assert.equal(state.selected,'openai/test-model');
+  assert.equal(state.items[0].id,state.selected);
+});
+test('an empty live catalog clears stale selection rather than sending to an old provider',async()=>{
+  const {chat,notified}=harness([]); chat._doFetchServerInfo();
+  const result=await notified;
+  assert.equal(result.selected,'');
+});
+
+test('live server model endpoint never advertises the static pricing catalog after discovery fails',()=>{
+  const handler=fs.readFileSync('sidexai/sidex-server/internal/api/handler.go','utf8');
+  const reachable=handler.slice(handler.indexOf('func reachableModels()'),handler.indexOf('func (h *Handler) ListTools('));
+  assert.match(reachable,/ai\.ListRemoteModels/);
+  assert.doesNotMatch(reachable,/cost\.ListModels\(/);
+});
+
+test('model settings imports the dropdown factory used when choosing a provider',()=>{
+  const settings=fs.readFileSync('src/vs/workbench/contrib/sidexChat/browser/settings/sections/modelsSection.ts','utf8');
+  assert.match(settings,/import\s+\{[^}]*\bcreateCustomDropdown\b[^}]*\}\s+from\s+['"]\.\.\/sidexSettingsStyles\.js['"]/);
+});
+
+test('account model import does not report hardcoded models as discovered',()=>{
+  const settings=fs.readFileSync('src/vs/workbench/contrib/sidexChat/browser/settings/sections/modelsSection.ts','utf8');
+  assert.equal(settings.includes('FALLBACK_ACCOUNT_MODELS'),false);
+});
+
+test('late model response from the old server cannot overwrite the refreshed model',async()=>{
+  const requests=[];
+  const {chat}=harness([],()=>new Promise(resolve=>requests.push(resolve)));
+  const first=chat._doFetchServerInfo();
+  const second=chat._doFetchServerInfo();
+  requests[1]({ok:true,json:async()=>[{id:'openai/new',name:'New',provider:'openai'}]});
+  await second;
+  requests[0]({ok:true,json:async()=>[{id:'anthropic/old',name:'Old',provider:'anthropic'}]});
+  await first;
+  assert.equal(chat._serverModel,'openai/new');
+});
+
+test('chat view initially adopts already-fetched available models and clears stale labels',()=>{
+  const view=fs.readFileSync('src/vs/workbench/contrib/sidexChat/browser/sidexChatView.ts','utf8');
+  assert.ok(view.includes('this._input.setAvailableModels(this.chatService.availableModels)'));
+  assert.ok(view.includes('this.chatService.availableModels.some(m => m.id === this.chatService.serverModel)'));
+});
+
+test('chat model footer also updates the active dropdown option when selection changes',()=>{
+  const input=fs.readFileSync('src/vs/workbench/contrib/sidexChat/browser/components/input/chatInput.ts','utf8');
+  const setter=input.slice(input.indexOf('\n\tsetModel(model:'),input.indexOf('\n\tgetModel()'));
+  assert.match(setter,/classList\.toggle\('active'/);
+  assert.match(setter,/No model available/);
+});

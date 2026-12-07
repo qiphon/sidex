@@ -24,7 +24,8 @@ test('installed default themes resolve both current and legacy settings IDs', as
     const themes = [...manifest.contributes.themes, { id: 'Light 2026', label: 'Light 2026', uiTheme: 'vs', path: './themes/2026-light.json' }]
       .map(theme => ColorThemeData.fromExtensionTheme(theme, URI.file(path.resolve('resources/builtin-extensions/theme-defaults', theme.path)), extension));
     const registry = Object.create(ThemeRegistry.prototype);
-    registry.listedBuiltInThemes = [];
+    const placeholder = ColorThemeData.createLoadedTheme('vs-dark sidex-builtin-dark-modern', 'Dark Modern', 'Dark Modern', {});
+    registry.listedBuiltInThemes = [placeholder];
     registry.extensionThemes = themes;
     for (const id of ['Dark Modern', 'Light Modern', 'Dark+', 'Light+']) {
       const actual = registry.findThemeBySettingsId(id);
@@ -33,6 +34,7 @@ test('installed default themes resolve both current and legacy settings IDs', as
       assert.equal(registry.findThemeBySettingsId('not-installed', id), actual);
     }
     const darkModern = registry.findThemeBySettingsId('Dark Modern');
+    assert.notEqual(darkModern, placeholder, 'the empty startup placeholder must not shadow the actual theme');
     await darkModern.ensureLoaded({ readExtensionResource: async uri => fs.readFileSync(uri.fsPath, 'utf8') });
     assert.ok(darkModern.isLoaded);
     assert.ok(darkModern.tokenColors.filter(rule => rule.settings?.foreground).length > 20);
@@ -40,6 +42,15 @@ test('installed default themes resolve both current and legacy settings IDs', as
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
+});
+
+test('default themes are file-backed before the extension service finishes loading', () => {
+  const source = fs.readFileSync('src/vs/workbench/services/themes/browser/workbenchThemeService.ts', 'utf8');
+  const create = source.slice(source.indexOf('function createBuiltInColorThemes('), source.indexOf('function validateThemeId('));
+  assert.match(create, /ColorThemeData\.fromExtensionTheme/);
+  assert.match(create, /dark_modern\.json/);
+  assert.match(create, /light_modern\.json/);
+  assert.ok(source.indexOf('const earlyTheme =') < source.indexOf('extensionService.whenInstalledExtensionsRegistered()'));
 });
 
 test('restoring a fully loaded theme publishes the token palette to active editors', () => {

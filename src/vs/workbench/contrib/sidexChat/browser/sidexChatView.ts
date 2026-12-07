@@ -381,9 +381,7 @@ export class SidexChatViewPane extends ViewPane {
 
 		this._viewDisposables.add(this.chatService.onDidChangeConnectionState(() => {
 			if (this.chatService.connectionState === 'connected') {
-				if (this.chatService.serverModel) {
-					this._input.setModel(this.chatService.serverModel);
-				}
+				this._input.setModel(this.chatService.availableModels.some(m => m.id === this.chatService.serverModel) ? this.chatService.serverModel : '');
 				this._fetchSessions();
 			}
 		}));
@@ -391,20 +389,16 @@ export class SidexChatViewPane extends ViewPane {
 		this._viewDisposables.add(this.chatService.onDidChangeModels(models => {
 			this._input.setAvailableModels(models);
 			// Show the current model and mark it active in the dropdown
-			const currentModel = this.chatService.serverModel;
-			if (currentModel) {
-				this._input.setModel(currentModel);
-			}
+			this._input.setModel(models.some(m => m.id === this.chatService.serverModel) ? this.chatService.serverModel : '');
 		}));
 
 		this._viewDisposables.add(this._input.onModelChange(modelId => {
 			this.chatService.setSelectedModel(modelId);
 		}));
 
-		// Set model immediately from saved/default (before connection)
-		if (this.chatService.serverModel) {
-			this._input.setModel(this.chatService.serverModel);
-		}
+		// Model discovery can finish before the view is created.
+		this._input.setAvailableModels(this.chatService.availableModels);
+		this._input.setModel(this.chatService.availableModels.some(m => m.id === this.chatService.serverModel) ? this.chatService.serverModel : '');
 
 		this._viewDisposables.add(this.chatService.onDidReceiveChunk(chunk => {
 			if (chunk.type === 'brief' && chunk.content) {

@@ -2,6 +2,7 @@ import type { SettingsSection } from '../sidexSettingsPanel.js';
 import { restartServer } from '../../localServer.js';
 import { showConfirmDialog } from '../../components/confirmDialog.js';
 import { createProductMark, productMarkKind } from '../productMarks.js';
+import { createCustomDropdown, type DropdownOption } from '../sidexSettingsStyles.js';
 
 type Invoke = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
 
@@ -749,7 +750,7 @@ export class ModelsSection implements SettingsSection {
 				const warn = document.createElement('div');
 				warn.className = 'sidex-settings-row-description';
 				warn.style.cssText = 'color:var(--vscode-editorWarning-foreground);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
-				warn.textContent = 'Subscription login, not a billed API key.';
+				warn.textContent = 'Account sign-in does not confirm model access. If chat has no available model, configure an authorized provider API key in Models.';
 				infoCol.appendChild(warn);
 			}
 			row.appendChild(infoCol);
@@ -955,23 +956,9 @@ export class ModelsSection implements SettingsSection {
 	 * list. Only models we don't already know about are added, and they are
 	 * enabled so the provider is usable straight away.
 	 *
-	 * Listing can fail for a subscription login even when chat will work
-	 * (or the other way around). Fall back to the known-good ids for that
-	 * provider so Connect still leaves the picker usable.
+	 * Don't populate the picker with guessed model IDs when listing fails.
+	 * A credential being detected does not establish model authorization.
 	 */
-	private static readonly FALLBACK_ACCOUNT_MODELS: Record<string, ProviderModel[]> = {
-		anthropic: [
-			{ id: 'anthropic/claude-sonnet-4.6', name: 'Claude Sonnet 4.6' },
-			{ id: 'anthropic/claude-opus-4.6', name: 'Claude Opus 4.6' },
-			{ id: 'anthropic/claude-haiku-4.5', name: 'Claude Haiku 4.5' },
-		],
-		openai: [
-			{ id: 'openai/gpt-5.6-terra', name: 'GPT-5.6 Terra' },
-			{ id: 'openai/gpt-5.5', name: 'GPT-5.5' },
-			{ id: 'openai/gpt-5.4-mini', name: 'GPT-5.4 mini' },
-		],
-	};
-
 	private async _adoptModelsFrom(provider: string): Promise<number> {
 		if (!this._invoke) { return 0; }
 		let models: ProviderModel[] = [];
@@ -979,9 +966,6 @@ export class ModelsSection implements SettingsSection {
 			models = (await this._invoke('providers_list_models', { provider }) as ProviderModel[]) || [];
 		} catch {
 			models = [];
-		}
-		if (models.length === 0) {
-			models = ModelsSection.FALLBACK_ACCOUNT_MODELS[provider] ?? [];
 		}
 		// Record names even for models already known, so a stale entry added by
 		// hand picks up its proper label.

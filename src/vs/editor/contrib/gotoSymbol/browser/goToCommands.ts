@@ -226,12 +226,13 @@ export abstract class SymbolNavigationAction extends EditorAction2 {
 		const gotoLocation = this._getGoToPreference(editor);
 		if (
 			!(editor instanceof EmbeddedCodeEditorWidget) &&
+			ReferencesController.get(editor) &&
 			(this.configuration.openInPeek || (gotoLocation === 'peek' && model.references.length > 1))
 		) {
 			this._openInPeek(editor, model, range);
 		} else {
 			const next = model.firstReference()!;
-			const peek = model.references.length > 1 && gotoLocation === 'gotoAndPeek';
+			const peek = model.references.length > 1 && gotoLocation === 'gotoAndPeek' && !!ReferencesController.get(editor);
 			const targetEditor = await this._openReference(editor, editorService, next, this.configuration.openToSide, !peek);
 			if (peek && targetEditor) {
 				this._openInPeek(targetEditor, model, range);

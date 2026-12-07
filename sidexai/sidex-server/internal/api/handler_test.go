@@ -27,6 +27,46 @@ func TestResolveCWDFallsBackForMissingDir(t *testing.T) {
 	}
 }
 
+func TestReachableModelsOnlyAdvertisesVerifiedCatalog(t *testing.T) {
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "SIDEX_PROVIDER_") {
+			t.Setenv(key, "")
+		}
+	}
+	if models := reachableModels(); len(models) != 0 {
+		t.Fatalf("unconfigured providers advertised %d models", len(models))
+	}
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   int
+	}{
+		{"unavailable", http.StatusUnauthorized, 0},
+		{"available", http.StatusOK, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/models" {
+					t.Errorf("unexpected model discovery path %s", r.URL.Path)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"data":[{"id":"test-model"}]}`))
+			}))
+			defer server.Close()
+			t.Setenv("SIDEX_PROVIDER_OPENAI_BASE_URL", server.URL)
+			t.Setenv("SIDEX_PROVIDER_OPENAI_AUTH", "api_key")
+			models := reachableModels()
+			if len(models) != tc.want {
+				t.Fatalf("expected %d live models, got %d", tc.want, len(models))
+			}
+			if tc.want == 1 && models[0].ID != "openai/test-model" {
+				t.Fatalf("unexpected model %s", models[0].ID)
+			}
+		})
+	}
+}
+
 func TestResolveCWDKeepsExistingDir(t *testing.T) {
 	dir := t.TempDir()
 	got := resolveCWD(dir)

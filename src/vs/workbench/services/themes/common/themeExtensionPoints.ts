@@ -352,7 +352,7 @@ export class ThemeRegistry<T extends IThemeData> implements IDisposable {
 	public findThemeBySettingsId(settingsId: string | null, defaultSettingsId?: string): T | undefined {
 		const migratedId = settingsId ? migrateThemeSettingsId(settingsId) : settingsId;
 		const allThemes = this.builtInTheme ? [this.builtInTheme, ...this.getThemes()] : this.getThemes();
-		const find = (id: string | null | undefined) => allThemes.find(t => t.settingsId === id);
+		const find = (id: string | null | undefined) => allThemes.find(t => t.settingsId === id && t.location) ?? allThemes.find(t => t.settingsId === id);
 		return find(settingsId) ?? find(migratedId) ?? find(defaultSettingsId)
 			?? (defaultSettingsId ? find(migrateThemeSettingsId(defaultSettingsId)) : undefined);
 	}
@@ -365,7 +365,8 @@ export class ThemeRegistry<T extends IThemeData> implements IDisposable {
 	}
 
 	public getThemes(): T[] {
-		return [...this.listedBuiltInThemes, ...this.extensionThemes];
+		const listedIds = new Set(this.listedBuiltInThemes.map(theme => theme.id));
+		return [...this.listedBuiltInThemes, ...this.extensionThemes.filter(theme => !listedIds.has(theme.id))];
 	}
 
 	public getMarketplaceThemes(manifest: any, extensionLocation: URI, extensionData: ExtensionData): T[] {
