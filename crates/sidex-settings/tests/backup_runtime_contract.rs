@@ -10,6 +10,17 @@ impl Vault for MemoryVault {
     fn delete(&self,k:&str)->Result<(),String>{self.0.lock().unwrap().remove(k);Ok(())}
 }
 #[test]
+fn stale_local_account_is_not_a_login_without_a_vault_grant() {
+    let root=std::env::temp_dir().join(format!("sidex-backup-test-{}",rand::random::<u128>()));
+    std::fs::create_dir_all(root.join("backup")).unwrap();
+    std::fs::write(root.join("backup/state.json"),r#"{"schemaVersion":2,"account":"fixture"}"#).unwrap();
+    let runtime=BackupRuntime::new(root.clone(),Box::new(MemoryVault::default()));
+    let status=runtime.status();
+    assert_eq!(status["linked"],false);
+    assert_eq!(status["keyConfigured"],false);
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[test]
 fn runtime_opt_in_and_vault_only_key() {
     let root=std::env::temp_dir().join(format!("sidex-backup-test-{}",rand::random::<u128>()));
     let vault=MemoryVault::default();

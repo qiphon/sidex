@@ -136,6 +136,7 @@ impl BackupScheduler {
     pub fn last_success_ms(&self) -> Option<u64> {
         self.last_success
     }
+    pub fn enabled(&self) -> bool { self.enabled }
     pub fn invalidate_upload(&mut self) {
         self.uploaded = None;
         self.retry_at = None;

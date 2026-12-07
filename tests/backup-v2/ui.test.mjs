@@ -5,7 +5,22 @@ import ts from 'typescript';
 
 const source = readFileSync(new URL('../../src/vs/workbench/contrib/sidexChat/browser/settings/backupPlatformClient.ts', import.meta.url), 'utf8');
 const js = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 } }).outputText;
-const { BackupPlatformClient } = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
+const { BackupPlatformClient, backupControls } = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
+
+test('backup controls require login and a saved encryption password', () => {
+  assert.deepEqual(backupControls({ linked: false, cloudAvailable: true, keyConfigured: true }), { login: true, configure: false, upload: false, history: false });
+  assert.deepEqual(backupControls({ linked: true, cloudAvailable: true, keyConfigured: false }), { login: false, configure: true, upload: false, history: false });
+  assert.deepEqual(backupControls({ linked: true, cloudAvailable: true, keyConfigured: true }), { login: false, configure: true, upload: true, history: true });
+  assert.equal(backupControls({ linked: true, cloudAvailable: false, keyConfigured: true }).upload, false);
+});
+
+test('login cancellation and opening use only the attempt ID, not user credentials or URLs', async () => {
+  const calls = [];
+  const api = new BackupPlatformClient(async (cmd,args) => { calls.push([cmd,args]); return {}; });
+  await api.openAuth('attempt-1');
+  await api.cancelAuth('attempt-1');
+  assert.deepEqual(calls, [['backup_open_auth',{attemptId:'attempt-1'}],['backup_cancel_auth',{attemptId:'attempt-1'}]]);
+});
 
 test('coverage exposes per-category counts and exclusions but never raw settings', async () => {
   const calls = [];

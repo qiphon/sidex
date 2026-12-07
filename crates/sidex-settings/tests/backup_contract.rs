@@ -2,6 +2,42 @@ use serde_json::json;
 use sidex_settings::backup::{snapshot::*, baidu::*, scheduler::*};
 
 #[test]
+fn config_cloud_payload_is_encrypted_and_authenticates_before_restore() {
+    use sidex_settings::backup::v2_archive::{pack_config_backup, unpack_config_backup};
+    let mut snapshot = sidex_settings::backup::v2::empty();
+    snapshot["settings"] = json!({"editor.fontSize": 17});
+    let mut blob = pack_config_backup(&snapshot, "fixture-password").unwrap();
+    assert!(!String::from_utf8_lossy(&blob).contains("editor.fontSize"));
+    assert_eq!(unpack_config_backup(&blob, "fixture-password").unwrap(), snapshot);
+    assert!(unpack_config_backup(&blob, "wrong-password").is_err());
+    *blob.last_mut().unwrap() ^= 1;
+    assert!(unpack_config_backup(&blob, "fixture-password").is_err());
+    snapshot["files"] = json!([{"category":"extensions"}]);
+    assert!(pack_config_backup(&snapshot, "fixture-password").is_err());
+}
+
+#[test]
+fn config_cloud_payload_can_preview_and_restore_to_a_second_device() {
+    use sidex_settings::backup::v2_archive::{pack_config_backup, prepare_config_archive, restore_archive, confirm_archive};
+    let root=std::env::temp_dir().join(format!("sidex-config-roundtrip-{}",rand::random::<u128>()));
+    let target=root.join("target"); let archive=root.join("archive");
+    std::fs::create_dir_all(target.join("UserData/User")).unwrap();
+    let settings=target.join("UserData/User/settings.json");
+    std::fs::write(&settings,r#"{"editor.fontSize":10,"localOnly":"fixture"}"#).unwrap();
+    let mut snapshot=sidex_settings::backup::v2::empty();
+    snapshot["settings"]=json!({"editor.fontSize":17}); snapshot["profile"]=json!({"name":"Alice"});
+    let blob=pack_config_backup(&snapshot,"fixture-password").unwrap();
+    prepare_config_archive(&archive,&blob,"fixture-password").unwrap();
+    let categories=json!(["profile","settings"]);
+    let preview=restore_archive(&target,&archive,&categories,"fixture-password",false,false).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&settings).unwrap()).unwrap()["editor.fontSize"],10);
+    assert_eq!(confirm_archive(&target,&archive,preview["restoreId"].as_str().unwrap(),"fixture-password").unwrap()["committed"],true);
+    let restored:serde_json::Value=serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(restored["editor.fontSize"],17); assert_eq!(restored["sidex.backup.profileName"],"Alice"); assert_eq!(restored["localOnly"],"fixture");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn canonical_digest_and_schema() {
     assert_eq!(snapshot_digest(&json!({"a":1,"b":2})).unwrap(),snapshot_digest(&json!({"b":2,"a":1})).unwrap());
     assert!(merge_restore(&json!({}), &json!({"schema_version":2}), &BackupPolicy::default()).is_err());
@@ -56,6 +92,29 @@ fn upload_protocol() {
     assert_eq!(m.requests[0].query["method"],"precreate");
     assert_eq!(m.requests[1].multipart.as_deref(),Some(bytes.as_slice()));
     assert_eq!(m.requests[2].query["method"],"create");
+}
+
+#[test]
+fn config_history_and_download_are_restricted_to_the_config_directory() {
+    let dir = "/apps/SideX/SideX-backups/v2/config";
+    let good = json!({"fs_id":42,"isdir":0,"size":99,"path":format!("{dir}/cfg-1-abc.sidexbackup"),"server_ctime":123,"dlink":"https://d.pcs.baidu.com/file"});
+    let outside = json!({"fs_id":43,"isdir":0,"size":99,"path":"/private/cfg-2.sidexbackup","dlink":"https://d.pcs.baidu.com/file"});
+    let nested = json!({"fs_id":44,"isdir":0,"size":99,"path":format!("{dir}/cfg-abc/nested.sidexbackup")});
+    let m = Mock{requests:vec![], responses:[json!({"errno":0,"list":[good.clone(),outside.clone(),nested]}),json!({"errno":0,"list":[good]}),json!({"errno":0,"list":[outside]})].into_iter().map(|body|HttpResponse{status:200,body}).collect()};
+    let mut client=BaiduClient::new(m,"fixture-token".into());
+    assert_eq!(client.list_config_backups(dir,None).unwrap()["items"],json!([{"snapshotId":"42","size":99,"createdAtMs":123000}]));
+    assert_eq!(client.config_download_metadata(dir,42).unwrap(),("https://d.pcs.baidu.com/file".into(),99));
+    assert!(client.config_download_metadata(dir,43).is_err());
+    assert!(client.list_config_backups(dir,Some("invalid".into())).is_err());
+    let m=client.into_transport(); assert_eq!(m.requests.len(),3); assert_eq!(m.requests[0].query["dir"],dir);
+}
+
+#[test]
+fn directory_creation_does_not_retry_an_auth_failure_as_a_write() {
+    let m=Mock{requests:vec![],responses: [HttpResponse{status:401,body:json!({})}].into_iter().collect()};
+    let mut client=BaiduClient::new(m,"fixture-token".into());
+    assert!(client.ensure_directory("/apps/SideX/SideX-backups").is_err());
+    assert_eq!(client.into_transport().requests.len(),1);
 }
 
 #[test]

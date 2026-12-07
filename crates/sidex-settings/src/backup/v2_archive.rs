@@ -18,6 +18,53 @@ use std::{
 };
 
 const BLOCK: usize = 4 * 1024 * 1024;
+pub const MAX_CONFIG_BACKUP: usize = 16 * 1024 * 1024 + 52;
+const CONFIG_MAGIC: &[u8; 8] = b"SDXCFG2\0";
+pub const CONFIG_CATEGORIES: &[&str] = &["profile", "settings", "keybindings", "snippets"];
+
+fn validate_config_snapshot(snapshot: &Value) -> Result<(), String> {
+    merge(&json!({}), snapshot)?;
+    let template = empty();
+    for (name, value) in snapshot.as_object().ok_or("invalid manifest")? {
+        if name != "schema_version" && !CONFIG_CATEGORIES.contains(&name.as_str()) && value != &template[name] {
+            return Err("当前云端仅支持用户配置备份，不支持其他资源".into());
+        }
+    }
+    if snapshot["profile"].as_object().is_none_or(|p| p.iter().any(|(k,v)| k != "name" || !v.as_str().is_some_and(|s| !s.is_empty() && s.len()<=256 && !s.chars().any(char::is_control)))) {
+        return Err("invalid profile name".into());
+    }
+    Ok(())
+}
+
+/// V2 configuration-only transport: magic + random salt + authenticated manifest.
+/// No plaintext settings or external content objects are ever uploaded.
+pub fn pack_config_backup(snapshot: &Value, pass: &str) -> Result<Vec<u8>, String> {
+    validate_config_snapshot(snapshot)?;
+    let bytes = json_bytes(snapshot)?;
+    if bytes.len() > 16 * 1024 * 1024 { return Err("configuration backup too large".into()); }
+    let mut salt = [0u8;16]; OsRng.fill_bytes(&mut salt);
+    let crypto = cipher(pass, &salt)?;
+    let mut blob = CONFIG_MAGIC.to_vec(); blob.extend(salt);
+    blob.extend(seal(&crypto, &bytes, "manifest")?);
+    Ok(blob)
+}
+
+pub fn unpack_config_backup(blob: &[u8], pass: &str) -> Result<Value, String> {
+    if blob.len() < 52 || blob.len() > MAX_CONFIG_BACKUP || !blob.starts_with(CONFIG_MAGIC) {
+        return Err("invalid V2 configuration backup".into());
+    }
+    let crypto = cipher(pass, &blob[8..24])?;
+    let manifest: Value = serde_json::from_slice(&open(&crypto, &blob[24..], "manifest")?).map_err(|_| "invalid manifest")?;
+    validate_config_snapshot(&manifest)?;
+    Ok(manifest)
+}
+
+pub fn prepare_config_archive(archive: &Path, blob: &[u8], pass: &str) -> Result<(), String> {
+    unpack_config_backup(blob, pass)?;
+    fs::create_dir(archive).map_err(|_| "cannot create restore archive")?;
+    write(&archive.join("salt"), &blob[8..24])?;
+    write(&archive.join("manifest.enc"), &blob[24..])
+}
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -195,7 +242,12 @@ fn plan(
         super::runtime::read_json(&checked(target, "UserData/User/settings.json")?)?;
     local["keybindings"] =
         super::runtime::read_json(&checked(target, "UserData/User/keybindings.json")?)?;
-    let merged = merge(&local, &selected_manifest)?;
+    let mut merged = merge(&local, &selected_manifest)?;
+    if selected(categories, "profile") {
+        if let Some(name) = selected_manifest["profile"]["name"].as_str().filter(|s| !s.is_empty() && s.len()<=256 && !s.chars().any(char::is_control)) {
+            merged["settings"].as_object_mut().ok_or("invalid local settings")?.insert("sidex.backup.profileName".into(), json!(name));
+        }
+    }
     fn add(changes: &mut Vec<Change>, path: String, value: &Value) -> Result<(), String> {
         changes.push(Change {
             path,
@@ -203,7 +255,7 @@ fn plan(
         });
         Ok(())
     }
-    if selected(categories, "settings") {
+    if selected(categories, "settings") || selected(categories, "profile") {
         add(
             &mut changes,
             "UserData/User/settings.json".into(),

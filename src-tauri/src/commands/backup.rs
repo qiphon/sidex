@@ -92,6 +92,10 @@ pub async fn backup_poll_auth(app: AppHandle, attempt_id: String) -> Result<Valu
     call(app, move |r| r.poll_auth(&attempt_id)).await
 }
 #[tauri::command]
+pub async fn backup_cancel_auth(app: AppHandle, attempt_id: String) -> Result<(), String> {
+    call(app, move |r| { r.cancel_auth(&attempt_id); Ok(()) }).await
+}
+#[tauri::command]
 pub async fn backup_configure_key(app: AppHandle, passphrase: String) -> Result<(), String> {
     call(app, move |r| r.configure_key(&passphrase)).await
 }
@@ -119,8 +123,7 @@ pub async fn backup_list(app: AppHandle, cursor: Option<String>) -> Result<Value
 }
 #[tauri::command]
 pub async fn backup_preview_restore(app: AppHandle, snapshot_id: String, categories: Option<Vec<String>>) -> Result<Value, String> {
-    let _ = categories; // V2 category selection is not yet connected to cloud restore.
-    call(app, move |r| r.preview_restore(&snapshot_id)).await
+    call(app, move |r| r.preview_restore_categories(&snapshot_id, categories)).await
 }
 #[tauri::command]
 pub async fn backup_confirm_restore(app: AppHandle, restore_id: String) -> Result<(), String> {

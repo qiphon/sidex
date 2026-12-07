@@ -196,6 +196,9 @@ impl<T: HttpTransport> BaiduClient<T> {
         if r.status == 401 || r.body["errno"].as_i64() == Some(-6) {
             return Err("auth_expired".into());
         }
+        if (200..300).contains(&r.status) && r.body["errno"].as_i64() == Some(-9) {
+            return Err("not_found".into());
+        }
         if !(200..300).contains(&r.status)
             || r.body["errno"].as_i64().is_some_and(|n| n != 0)
             || r.body["error_code"].as_i64().is_some_and(|n| n != 0)
@@ -257,6 +260,74 @@ impl<T: HttpTransport> BaiduClient<T> {
             path: p.path.clone(),
             size: p.size,
         })
+    }
+
+    pub fn ensure_directory(&mut self, dir: &str) -> Result<(), String> {
+        let q = BTreeMap::from([("dir".into(), dir.into()), ("limit".into(), "1".into())]);
+        match self.request("GET", FILE, "list", q.clone(), BTreeMap::new(), None) {
+            Ok(_) => return Ok(()),
+            Err(e) if e == "not_found" => {},
+            Err(e) => return Err(e),
+        }
+        let form = BTreeMap::from([("path".into(),dir.into()),("isdir".into(),"1".into()),("size".into(),"0".into()),("rtype".into(),"0".into())]);
+        self.request("POST", FILE, "create", BTreeMap::new(), form, None)?;
+        self.request("GET", FILE, "list", q, BTreeMap::new(), None)?;
+        Ok(())
+    }
+
+    pub fn list_config_backups(&mut self, dir: &str, cursor: Option<String>) -> Result<Value, String> {
+        let start = cursor.map(|s| s.parse::<u32>().map_err(|_| "invalid history cursor")).transpose()?.unwrap_or(0);
+        if start > 100_000 { return Err("invalid history cursor".into()); }
+        let q = BTreeMap::from([("dir".into(),dir.into()),("start".into(),start.to_string()),("limit".into(),"100".into()),("order".into(),"time".into()),("desc".into(),"1".into())]);
+        let response = match self.request("GET", FILE, "list", q, BTreeMap::new(), None) {
+            Ok(r) => r,
+            Err(e) if e=="not_found" && start==0 => return Ok(json!({"items":[],"cursor":null})),
+            Err(e) => return Err(e),
+        };
+        let files = response["list"].as_array().ok_or("invalid history response")?;
+        let items: Vec<_> = files.iter().filter(|v| config_file(v, dir)).filter_map(|v| {
+            Some(json!({"snapshotId":v["fs_id"].as_u64()?.to_string(),"size":v["size"],"createdAtMs":v["server_ctime"].as_u64().and_then(|n| n.checked_mul(1000))}))
+        }).collect();
+        Ok(json!({"items":items,"cursor":if files.len()>=100 {Some((start+100).to_string())}else{None}}))
+    }
+
+    pub fn config_download_metadata(&mut self, dir: &str, id: u64) -> Result<(String, usize), String> {
+        let q = BTreeMap::from([("fsids".into(),json!([id]).to_string()),("dlink".into(),"1".into())]);
+        let response = self.request("GET", "https://pan.baidu.com/rest/2.0/xpan/multimedia", "filemetas", q, BTreeMap::new(), None)?;
+        let entry = response["list"].as_array().and_then(|a| a.iter().find(|v|v["fs_id"].as_u64()==Some(id))).ok_or("backup not found")?;
+        if !config_file(entry, dir) { return Err("invalid backup metadata".into()); }
+        let link = entry["dlink"].as_str().ok_or("missing download link")?;
+        validate_download_url(link)?;
+        Ok((link.to_owned(), entry["size"].as_u64().unwrap() as usize))
+    }
+}
+
+fn config_file(v: &Value, dir: &str) -> bool {
+    v["isdir"].as_u64() == Some(0) && v["fs_id"].as_u64().is_some_and(|n| n>0)
+        && v["size"].as_u64().is_some_and(|n| n>=52 && n<=super::v2_archive::MAX_CONFIG_BACKUP as u64)
+        && v["path"].as_str().and_then(|p| p.strip_prefix(&format!("{dir}/cfg-"))).and_then(|p| p.strip_suffix(".sidexbackup")).is_some_and(super::v2::safe_id)
+}
+
+impl BaiduClient<ReqwestTransport> {
+    pub fn download_config(&mut self, dir: &str, id: u64) -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        let (link, size) = self.config_download_metadata(dir, id)?;
+        let mut url = validate_download_url(&link)?;
+        if url.query_pairs().any(|(k,_)| k=="access_token") { return Err("invalid download link".into()); }
+        url.query_pairs_mut().append_pair("access_token", &self.token);
+        for _ in 0..5 {
+            let response = self.transport.0.get(url.clone()).header("User-Agent", "pan.baidu.com").send().map_err(|_| "backup download failed")?;
+            if response.status().is_redirection() {
+                let location = response.headers().get(reqwest::header::LOCATION).and_then(|v|v.to_str().ok()).ok_or("missing redirect")?;
+                url = validate_download_url(url.join(location).map_err(|_| "invalid redirect")?.as_str())?;
+                continue;
+            }
+            if !response.status().is_success() { return Err("backup download failed".into()); }
+            let mut bytes = Vec::new(); response.take(size as u64 + 1).read_to_end(&mut bytes).map_err(|_| "backup download failed")?;
+            if bytes.len()!=size { return Err("backup download size mismatch".into()); }
+            return Ok(bytes);
+        }
+        Err("too many download redirects".into())
     }
 }
 pub struct ReqwestTransport(pub reqwest::blocking::Client);

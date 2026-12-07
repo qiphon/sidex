@@ -868,6 +868,7 @@ pub fn run() {
             commands::backup::backup_begin_auth,
             commands::backup::backup_open_auth,
             commands::backup::backup_poll_auth,
+            commands::backup::backup_cancel_auth,
             commands::backup::backup_configure_key,
             commands::backup::backup_set_profile_name,
             commands::backup::backup_set_enabled,

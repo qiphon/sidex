@@ -1,5 +1,10 @@
 type BackupInvoke = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
 type Fields = Record<string, unknown>;
+export function backupControls(status: Fields) {
+	const linked = status.linked === true;
+	const ready = linked && status.cloudAvailable === true && status.keyConfigured === true;
+	return { login: !linked, configure: linked, upload: ready, history: ready };
+}
 function pick(value: unknown, keys: readonly string[]): Fields {
 	const result: Fields = {};
 	if (value && typeof value === 'object') {
@@ -15,13 +20,15 @@ function pick(value: unknown, keys: readonly string[]): Fields {
 }
 export class BackupPlatformClient {
 	constructor(private readonly invoke: BackupInvoke) {}
-	async status() { return pick(await this.invoke('backup_status'), ['linked', 'enabled', 'state', 'lastSuccessMs', 'accountLabel', 'errorCode', 'cloudAvailable', 'schemaVersion']); }
+	async status() { return pick(await this.invoke('backup_status'), ['linked', 'enabled', 'state', 'lastSuccessMs', 'accountLabel', 'errorCode', 'cloudAvailable', 'schemaVersion', 'keyConfigured', 'authConfigured']); }
 	async coverage() {
 		const result = await this.invoke('backup_coverage') as { schemaVersion?: unknown; categories?: unknown[] };
 		if (result.schemaVersion !== 2) { throw new Error('Unsupported backup schema'); }
 		return { schemaVersion: 2, categories: Array.isArray(result.categories) ? result.categories.map(v => pick(v, ['id', 'count', 'bytes', 'excluded'])) : [] };
 	}
 	async beginAuth() { return pick(await this.invoke('backup_begin_auth'), ['authorizationUrl', 'attemptId']); }
+	async openAuth(attemptId: string) { await this.invoke('backup_open_auth', { attemptId }); }
+	async cancelAuth(attemptId: string) { await this.invoke('backup_cancel_auth', { attemptId }); }
 	async pollAuth(attemptId: string) { return pick(await this.invoke('backup_poll_auth', { attemptId }), ['linked', 'accountLabel', 'state']); }
 	async setEnabled(enabled: boolean) { await this.invoke('backup_set_enabled', { enabled }); }
 	async configureKey(passphrase: string) { await this.invoke('backup_configure_key', { passphrase }); }

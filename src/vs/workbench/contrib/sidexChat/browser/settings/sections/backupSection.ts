@@ -1,19 +1,21 @@
 import type { SettingsSection } from '../sidexSettingsPanel.js';
-import { BackupPlatformClient } from '../backupPlatformClient.js';
+import { BackupPlatformClient, backupControls } from '../backupPlatformClient.js';
 
 export class BackupSection implements SettingsSection {
 	private disposed = false;
+	private cancelLogin?: () => void;
 	constructor(private readonly invoke: ((cmd: string, args?: Record<string, unknown>) => Promise<unknown>) | null) {}
 	render(container: HTMLElement): void {
 		const title = document.createElement('h2');
 		title.textContent = '百度云备份';
 		container.appendChild(title);
 		const desc = document.createElement('p');
-		desc.textContent = '仅支持 V2 备份格式，云端上传和恢复仍在开发中。现有网盘历史文件不会被删除。';
+		desc.textContent = '先登录百度网盘，再设置独立加密密码。支持 V2 用户设置、快捷键、代码片段及显示名称；不读取账号凭据库、项目源码或插件文件。请确认代码片段中没有敏感内容。';
 		container.appendChild(desc);
 		const status = document.createElement('p');
 		status.setAttribute('role', 'status');
 		container.appendChild(status);
+		const feedback = document.createElement('p'); feedback.setAttribute('role', 'status'); container.appendChild(feedback);
 		if (!this.invoke) { status.textContent = '请在 SideX 桌面版使用此功能。'; return; }
 		const api = new BackupPlatformClient(this.invoke);
 		const buttons = document.createElement('div');
@@ -24,54 +26,86 @@ export class BackupSection implements SettingsSection {
 		container.appendChild(key);
 		const name = document.createElement('input');
 		name.type = 'text'; name.maxLength = 128; name.placeholder = '用于备份的用户显示名称（可选）';
+		key.disabled = name.disabled = true;
 		container.appendChild(name);
 		let pending = false;
-		const cloudButtons: HTMLButtonElement[] = [];
+		const controls: { button: HTMLButtonElement; type: 'login' | 'configure' | 'upload' | 'history' | 'linked' }[] = [];
 		const refresh = async () => {
 			const s = await api.status();
 			if (!this.disposed) {
-				for (const button of cloudButtons) { button.disabled = s.cloudAvailable !== true; }
-				status.textContent = [s.linked ? '已连接' : '未连接', s.cloudAvailable !== true ? 'V2 云端备份暂未开放' : s.enabled ? '自动备份已开启' : '自动备份已关闭', s.lastSuccessMs ? new Date(Number(s.lastSuccessMs)).toLocaleString() : '', s.errorCode].filter(Boolean).join(' · ');
+				const state = backupControls(s);
+				for (const {button, type} of controls) { button.disabled = type === 'linked' ? s.linked !== true : !state[type]; }
+				key.disabled = name.disabled = !state.configure;
+				status.textContent = [s.linked ? `已连接：${s.accountLabel || '百度网盘'}` : '请先登录百度网盘', s.authConfigured === false ? '尚未配置百度应用和授权服务（SIDEX_BAIDU_APP_NAME / SIDEX_BAIDU_BACKUP_BROKER_URL）' : '', s.linked && !s.keyConfigured ? '请设置备份密码' : '', s.enabled ? '自动备份已开启' : '自动备份已关闭', s.lastSuccessMs ? `最近成功：${new Date(Number(s.lastSuccessMs)).toLocaleString()}` : '', s.errorCode].filter(Boolean).join(' · ');
 			}
 		};
-		const button = (label: string, action: () => Promise<void>, cloudOnly = false) => {
+		const button = (label: string, action: () => Promise<void>, type?: typeof controls[number]['type']) => {
 			const b = document.createElement('button');
 			b.className = 'monaco-button'; b.style.width = 'auto'; b.textContent = label;
-			if (cloudOnly) { b.disabled = true; cloudButtons.push(b); }
+			if (type) { b.disabled = true; controls.push({ button: b, type }); }
 			b.addEventListener('click', async () => {
 				if (pending || this.disposed) { return; }
 				pending = true;
 				status.textContent = '正在处理…';
 				try { await action(); await refresh(); }
-				catch (e) { if (!this.disposed) { status.textContent = typeof e === 'string' ? e : '操作失败，请重试。'; } }
+				catch (e) { if (!this.disposed) { status.textContent = typeof e === 'string' ? e : e instanceof Error ? e.message : '操作失败，请重试。'; } }
 				finally { pending = false; }
 			});
 			buttons.appendChild(b);
 		};
-		button('连接百度网盘', async () => {
-			const a = await api.beginAuth();
-			const u = new URL(String(a.authorizationUrl));
-			if (u.protocol !== 'https:' || u.hostname !== 'openapi.baidu.com' || u.pathname !== '/oauth/2.0/authorize' || u.username || u.password) { throw '无效的百度授权地址'; }
-			await this.invoke!('backup_open_auth', { attemptId: a.attemptId });
-			for (let i = 0; i < 120 && !this.disposed; i++) {
-				await new Promise<void>(resolve => setTimeout(resolve, 3000));
-				if (this.disposed) { return; }
-				const result = await api.pollAuth(String(a.attemptId));
-				if (result.linked) { return; }
-				if (result.state !== 'pending') { throw '授权未完成'; }
+		button('登录百度网盘', async () => {
+			const dialog = document.createElement('dialog');
+			dialog.style.cssText = 'max-width:460px;padding:24px;border:1px solid var(--vscode-widget-border);background:var(--vscode-editor-background);color:var(--vscode-editor-foreground)';
+			const heading = document.createElement('h2'); heading.textContent = '登录百度网盘';
+			const instructions = document.createElement('p'); instructions.textContent = '请在百度官方网页使用手机号、账号或扫码登录，并同意网盘授权。SideX 不收集百度登录密码。';
+			const message = document.createElement('p'); message.setAttribute('role', 'status'); message.textContent = '正在准备授权…';
+			const reopen = document.createElement('button'); reopen.textContent = '重新打开百度登录页'; reopen.disabled = true;
+			const cancel = document.createElement('button'); cancel.textContent = '取消登录';
+			dialog.append(heading, instructions, message, reopen, cancel); container.appendChild(dialog);
+			let cancelled = false; let id: string | undefined; let completed = false;
+			const stop = () => { cancelled = true; if (id) { void api.cancelAuth(id).catch(() => {}); } if (dialog.open) { dialog.close(); } };
+			this.cancelLogin = stop;
+			cancel.onclick = stop; dialog.addEventListener('cancel', event => { event.preventDefault(); stop(); });
+			try {
+				dialog.showModal();
+				const a = await api.beginAuth();
+				if (typeof a.attemptId !== 'string' || !a.attemptId) { throw new Error('无效的授权会话'); }
+				id = a.attemptId;
+				if (cancelled || this.disposed) { return; }
+				await api.openAuth(id);
+				reopen.disabled = false; reopen.onclick = () => { if (id && !cancelled) { void api.openAuth(id).catch(() => { message.textContent = '无法打开登录页，请重试。'; }); } };
+				message.textContent = '等待百度授权完成…';
+				for (let i = 0; i < 120; i++) {
+					await new Promise<void>(resolve => setTimeout(resolve, 3000));
+					if (cancelled || this.disposed) { return; }
+					const result = await api.pollAuth(id);
+					if (result.linked === true) { completed = true; return; }
+					if (result.state !== 'pending') { throw new Error('授权未完成，请重新登录'); }
+				}
+				throw new Error('授权等待超时，请重新登录');
+			} finally {
+				if (!completed && id) { await api.cancelAuth(id).catch(() => {}); }
+				if (dialog.open) { dialog.close(); } dialog.remove(); this.cancelLogin = undefined;
 			}
-			throw '授权等待超时';
-		});
+		}, 'login');
 		button('设置备份密码', async () => {
 			if (!window.confirm('请妥善保存备份密码。更换密码后，旧备份仍需使用原密码才能恢复。')) { return; }
 			const value = key.value; key.value = ''; await api.configureKey(value);
-		});
-		button('保存用户显示名称', async () => { await api.setProfileName(name.value); });
-		button('开启自动备份', () => api.setEnabled(true), true);
-		button('关闭自动备份', () => api.setEnabled(false));
-		button('立即备份', async () => { await api.runNow(); }, true);
+		}, 'configure');
+		button('保存用户显示名称', async () => { await api.setProfileName(name.value); }, 'configure');
+		button('开启自动备份', () => api.setEnabled(true), 'upload');
+		button('关闭自动备份', () => api.setEnabled(false), 'linked');
+		button('立即备份', async () => {
+			const result = await api.runNow();
+			feedback.textContent = result.state === 'success' ? '备份已加密上传至百度网盘。' : result.state === 'unchanged' ? '配置没有变化，无需重复上传。' : result.state === 'waiting' ? '备份等待重试或调度，请稍后查看。' : '本次未上传备份。';
+		}, 'upload');
+		button('查看备份范围', async () => {
+			const coverage = await api.coverage();
+			const supported = new Set(['profile', 'settings', 'keybindings', 'snippets']);
+			feedback.textContent = coverage.categories.filter(c => supported.has(String(c.id))).map(c => `${c.id}: ${c.count} 项`).join(' · ') || '未发现可备份配置。';
+		}, 'configure');
 		button('刷新状态', refresh);
-		button('解除连接', async () => { if (window.confirm('解除连接并停止自动备份？云端已有备份不会被删除。')) { await api.disconnect(); } });
+		button('退出登录', async () => { if (window.confirm('解除连接并停止自动备份？云端已有备份不会被删除。')) { await api.disconnect(); list.replaceChildren(); cursor = undefined; } }, 'linked');
 		const list = document.createElement('div');
 		container.appendChild(list);
 		let cursor: string | undefined;
@@ -80,9 +114,10 @@ export class BackupSection implements SettingsSection {
 			const result = await api.list(next ? cursor : undefined);
 			cursor = result.cursor;
 			if (!next) { list.replaceChildren(); }
+			if (!next && result.items.length === 0 && !cursor) { list.textContent = '没有云端配置备份。'; }
 			for (const item of result.items) {
 				const row = document.createElement('p');
-				row.textContent = `${item.snapshotId} · ${item.size} bytes `;
+				row.textContent = `${item.createdAtMs ? new Date(Number(item.createdAtMs)).toLocaleString() : item.snapshotId} · ${Math.round(Number(item.size) / 1024)} KB `;
 				const restore = document.createElement('button');
 				restore.textContent = '恢复';
 				restore.onclick = async () => {
@@ -97,9 +132,9 @@ export class BackupSection implements SettingsSection {
 				row.appendChild(restore); list.appendChild(row);
 			}
 		};
-		button('查看历史备份', () => loadPage(false), true);
-		button('下一页备份', () => loadPage(true), true);
+		button('查看历史备份', () => loadPage(false), 'history');
+		button('下一页备份', () => loadPage(true), 'history');
 		void refresh().catch(() => { status.textContent = '无法读取备份状态'; });
 	}
-	dispose(): void { this.disposed = true; }
+	dispose(): void { this.disposed = true; this.cancelLogin?.(); }
 }
