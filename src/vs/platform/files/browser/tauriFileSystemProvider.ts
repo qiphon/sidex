@@ -81,6 +81,15 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 		return resource.fsPath;
 	}
 
+	/** Map all IPC operations to the provider's on-disk path. */
+	protected resolveFilePath(resource: URI): string | Promise<string> {
+		return TauriFileSystemProvider.toPath(resource);
+	}
+
+	protected toWatchResource(path: string): URI | undefined {
+		return URI.file(path);
+	}
+
 	private static toError(err: unknown, resource: URI, code: FileSystemProviderErrorCode): Error {
 		const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
 		return createFileSystemProviderError(msg, code);
@@ -115,10 +124,10 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 			const changes: IFileChange[] = [];
 			for (const e of batch.events) {
 				const type = TauriFileSystemProvider.toFileChangeType(e.kind);
-				if (type === undefined) {
-					continue;
+				const resource = this.toWatchResource(e.path);
+				if (type !== undefined && resource) {
+					changes.push({ type, resource });
 				}
-				changes.push({ type, resource: URI.file(e.path) });
 			}
 			if (changes.length > 0) {
 				this._onDidChangeFile.fire(changes);
@@ -127,7 +136,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 	}
 
 	async stat(resource: URI): Promise<IStat> {
-		const path = TauriFileSystemProvider.toPath(resource);
+		const path = await this.resolveFilePath(resource);
 		let raw: TauriFileStat;
 		try {
 			raw = await invoke<TauriFileStat>('stat', { path });
@@ -159,7 +168,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 	}
 
 	async readdir(resource: URI): Promise<[string, FileType][]> {
-		const path = TauriFileSystemProvider.toPath(resource);
+		const path = await this.resolveFilePath(resource);
 		let entries: TauriDirEntry[];
 		try {
 			entries = await invoke<TauriDirEntry[]>('read_dir', { path });
@@ -186,7 +195,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 	}
 
 	async readFile(resource: URI): Promise<Uint8Array> {
-		const path = TauriFileSystemProvider.toPath(resource);
+		const path = await this.resolveFilePath(resource);
 		let bytes: number[] | ArrayBuffer;
 		try {
 			bytes = await invoke<number[] | ArrayBuffer>('read_file_binary', { path });
@@ -198,12 +207,12 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 
 	readFileStream(resource: URI, options: IFileReadStreamOptions, token: CancellationToken): ReadableStreamEvents<Uint8Array> {
 		const stream = newWriteableStream<Uint8Array>(chunks => VSBuffer.concat(chunks.map(chunk => VSBuffer.wrap(chunk))).buffer, { highWaterMark: 4 });
-		const path = TauriFileSystemProvider.toPath(resource);
 		void (async () => {
 			let offset = options.position ?? 0;
 			let remaining = options.length ?? Number.POSITIVE_INFINITY;
 			let total = 0;
 			try {
+				const path = await this.resolveFilePath(resource);
 				while (remaining > 0 && !token.isCancellationRequested) {
 					const length = Math.min(1024 * 1024, remaining);
 					const raw = await invoke<ArrayBuffer>('read_file_chunk', { path, offset, length });
@@ -222,7 +231,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 	}
 
 	async writeFile(resource: URI, content: Uint8Array, _opts: IFileWriteOptions): Promise<void> {
-		const path = TauriFileSystemProvider.toPath(resource);
+		const path = await this.resolveFilePath(resource);
 		try {
 			await invoke('write_file_binary', content, { headers: { 'x-sidex-path': encodeURIComponent(path) } });
 		} catch (err) {
@@ -231,7 +240,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 	}
 
 	async mkdir(resource: URI): Promise<void> {
-		const path = TauriFileSystemProvider.toPath(resource);
+		const path = await this.resolveFilePath(resource);
 		try {
 			await invoke('mkdir', { path, recursive: true });
 		} catch (err) {
@@ -240,7 +249,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 	}
 
 	async delete(resource: URI, opts: IFileDeleteOptions): Promise<void> {
-		const path = TauriFileSystemProvider.toPath(resource);
+		const path = await this.resolveFilePath(resource);
 		try {
 			await invoke('remove', { path, recursive: opts.recursive });
 		} catch (err) {
@@ -249,8 +258,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 	}
 
 	async rename(from: URI, to: URI, opts: IFileOverwriteOptions): Promise<void> {
-		const oldPath = TauriFileSystemProvider.toPath(from);
-		const newPath = TauriFileSystemProvider.toPath(to);
+		const [oldPath, newPath] = await Promise.all([this.resolveFilePath(from), this.resolveFilePath(to)]);
 
 		if (!opts.overwrite) {
 			let exists: boolean;
@@ -275,22 +283,24 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 	}
 
 	watch(resource: URI, opts: IWatchOptions): IDisposable {
-		const path = TauriFileSystemProvider.toPath(resource);
 		let watchId: number | undefined;
 		let disposed = false;
 
 		this._watchListenerRefCount++;
 		this._ensureWatchBatchListener().catch(() => {});
 
-		invoke<number>('watch_start', {
+		Promise.resolve(this.resolveFilePath(resource)).then(path => disposed ? undefined : invoke<number>('watch_start', {
 			paths: [path],
 			options: {
 				recursive: opts.recursive,
 				debounce_ms: 100,
 				ignore_patterns: opts.excludes.length > 0 ? opts.excludes : undefined
 			}
-		}).then(
+		})).then(
 			id => {
+				if (id === undefined) {
+					return;
+				}
 				if (disposed) {
 					invoke('watch_stop', { id }).catch(() => {});
 					return;

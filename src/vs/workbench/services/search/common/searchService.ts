@@ -213,6 +213,11 @@ export class SearchService extends Disposable implements ISearchService {
 		return this.fileSearchProviders.has(scheme);
 	}
 
+	/** Built-in providers can search independently of extension activation. */
+	protected searchRequiresExtensionActivation(_query: ISearchQuery, _schemes: ReadonlySet<string>): boolean {
+		return true;
+	}
+
 	private doSearch(
 		query: ISearchQuery,
 		token?: CancellationToken,
@@ -222,15 +227,12 @@ export class SearchService extends Disposable implements ISearchService {
 
 		const schemesInQuery = this.getSchemesInQuery(query);
 
-		const providerActivations: Promise<unknown>[] = [Promise.resolve(null)];
-		schemesInQuery.forEach(scheme =>
-			providerActivations.push(this.extensionService.activateByEvent(`onSearch:${scheme}`))
-		);
-		providerActivations.push(this.extensionService.activateByEvent('onSearch:file'));
-
 		const providerPromise = (async () => {
-			await Promise.all(providerActivations);
-			await this.extensionService.whenInstalledExtensionsRegistered();
+			if (this.searchRequiresExtensionActivation(query, schemesInQuery)) {
+				const activationSchemes = new Set(schemesInQuery).add(Schemas.file);
+				await Promise.all([...activationSchemes].map(scheme => this.extensionService.activateByEvent(`onSearch:${scheme}`)));
+				await this.extensionService.whenInstalledExtensionsRegistered();
+			}
 
 			// Cancel faster if search was canceled while waiting for extensions
 			if (token && token.isCancellationRequested) {

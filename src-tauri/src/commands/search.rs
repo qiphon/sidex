@@ -87,7 +87,7 @@ pub async fn quick_open_file_candidates(
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn search_text(
+pub async fn search_text(
     root: String,
     query: String,
     options: Option<SearchTextOptions>,
@@ -111,8 +111,12 @@ pub fn search_text(
         context_lines: None,
     };
 
-    let results = SearchEngine::search_with_options(Path::new(&root), &crate_query, &crate_opts)
-        .map_err(|e| e.to_string())?;
+    let results = tauri::async_runtime::spawn_blocking(move || {
+        SearchEngine::search_with_options(Path::new(&root), &crate_query, &crate_opts)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
 
     Ok(results
         .into_iter()

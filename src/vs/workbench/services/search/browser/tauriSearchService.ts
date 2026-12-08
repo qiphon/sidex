@@ -25,9 +25,11 @@ import {
 	IFileQuery,
 	ISearchComplete,
 	ISearchProgressItem,
+	ISearchQuery,
 	ISearchResultProvider,
 	ISearchService,
 	ITextQuery,
+	QueryType,
 	SearchProviderType,
 	SearchRange
 } from '../common/search.js';
@@ -267,6 +269,11 @@ export class TauriSearchService extends SearchService {
 		const provider = this._register(new TauriSearchProvider(logService, fileService, labelService, customEditorLabelService, uriIdentityService));
 		this._register(this.registerSearchResultProvider(Schemas.file, SearchProviderType.file, provider));
 		this._register(this.registerSearchResultProvider(Schemas.file, SearchProviderType.text, provider));
+	}
+
+	protected override searchRequiresExtensionActivation(query: ISearchQuery, schemes: ReadonlySet<string>): boolean {
+		const desktop = (globalThis as typeof globalThis & { __SIDEX_TAURI__?: boolean }).__SIDEX_TAURI__ === true;
+		return !(desktop && schemes.size === 1 && schemes.has(Schemas.file) && (query.type === QueryType.File || query.type === QueryType.Text));
 	}
 }
 

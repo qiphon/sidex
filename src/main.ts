@@ -688,6 +688,7 @@ async function updateNativeMenuLabels() {
 		miSave: 'save',
 		miSaveAs: 'save_as',
 		miCloseEditor: 'close_editor',
+		miOpenSettings: 'settings',
 		// Edit menu items
 		miFind: 'find',
 		miReplace: 'replace',

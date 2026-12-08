@@ -15,7 +15,7 @@ test('WASM interactive providers use independent stores outside the registry loc
 
 test('Quick Open uses a shared path cache on a blocking worker, not the UI thread', () => {
   const search = fs.readFileSync('src-tauri/src/commands/search.rs', 'utf8');
-  const command = search.slice(search.indexOf('fn search_files('), search.indexOf('pub fn search_text('));
+  const command = search.slice(search.indexOf('fn search_files(')).split('#[tauri::command]')[0];
   assert.match(command, /OnceLock<FilePathSearchCache>/);
   assert.match(command, /spawn_blocking/);
 });
