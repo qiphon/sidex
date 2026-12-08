@@ -5,7 +5,9 @@
 
 import { InstantiationType, registerSingleton } from '../platform/instantiation/common/extensions.js';
 import { createDecorator } from '../platform/instantiation/common/instantiation.js';
-import { Emitter, Event } from '../base/common/event.js';
+import { Event } from '../base/common/event.js';
+import { INotebookEditorService } from './contrib/notebook/browser/services/notebookEditorService.js';
+import { INotebookService } from './contrib/notebook/common/notebookService.js';
 
 // --- IAccessibleViewService ---
 const IAccessibleViewService = createDecorator<IAccessibleViewService>('accessibleViewService');
@@ -35,34 +37,55 @@ registerSingleton(
 	InstantiationType.Delayed
 );
 
-// --- notebookService ---
-const INotebookService = createDecorator<INotebookService>('notebookService');
-interface INotebookService {
-	readonly _serviceBrand: undefined;
-	readonly onDidChangeNotebookActiveKernel: Event<void>;
-	readonly onDidAddNotebookDocument: Event<void>;
-	readonly onDidRemoveNotebookDocument: Event<void>;
-	getNotebookTextModels(): Iterable<unknown>;
-}
+// SideX does not bundle notebook editors, but shared workbench views still query them.
 class NullNotebookService implements INotebookService {
 	declare readonly _serviceBrand: undefined;
-	private _e = new Emitter<void>();
-	readonly onDidChangeNotebookActiveKernel = this._e.event;
-	readonly onDidAddNotebookDocument = this._e.event;
-	readonly onDidRemoveNotebookDocument = this._e.event;
-	getNotebookTextModels() {
+	readonly onAddViewType = Event.None;
+	readonly onWillRemoveViewType = Event.None;
+	readonly onDidChangeOutputRenderers = Event.None;
+
+	async canResolve(): Promise<boolean> {
+		return false;
+	}
+
+	getContributedNotebookTypes(): readonly [] {
+		return [];
+	}
+
+	async withNotebookDataProvider(): Promise<never> {
+		throw new Error('SideX does not provide notebook serializers.');
+	}
+
+	getNotebookTextModel(): undefined {
+		return undefined;
+	}
+
+	getMimeTypeInfo(): readonly [] {
 		return [];
 	}
 }
 registerSingleton(INotebookService, NullNotebookService, InstantiationType.Delayed);
 
-// --- INotebookEditorService ---
-const INotebookEditorService = createDecorator<INotebookEditorService>('notebookEditorService');
-interface INotebookEditorService {
-	readonly _serviceBrand: undefined;
-}
 class NullNotebookEditorService implements INotebookEditorService {
 	declare readonly _serviceBrand: undefined;
+	readonly onDidAddNotebookEditor = Event.None;
+	readonly onDidRemoveNotebookEditor = Event.None;
+
+	retrieveWidget(): undefined {
+		return undefined;
+	}
+
+	retrieveExistingWidgetFromURI(): undefined {
+		return undefined;
+	}
+
+	retrieveAllExistingWidgets(): [] {
+		return [];
+	}
+
+	listNotebookEditors(): readonly [] {
+		return [];
+	}
 }
 registerSingleton(INotebookEditorService, NullNotebookEditorService, InstantiationType.Delayed);
 

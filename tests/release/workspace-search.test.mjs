@@ -4,9 +4,32 @@ import test from 'node:test';
 import { mainWindow } from '../../src/vs/base/browser/window.ts';
 import { CancellationTokenSource } from '../../src/vs/base/common/cancellation.ts';
 import { Event } from '../../src/vs/base/common/event.ts';
+import { extUri } from '../../src/vs/base/common/resources.ts';
 import { URI } from '../../src/vs/base/common/uri.ts';
+import { IModelService } from '../../src/vs/editor/common/services/model.ts';
+import { IConfigurationService } from '../../src/vs/platform/configuration/common/configuration.ts';
+import { getSingletonServiceDescriptors } from '../../src/vs/platform/instantiation/common/extensions.ts';
+import { InstantiationService } from '../../src/vs/platform/instantiation/common/instantiationService.ts';
+import { ServiceCollection } from '../../src/vs/platform/instantiation/common/serviceCollection.ts';
+import { ILabelService } from '../../src/vs/platform/label/common/label.ts';
+import { ILogService, NullLogService } from '../../src/vs/platform/log/common/log.ts';
+import { ITelemetryService } from '../../src/vs/platform/telemetry/common/telemetry.ts';
+import { IUriIdentityService } from '../../src/vs/platform/uriIdentity/common/uriIdentity.ts';
+import { IWorkspaceContextService } from '../../src/vs/platform/workspace/common/workspace.ts';
+import { INotebookEditorService } from '../../src/vs/workbench/contrib/notebook/browser/services/notebookEditorService.ts';
+import { INotebookService } from '../../src/vs/workbench/contrib/notebook/common/notebookService.ts';
+import { registerContributions as registerNotebookSearch } from '../../src/vs/workbench/contrib/search/browser/notebookSearch/notebookSearchContributions.ts';
+import { IReplaceService } from '../../src/vs/workbench/contrib/search/browser/replace.ts';
+import { SearchViewModelWorkbenchService } from '../../src/vs/workbench/contrib/search/browser/searchTreeModel/searchModel.ts';
+import { INotebookSearchService } from '../../src/vs/workbench/contrib/search/common/notebookSearch.ts';
+import { IEditorGroupsService } from '../../src/vs/workbench/services/editor/common/editorGroupsService.ts';
+import { IEditorResolverService } from '../../src/vs/workbench/services/editor/common/editorResolverService.ts';
+import { IPathService } from '../../src/vs/workbench/services/path/common/pathService.ts';
 import { TauriSearchService } from '../../src/vs/workbench/services/search/browser/tauriSearchService.ts';
-import { QueryType, SearchProviderType } from '../../src/vs/workbench/services/search/common/search.ts';
+import { ISearchService, QueryType, SearchProviderType } from '../../src/vs/workbench/services/search/common/search.ts';
+import '../../src/vs/workbench/sidexNullServices.ts';
+
+registerNotebookSearch();
 
 function createSearch(t, invoke) {
   const original = mainWindow.__TAURI_INTERNALS__;
@@ -36,6 +59,41 @@ function createSearch(t, invoke) {
 
 const query = folder => ({ type: QueryType.Text, contentPattern: { pattern: 'needle' }, folderQueries: [{ folder }] });
 const nextTurn = () => new Promise(resolve => setTimeout(resolve, 0));
+
+test('desktop search panel initializes and renders workspace matches with the registered notebook services', async t => {
+  const root = URI.file('/workspace');
+  const file = URI.joinPath(root, 'src/a.ts');
+  const calls = [];
+  const { service, activations } = createSearch(t, async (command, args) => {
+    calls.push([command, args.root, args.query]);
+    return [{ path: file.fsPath, line_number: 1, line_content: 'needle', column: 0, match_length: 6 }];
+  });
+  const notebookServices = new Set([INotebookEditorService, INotebookSearchService, INotebookService]);
+  const services = new ServiceCollection(
+    ...getSingletonServiceDescriptors().filter(([id]) => notebookServices.has(id)),
+    [IConfigurationService, { getValue: () => ({ searchOnType: false, experimental: { closedNotebookRichContentResults: true } }) }],
+    [IModelService, { getModels: () => [], getModel: () => null, onModelAdded: Event.None }],
+    [IReplaceService, {}], [IWorkspaceContextService, {}], [IEditorGroupsService, {}], [IPathService, {}],
+    [IEditorResolverService, { getAllUserAssociations: () => [] }],
+    [ILabelService, { getUriBasenameLabel: uri => uri.path.split('/').at(-1) }],
+    [IUriIdentityService, { extUri }],
+    [ILogService, new NullLogService()], [ITelemetryService, { publicLog() {} }],
+    [ISearchService, service]
+  );
+  const instantiationService = new InstantiationService(services, true);
+  t.after(() => instantiationService.dispose());
+  const panel = instantiationService.createInstance(SearchViewModelWorkbenchService).searchModel;
+  t.after(() => panel.dispose());
+
+  const { asyncResults } = panel.search(query(root));
+  await nextTurn();
+  assert.deepEqual(calls, [['search_text', root.fsPath, 'needle']]);
+  assert.deepEqual(activations, []);
+  const result = await asyncResults;
+  assert.equal(result.results[0].resource.toString(), file.toString());
+  assert.equal(panel.searchResult.fileCount(), 1);
+  assert.equal(panel.searchResult.count(), 1);
+});
 
 test('desktop Find in Files returns native matches while extension registration is pending', async t => {
   const root = URI.file('/workspace');
