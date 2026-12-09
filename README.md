@@ -1,231 +1,97 @@
-<h1 align="center">SideX</h1>
+# SideX
 
-> **上游源码**: [void](https://github.com/voideditor/void) (VSCode fork)
+SideX 是一个跨平台桌面代码编辑器。它将来自 Void 和 VS Code 的 TypeScript 工作台运行在 Tauri 2 的系统 WebView 中：Monaco 负责编辑，Rust 后端负责文件、Git 和终端，本机 Go 服务为 AI 对话和工具调用提供支持。本仓库在 `fix-vue` 分支开发。
 
-<p align="center">
-  <strong>VSCode's workbench, without Electron.</strong>
-</p>
+[下载安装包](https://github.com/qiphon/sidex/releases/tag/fix-vue) · [查看构建](https://github.com/qiphon/sidex/actions/workflows/release.yml?query=branch%3Afix-vue) · [反馈问题](https://github.com/qiphon/sidex/issues)
 
-<p align="center">
-  <a href="https://discord.gg/8CUCnEAC4J"><img src="https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
-  <a href="https://github.com/Sidenai/sidex/issues"><img src="https://img.shields.io/badge/Contributing-Welcome-brightgreen?style=for-the-badge" alt="Contributing"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=for-the-badge" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/Built_with-Tauri_2-FFC131?style=for-the-badge&logo=tauri&logoColor=white" alt="Built with Tauri">
-</p>
+![SideX 编辑器工作台](docs/assets/preview.jpg)
 
-<br>
+## 安装与打开项目
 
-<p align="center">
-  <img src="./docs/assets/preview.jpg" alt="SideX — VSCode workbench running on Tauri" width="900">
-</p>
+在 Release 页的 **Assets** 中选择与设备匹配的安装包。开发分支的发布页会持续更新。要验证某次修复，请在 Actions 中打开对应提交的 Release 运行，从 **Artifacts** 下载名称包含平台和提交 SHA 的 `sidex-…` 安装包归档。
 
-<br>
+| 系统 | 构建目标 | 安装包 |
+| --- | --- | --- |
+| macOS | Apple Silicon、Intel、Universal | `.dmg`。Universal 同时适用于两种架构 |
+| Windows | x64、ARM64 | `-setup.exe` |
+| Linux | x86_64 | Debian/Ubuntu 选 `.deb`，RPM 系发行版选 `.rpm`，也提供 `.AppImage` |
 
-<p align="center">
-  <a href="#why">Why</a> · <a href="#whats-working">What's Working</a> · <a href="#ai-agent">AI Agent</a> · <a href="#getting-started">Getting Started</a> · <a href="#how-its-built">How It's Built</a> · <a href="#contributing">Contributing</a> · <a href="https://discord.gg/8CUCnEAC4J">Discord</a>
-</p>
+启动后，通过 **文件 → 打开文件夹** 进入项目。在 macOS 上也可以按 `Cmd+Shift+P`，运行 **Shell Command: Install 'sidex' command in PATH**，随后在项目目录运行 `sidex .`。打开指定行列、多根工作区和各平台的 CLI 支持范围见[命令行说明](docs/CLI.md)。
 
----
+## 编辑器能做什么
 
-SideX is a port of Visual Studio Code that replaces Electron with [Tauri](https://tauri.app/) — a Rust backend and OS's native webview. The same TypeScript workbench, the same editor, terminal, and Git integration, running without a bundled browser.
+| 场景 | 当前实现与入口 |
+| --- | --- |
+| 编辑与导航 | Monaco 编辑器、TextMate 语法高亮和内置主题。JS/TS 支持定义导航。在 Vue 单文件组件的模板中，可用 Cmd+点击或“转到定义”定位当前缓冲区中的脚本变量、属性或循环绑定。[TS/Vue 高亮](docs/TS_VUE_HIGHLIGHTING.md) |
+| 项目开发 | 资源管理器、文件监控、文本搜索和集成终端。终端通过原生 PTY 运行 shell。源代码管理面板提供差异、暂存、提交和分支操作。 |
+| 扩展 | 可从 Open VSX 搜索、安装扩展。桌面端包含基于 Bun 的 JavaScript 扩展宿主和 Rust/WASM 语言扩展。第三方扩展的可用能力取决于宿主已实现的 API。[API 覆盖情况](EXTENSION_API_COVERAGE.md) · [市场故障排查](docs/MARKETPLACE_TROUBLESHOOTING.md) |
+| AI 对话与自检 | 在 **SideX Settings → Models** 配置模型。桌面端启动监听本机回环地址的 Go 服务，由它连接模型提供方、读取或编辑文件及执行命令。模型可使用 API 密钥、本地端点或支持的 CLI 登录。**AI 自检** 可检查服务连接、扩展宿主和启动状态，并导出诊断报告。[服务入口](sidexai/sidex-server/) |
+| 配置备份 | 左下角齿轮 → **百度云备份**。登录百度网盘并设置独立备份密码后，可备份显示名、受支持的用户设置、快捷键和代码片段，也可预览后恢复。插件文件和工作区源码不在当前云备份范围内。自行部署需配置百度应用和 OAuth 代理。[部署与恢复说明](docs/BAIDU_NETDISK_BACKUP_DESIGN.md) |
 
-> **Early release.** Core editing and the terminal are solid. The extension host and debugger are still in progress. See [What's Working](#whats-working) for the full picture.
+## 从源码运行
 
----
+**先启动工作台。** 项目使用 Bun **1.4.5**，依赖版本由 `bun.lock` 锁定。获取源码后进入仓库目录，安装依赖并启动开发服务器。
 
-## Why
-
-VSCode's memory useage is almost entirely from its bundled Chromium, not the editor itself. Tauri replaces that with the webview already on your system — WKWebView on macOS, WebView2 on Windows — shared across apps and costing almost nothing extra.
-
-<p align="center">
-  <img src="./docs/assets/compare.jpg" alt="SideX 16.4 MB vs Visual Studio Code 797.8 MB" width="760">
-</p>
-
-RAM savings are most tested on macOS, WKWebView is shared with Safari. On Windows the picture is more nuanced — WebView2 memory can look higher depending on how it's measured, and [it's an active area in the Tauri ecosystem](https://github.com/tauri-apps/tauri/issues/5889). The target is **under 200 MB at idle** on macOS. We'll publish real benchmarks once the app is stable enough for them to be meaningful.
-
----
-
-## What's Working
-
-**Solid:**
-
-- Monaco editor with syntax highlighting and basic IntelliSense
-- File explorer — open folders, create, rename, delete
-- Integrated terminal — full PTY via Rust, shell detection, resize, signals
-- Git — status, diff, log, stage, commit, branch, push/pull/fetch, stash, reset
-- Themes — multiple built-in themes from the VSCode catalogue
-- Native OS menus (macOS, Windows, Linux)
-- Extension installation from [Open VSX](https://open-vsx.org/)
-- File watching, file search, full-text search, Rust-backed search index
-- SQLite storage, document management (autosave, undo/redo, encoding)
-- Built-in AI agent — chat, inline diffs, shell commands, multi-file edits; bring your own model provider, no account needed (see [AI Agent](#ai-agent))
-
----
-
-## AI Agent
-
-SideX has a built-in coding agent, and it needs no SideX account of any kind — no sign-in, no identity provider, no hosted service in the path. Every request goes from the editor to a server running on your own machine, and from there straight to whichever model provider you point it at.
-
-### How it starts
-
-On launch, the app spawns its own agent server (`sidexai/sidex-server`, written in Go) as a child process bound to `127.0.0.1` on a random free port. It's supervised from [`src-tauri/src/server.rs`](./src-tauri/src/server.rs) and stopped when the app exits. If the server binary isn't built, the rest of the editor still works — the chat panel just reports itself as disconnected.
-
-### Bring your own model
-
-There are no built-in model presets. You add a provider and a model ID yourself in **Settings → Models**. Credentials are resolved in this order, first match wins (see [`src-tauri/src/commands/providers.rs`](./src-tauri/src/commands/providers.rs)):
-
-1. a key entered in **Settings → Models**
-2. an environment variable already in your shell (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and so on — see [`.env.example`](./.env.example) for the full list)
-3. an existing **Claude Code** or **Codex** CLI login on your machine, opt-in per provider
-4. a keyless local model server on loopback — Ollama, LM Studio, llama.cpp, or vLLM — detected automatically
-
-Anthropic is called through its native Messages API (`/v1/messages`); every other provider, including local servers, is treated as OpenAI-compatible (`/chat/completions`).
-
-Credentials reach the agent server only through its process environment (`SIDEX_PROVIDER_<PROVIDER>_KEY` / `_BASE_URL` / `_AUTH`), set fresh each time the app starts or restarts it. They're never written to a config file and never sent to the webview.
-
-### Startup self-check
-
-Open **SideX Settings → AI 自检** to see the latest startup diagnostic report, run another check, or save a JSON report. Local checks run once after the workbench has restored, without blocking startup. They inspect the local AI server, extension host, observed critical startup/highlighting stages, and user-level tokenization configuration. Unavailable observations are distinguished from failures.
-
-Optional AI suggestions use the public OpenAI Responses API (`gpt-5.6-sol`) and the OpenAI API key already configured in Models or `OPENAI_API_KEY`. Enable this explicitly in the self-check panel; usage may be billed. A Codex CLI subscription login alone does not enable these additional API requests. Only fixed diagnostic IDs and status codes are sent, never source files, paths, raw logs or credentials in the prompt. The AI has no tools and cannot edit files or settings. Local checks and exports remain available if the network or AI provider fails.
-
-For an invalid `editor.maxTokenizationLineLength` user setting, the report offers a preview of restoring the built-in default (5000). A change requires confirmation and rechecks the current value before writing. No workspace/project settings are changed automatically.
-
-> **Claude Code / Codex CLI logins** are optional, per provider, and off by default. SideX talks to Anthropic and ChatGPT with the same first-party client identity those CLIs use, so a connected login can run models. Usage still counts against that subscription. A billed API key in Settings → Models is the path that does not depend on a CLI login or the provider's consumer terms.
-
-### Security: this server runs commands on your machine
-
-The agent server executes shell commands and edits files on your behalf — that's what lets it act as an agent. Binding it to `127.0.0.1` only is a deliberate security boundary, not an accident: nothing else on your network can reach it.
-
-`SIDEX_BIND_ADDR` can widen that if you need to, but the server refuses to start on a non-loopback address unless you explicitly opt in with `SIDEX_ALLOW_UNAUTHENTICATED=1`. Don't set that unless you understand the exposure and have your own authentication sitting in front of it — an open port on this server means arbitrary code execution for whoever can reach it.
-
-### Building the agent server
-
-The agent server needs **Go 1.26 or later** to build (see [`sidexai/sidex-server/go.mod`](./sidexai/sidex-server/go.mod)):
-
-```bash
-cd sidexai/sidex-server
-go build -tags fts5 -o sidex-server ./cmd/server
-```
-
-Desktop release builds (`bun run build:desktop`) build and stage the Go server automatically. A working CGO compiler is required (GCC on Linux/Windows, Clang on macOS). macOS bundles both Intel and Apple Silicon servers; Windows ARM64 packages built on x64 use the x64 server through Windows emulation. A missing or failed server build stops packaging instead of shipping an editor without chat.
-
-Desktop builds reuse a compatible Go 1.26+ SDK on PATH, or download the pinned official host SDK and verify its SHA-256 checksum before building. Set `SIDEX_GO_BINARY` to an existing Go executable to use a custom SDK. The development-only `bun run server:build` still requires Go on PATH.
-
-The app looks for a binary at that path automatically when running from a source checkout. Without it, everything except the chat panel works normally. See [`sidexai/sidex-server/.env.example`](./sidexai/sidex-server/.env.example) if you'd rather run the server yourself instead of letting the app manage it.
-
----
-
-## Getting Started
-
-### Run in Development
-
-```bash
-git clone https://github.com/Sidenai/sidex.git
+```sh
+git clone --branch fix-vue https://github.com/qiphon/sidex.git
 cd sidex
 bun install --frozen-lockfile
+bun run setup
+bun run dev
+```
+
+打开终端输出的 Vite 地址（默认 `http://localhost:1420`）。这个入口适合修改工作台界面。要验证真实终端、文件系统、Git、扩展宿主或本地 AI 服务，请使用桌面模式。
+
+**启动桌面模式。** 安装 Rust stable（主工作区声明的最低版本为 1.91）和对应平台的 [Tauri 2 构建依赖](https://v2.tauri.app/start/prerequisites/)。在仓库根目录运行：
+
+```sh
 bun run tauri dev
 ```
 
-### Build from Source
+开发 AI 对话功能时，先安装 Go **1.26+** 和可供 CGO 使用的 C 编译器，再运行 `bun run server:build`，然后启动桌面模式。桌面应用会查找构建出的本地服务。对话依赖模型配置。可在 **AI 自检** 中查看服务是否已连接。可选的在线 AI 诊断需单独启用，并使用配置的 OpenAI API 密钥，可能产生 API 费用。[模型配置示例](.env.example) · [启动日志](docs/startup-logging.md)
 
-```bash
-bun install --frozen-lockfile
+## 构建与验证
+
+只生成工作台静态资源，可运行 `bun run build`。它会生成扩展元数据，执行发布回归测试，调用 Vite，并检查 `dist/` 中的资源。默认使用随仓库提供的基础语法和主题。`bun run setup:full` 会准备完整内置扩展目录，需要 Bash 和本地扩展目录或网络连接。
+
+**从干净检出构建桌面安装包**时，还需要生成 WASI 语言组件。以下示例使用 Bash。在 `extensions-rust/` 内运行 Cargo 会采用该目录锁定的 Rust 1.91.0 工具链及 `wasm32-wasip2` 目标。请先完成上面的 Bun 依赖安装，并使用 rustup 管理 Rust 工具链。
+
+```sh
+bun run setup:full
+cd extensions-rust
+cargo generate-lockfile
+cargo build --locked --release --target wasm32-wasip2 \
+  -p typescript-language-extension -p rust-language-extension \
+  -p go-language-extension -p python-language-extension -p cpp-language-extension
+cd ..
+bun scripts/verify-release-wasm.mjs
 bun run tauri build
 ```
 
-SideX uses Bun 1.4.5 for its package manager, JavaScript build tools, extension host and TypeScript server. Node.js is not required or bundled. `bun run build` builds and verifies the frontend independently of Tauri; set `SIDEX_BUILD_SOURCEMAP=1` to opt into full build source maps.
+桌面构建会暂存 Go 服务并检查其健康状态，打包 Bun、TypeScript 服务和 WASM 扩展。需要 CGO 编译器。脚本优先使用兼容的本地 Go SDK，缺少时会下载并校验固定版本。指定已有 SDK 可设置 `SIDEX_GO_BINARY`。本机默认目标的安装包位于 `target/release/bundle/`。指定目标架构时位于 `target/<target>/release/bundle/`。
 
-First build takes 5–10 minutes (Rust compile time). Pre-built binaries are not distributed yet.
+GitHub Actions 并行准备共享前端产物和 WASM 扩展。六个平台作业使用同一提交的前端编译结果，分别准备平台资源、构建原生程序、制作安装包。每个平台先校验并归档自己的安装包，再发布到 Release。[发布工作流](.github/workflows/release.yml)
 
-Everything above runs standalone, with no account and no setup. Want the chat panel connected too? See [AI Agent](#ai-agent) above — building the agent server is a separate, optional step.
+| 要验证的改动 | 从仓库根目录执行 |
+| --- | --- |
+| 工作台与发布回归，包括 Vue 模板导航、语法高亮 | `bun run test:release` |
+| TypeScript 定义导航及原生后端 | `bun run test:ts-navigation` |
+| Open VSX 搜索安装、配置备份 | `bun run test:marketplace`、`bun run test:backup` |
+| 综合回归、P0 专项、Bun 工具链约束 | `bun run test:all`、`bun run test:p0`、`bun run test:node-free` |
 
----
+含原生用例的测试需要 Cargo。首次单独运行 `test:p0` 前，先在 `extensions-rust/` 运行 `cargo generate-lockfile`，供测试中的 `--locked` 构建使用。完整脚本入口见 [package.json](package.json)。
 
-## How It's Built
+## 从哪里读代码
 
-SideX maps VSCode's Electron architecture onto Tauri layer by layer:
+| 改动方向 | 主要入口 |
+| --- | --- |
+| 启动、编辑器、面板 | [src/main.ts](src/main.ts) 启动工作台。[src/vs/editor/](src/vs/editor/) 是编辑器，[src/vs/workbench/](src/vs/workbench/) 是窗口、面板及功能集成。 |
+| 桌面系统调用 | [src-tauri/src/lib.rs](src-tauri/src/lib.rs) 注册 Tauri 命令。[commands/](src-tauri/src/commands/) 连接工作台与原生服务。[crates/](crates/) 包含 Git、PTY、工作区、语言服务、调试适配和存储等 Rust 模块。 |
+| 扩展与语言支持 | [extension-host/](src-tauri/extension-host/) 提供 JS 宿主。[extensions-rust/](extensions-rust/) 是独立的 WASM 扩展工作区。[sidex-extension-sdk/](sidex-extension-sdk/) 提供 SDK 和 WIT 接口。[resources/builtin-extensions/](resources/builtin-extensions/) 保存基础语法、主题与语言配置。 |
+| AI 与备份服务 | [sidexChat/](src/vs/workbench/contrib/sidexChat/) 提供聊天与设置界面。[server.rs](src-tauri/src/server.rs) 管理 [Go 服务](sidexai/sidex-server/)。[百度 OAuth 代理](tools/baidu-backup-broker/) 独立部署。 |
+| 独立工具与计算模块 | [sidexai/](sidexai/) 还包含命令行客户端和 Agent 代码。[src-wasm/](src-wasm/) 存放哈希、滚动和 TF-IDF 等计算模块。 |
+| 开发与交付 | [scripts/](scripts/) 提供编译和资源校验命令。[tests/](tests/) 保存跨模块回归。[infrastructure/marketplace-proxy/](infrastructure/marketplace-proxy/) 是扩展市场代理。 |
 
-| VSCode (Electron) | SideX (Tauri) |
-|---|---|
-| Electron main process | Tauri Rust backend |
-| `BrowserWindow` | `WebviewWindow` |
-| `ipcMain` / `ipcRenderer` | `invoke()` + Tauri events |
-| Node.js `fs`, `pty`, etc. | Rust commands (`std::fs`, `portable-pty`) |
-| Menu / Dialog / Clipboard | Tauri plugins |
-| Renderer (DOM + TypeScript) | Same — runs in native webview |
-| Extension host | Sidecar process (in progress) |
+贡献前请阅读[开发约定](AGENTS.md)和[贡献指南](CONTRIBUTING.md)。报告问题时请附操作系统、CPU 架构、安装包对应的提交 SHA 和复现步骤。启动或扩展问题可附相关诊断日志。
 
-The TypeScript frontend is a direct port of VSCode's workbench. The Rust backend is in `src-tauri/src/commands/` and handles everything that would have been a Node.js native module: file I/O, terminal PTY, Git, file watching, search indexing, SQLite, and process management.
-
-### Project Layout
-
-```
-sidex/
-├── src/                    # TypeScript workbench (ported from VSCode)
-│   └── vs/
-│       ├── base/           # Core utilities
-│       ├── platform/       # Platform services and dependency injection
-│       ├── editor/         # Monaco editor
-│       └── workbench/      # IDE shell, panels, features, contributions
-├── src-tauri/              # Rust backend
-│   └── src/
-│       ├── commands/       # fs, terminal, git, search, debug, providers, etc.
-│       ├── server.rs       # Supervises the local agent server
-│       ├── lib.rs          # App setup and command registration
-│       └── main.rs         # Entry point
-├── sidexai/sidex-server/   # Go agent server (chat, tools, MCP, memory)
-├── crates/                 # Rust support crates — agent tools, context engine, git, LSP, DAP, terminal, extensions, and more
-├── index.html
-├── vite.config.ts
-└── package.json
-```
-
-### Tech Stack
-
-| Layer | Technology |
-|---|---|
-| Frontend | TypeScript, Vite 6, Monaco Editor |
-| Terminal UI | xterm.js + WebGL renderer |
-| Syntax / Themes | vscode-textmate, vscode-oniguruma (WASM) |
-| Backend | Rust, Tauri 2 |
-| Terminal | portable-pty (Rust) |
-| File watching | notify crate (FSEvents on macOS) |
-| Search | dashmap + rayon + regex (parallel, Rust) |
-| Storage | SQLite via rusqlite |
-| Extensions | Open VSX registry |
-| Agent server | Go, own process on loopback ([`sidexai/sidex-server`](./sidexai/sidex-server)) |
-
-For a deeper dive, see [ARCHITECTURE.md](./ARCHITECTURE.md)
-
----
-
-## Contributing
-
-This was released early to get outside contributors involved.
-
-### How to Contribute
-
-1. Fork the repo and create a branch
-2. Pick something — check [Issues](https://github.com/Sidenai/sidex/issues) or grab something from the Known Gaps list above
-3. Submit a PR — contributors get credited
-
-### Dev Notes
-
-- Follows VSCode's patterns — familiar if you've read the VSCode source
-- TypeScript imports use `.js` extensions (ES module convention)
-- Services use VSCode's `@inject` dependency injection decorators
-- New Rust commands go in `src-tauri/src/commands/` and register in `lib.rs`
----
-
-## Community
-
-- **Discord:** [Join the SideX server](https://discord.gg/8CUCnEAC4J)
-- **X / Twitter:** [@ImRazshy](https://x.com/ImRazshy)
-- **Email:** kendall@siden.ai
-
----
-
-## License
-
-MIT — SideX is a port of [Visual Studio Code (Code - OSS)](https://github.com/microsoft/vscode), which is also MIT licensed. See [LICENSE](./LICENSE) for details.
+SideX 延续了 [Code - OSS](https://github.com/microsoft/vscode)、[Void](https://github.com/voideditor/void) 和[上游 SideX](https://github.com/Sidenai/sidex) 的工作。本仓库采用 [MIT 许可证](LICENSE)。
