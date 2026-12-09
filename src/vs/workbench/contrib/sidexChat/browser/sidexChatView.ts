@@ -347,7 +347,7 @@ export class SidexChatViewPane extends ViewPane {
 				}).catch(() => {});
 			} else if (action === 'download_diagnostics') {
 				const diagnostics = {
-					version: '0.1.3',
+					version: __SIDEX_APP_VERSION__,
 					platform: navigator.userAgent,
 					timestamp: new Date().toISOString(),
 					workspace: this.contextService.getWorkspace().folders[0]?.uri.fsPath || 'None',

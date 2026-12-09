@@ -17,7 +17,6 @@ import { SubagentRegistry, SubagentType, SUBAGENT_CONFIGS, getAllowedTools, buil
 import { IExplorerService } from '../../files/browser/files.js';
 import { resolveServerEndpoint, serverWsUrl, SERVER_RESTARTED_EVENT } from './localServer.js';
 import { IndexRefreshController } from './indexRefreshController.js';
-import { IProductService } from '../../../../platform/product/common/productService.js';
 import { IUpdateService } from '../../../../platform/update/common/update.js';
 import { IRecentEditTracker } from '../../sidexComplete/browser/recentEditTracker.js';
 
@@ -257,7 +256,6 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		@IWorkspaceContextService private readonly contextService: IWorkspaceContextService,
 		@IEditorGroupsService private readonly editorGroupsService: IEditorGroupsService,
 		@IExplorerService private readonly explorerService: IExplorerService,
-		@IProductService private readonly productService: IProductService,
 		@IUpdateService private readonly updateService: IUpdateService,
 		@IRecentEditTracker private readonly recentEditTracker: IRecentEditTracker,
 	) {
@@ -386,8 +384,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	 * serves only the local user, so no token is attached.
 	 */
 	private _buildStreamUrl(): string {
-		const version = this.productService.version || '0.1.3';
-		return `${this._serverUrl}/v1/stream?version=${encodeURIComponent(version)}`;
+		return `${this._serverUrl}/v1/stream?version=${encodeURIComponent(__SIDEX_APP_VERSION__)}`;
 	}
 
 	private get _useDynamicContext(): boolean {

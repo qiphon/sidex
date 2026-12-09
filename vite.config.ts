@@ -2,6 +2,7 @@ import { defineConfig } from 'vite';
 import * as path from 'path';
 import { execFileSync } from 'node:child_process';
 import { nlsPlugin } from './scripts/vite-plugin-nls';
+import { version as appVersion } from './package.json';
 
 function sidexBuildRevision() {
   let revision = 'unknown';
@@ -267,6 +268,9 @@ function convertOpenVsxToGallery(openvsx: any) {
 
 export default defineConfig({
   clearScreen: false,
+  define: {
+    __SIDEX_APP_VERSION__: JSON.stringify(appVersion),
+  },
   assetsInclude: ['**/*.wasm', '**/*.json', '**/*.tmLanguage.json'],
   publicDir: 'public',
   plugins: [sidexBuildRevision(), nlsPlugin(), quietMissingSourceMaps(), galleryProxy()],

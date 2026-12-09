@@ -1,6 +1,6 @@
 {
   "name": "sidex",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "packageManager": "bun@1.4.5",
   "type": "module",
   "scripts": {
