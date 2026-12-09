@@ -3,6 +3,7 @@
  *  Bridges VSCode's terminal infrastructure to Tauri's PTY commands.
  *--------------------------------------------------------------------------------------------*/
 
+import { TerminalInputQueue } from './terminalInputQueue.js';
 import { terminalShellArgs } from '../../../../../terminal-shell-args.js';
 import { Emitter } from '../../../../base/common/event.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
@@ -67,21 +68,6 @@ function getShellBasename(shellPath: string): string {
 	);
 }
 
-// Flow control: the Rust PTY reader counts emitted UTF-8 bytes
-// (String::len) and blocks above a high watermark until the frontend
-// acknowledges consumption, so we must ack with the same unit —
-// TextEncoder gives the UTF-8 byte length of the received string.
-const flowControlEncoder = new TextEncoder();
-
-function ackTerminalData(terminalId: number, data: string): void {
-	_invoke?.('terminal_ack_data', {
-		handle: terminalId,
-		bytes: flowControlEncoder.encode(data).length
-	})?.catch(() => {
-		// Best-effort: acks may race terminal teardown.
-	});
-}
-
 let nextPtyId = 1;
 
 class TauriPty extends Disposable implements ITerminalChildProcess {
@@ -100,6 +86,10 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 	private readonly _onProcessExit = this._register(new Emitter<number | undefined>());
 	readonly onProcessExit = this._onProcessExit.event;
 
+	private readonly _inputQueue = new TerminalInputQueue(
+		data => _invoke!('terminal_write', { terminalId: this._backendId, data }),
+		() => console.warn('[SideX Terminal] Failed to write terminal input')
+	);
 	private _backendId: number | undefined;
 	private _unlisten: (() => void) | undefined;
 	private _unlistenExit: (() => void) | undefined;
@@ -154,9 +144,6 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 					} else {
 						dataBuffer.push(payload.data);
 					}
-					// Acknowledge every received chunk (buffered or not) so the
-					// backend's unacked-bytes counter mirrors what was emitted.
-					ackTerminalData(payload.terminal_id, payload.data);
 				}
 			});
 
@@ -205,6 +192,7 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 	}
 
 	shutdown(_immediate: boolean): void {
+		this._inputQueue.close();
 		try {
 			if (this._backendId !== undefined && _invoke) {
 				_invoke('terminal_kill', { terminalId: this._backendId }).catch(() => {});
@@ -220,7 +208,7 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 
 	input(data: string): void {
 		if (this._backendId !== undefined && _invoke) {
-			_invoke('terminal_write', { terminalId: this._backendId, data }).catch(() => {});
+			this._inputQueue.input(data);
 		}
 	}
 
