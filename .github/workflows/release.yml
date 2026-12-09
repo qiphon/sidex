@@ -172,12 +172,12 @@ jobs:
             artifact_name: linux-x64
 
     runs-on: ${{ matrix.platform }}
-    env:
+    env: &native-build-env
       GOCACHE: ${{ github.workspace }}/.cache/go-build
       GOMODCACHE: ${{ github.workspace }}/.cache/go-mod
       BUN_INSTALL_CACHE_DIR: ${{ github.workspace }}/.cache/bun
 
-    steps:
+    steps: &native-build-steps
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -196,6 +196,7 @@ jobs:
           fi
 
       - name: test key
+        if: github.job != 'intel-arm-dmg'
         run: echo ${{secrets.TEST_KEY}}
 
       - name: Setup Bun
@@ -410,6 +411,21 @@ jobs:
           cp "${artifacts[@]}" dist-artifacts/
           ls -la dist-artifacts/
 
+      - name: Verify Intel-built ARM DMG
+        if: github.job == 'intel-arm-dmg'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmgs=(dist-artifacts/*.dmg)
+          mount_dir=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" "${dmgs[0]}"
+          trap 'hdiutil detach "$mount_dir"' EXIT
+          app="$mount_dir/SideX.app"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          archs=$(lipo -archs "$app/Contents/MacOS/$executable")
+          echo "DMG executable architecture: $archs"
+          [[ "$archs" == arm64 ]]
+
       - name: Collect Windows and Linux installers
         if: runner.os != 'macOS'
         run: bun scripts/collect-installers.mjs ${{ matrix.target }}
@@ -423,6 +439,7 @@ jobs:
           compression-level: 0
 
       - name: 🚀 Create GitHub Release
+        if: github.job != 'intel-arm-dmg'
         uses: softprops/action-gh-release@v1
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}  # 优先用手动输入的 tag
@@ -442,3 +459,17 @@ jobs:
           name: cargo-timings-${{ matrix.artifact_name }}-${{ github.run_attempt }}
           path: target/cargo-timings/*.html
           retention-days: 7
+
+  intel-arm-dmg:
+    name: macOS ARM64 DMG on Intel
+    if: github.event_name == 'push' && github.ref == 'refs/heads/fix-vue' && contains(github.event.head_commit.message, '[intel-arm-dmg]')
+    needs: prepare-wasm
+    runs-on: macos-15-intel
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            rust_targets: aarch64-apple-darwin
+            artifact_name: macos-arm64-from-intel
+    env: *native-build-env
+    steps: *native-build-steps

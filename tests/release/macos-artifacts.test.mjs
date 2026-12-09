@@ -64,3 +64,29 @@ test.skipIf(process.platform === 'win32')('Universal collection fails without th
   expect(result.success).toBe(false);
   expect(result.error).toContain('signature');
 });
+
+test('the opt-in Intel ARM build keeps the native ARM release and archives a separate DMG', () => {
+  const trial = workflow.jobs['intel-arm-dmg'];
+  expect(trial).toBeDefined();
+  expect(trial.if).toContain("github.ref == 'refs/heads/fix-vue'");
+  expect(trial.if).toContain("contains(github.event.head_commit.message, '[intel-arm-dmg]')");
+  expect(trial.needs).toBe(build.needs);
+  expect(trial.steps).toEqual(build.steps);
+  expect(trial['runs-on']).toBe('macos-15-intel');
+  expect(trial.strategy.matrix.include).toEqual([{
+    target: targets[0], rust_targets: targets[0], artifact_name: 'macos-arm64-from-intel',
+  }]);
+  expect(build.strategy.matrix.include).toContainEqual({
+    platform: 'macos-latest', target: targets[0], rust_targets: targets[0], artifact_name: 'macos-arm64',
+  });
+  const verify = trial.steps.find(step => step.name === 'Verify Intel-built ARM DMG');
+  const archive = trial.steps.find(step => step.name === 'Archive platform installers');
+  expect(verify.if).toBe("github.job == 'intel-arm-dmg'");
+  expect(verify.run).toContain('hdiutil attach');
+  expect(verify.run).toContain('lipo -archs');
+  expect(trial.steps.indexOf(verify)).toBeGreaterThan(trial.steps.indexOf(collect));
+  expect(trial.steps.indexOf(verify)).toBeLessThan(trial.steps.indexOf(archive));
+  expect(archive.with.name).toContain('matrix.artifact_name');
+  expect(trial.steps.find(step => step.uses?.includes('action-gh-release')).if)
+    .toBe("github.job != 'intel-arm-dmg'");
+});
