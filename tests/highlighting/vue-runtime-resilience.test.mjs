@@ -147,3 +147,40 @@ test('workbench registers packaged fallback grammars before waiting for the exte
   const languageService = fs.readFileSync('src/vs/workbench/services/language/common/languageService.ts', 'utf8');
   assert.match(languageService, /builtinVueLanguages\([\s\S]*?_registry\.setDynamicLanguages\([\s\S]*?languagesExtPoint\.setHandler/);
 });
+
+test('a stalled legacy marketplace injection does not block the bundled Vue grammar', async () => {
+  const injection = {
+    ...brokenOfficial('vue.legacy.marketplace.injection'),
+    language: undefined,
+    location: URI.parse('https://example.test/syntaxes/injection.json'),
+    injectTo: ['text.html.vue'],
+  };
+  await onig.loadWASM(wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength));
+  let requested = false;
+  const factory = new TMGrammarFactory({
+    logTrace() {},
+    logError() {},
+    async readFile(uri) {
+      if (uri.scheme === 'https') {
+        requested = true;
+        return new Promise(() => {});
+      }
+      return fs.readFileSync(uri.path.slice(1), 'utf8');
+    },
+  }, [...definitions, injection], textmate, Promise.resolve({
+    createOnigScanner: patterns => new onig.OnigScanner(patterns),
+    createOnigString: value => new onig.OnigString(value),
+  }));
+
+  let watchdog;
+  try {
+    await Promise.race([
+      assertVueColors(factory),
+      new Promise((_, reject) => { watchdog = setTimeout(() => reject(new Error('marketplace grammar blocked Vue highlighting')), 4500); }),
+    ]);
+    assert.ok(requested, 'the stalled marketplace grammar must be part of the fixture');
+  } finally {
+    clearTimeout(watchdog);
+    factory.dispose();
+  }
+});

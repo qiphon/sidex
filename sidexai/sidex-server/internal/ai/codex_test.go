@@ -135,3 +135,81 @@ func TestStreamCodexSendsReasoningEffort(t *testing.T) {
 		t.Fatalf("reasoning = %#v", gotBody["reasoning"])
 	}
 }
+
+func TestCodexToolTurnPreservesCallIDAndResult(t *testing.T) {
+	stream := strings.NewReader(strings.Join([]string{
+		`data: {"type":"response.output_item.done","item":{"type":"reasoning"}}`,
+		"",
+		`data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"lookup","arguments":"{\"term\":\"test\"}","status":"completed"}}`,
+		"",
+		`data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"lookup","arguments":"{}","status":"completed"}}`,
+		"",
+		`data: {"type":"response.completed"}`,
+		"",
+	}, "\n"))
+	var calls []ToolCall
+	err := parseCodexSSE(stream, func(chunk StreamChunk) {
+		if chunk.Type == "tool_call" {
+			calls = append(calls, chunk.ToolCalls...)
+		}
+	})
+	if err != nil || len(calls) != 2 || calls[0].ID != "call_a" || calls[1].ID != "call_b" ||
+		calls[0].Function.Name != "lookup" || calls[0].Function.Arguments != `{"term":"test"}` {
+		t.Fatalf("calls = %+v, err = %v", calls, err)
+	}
+	_, input := buildCodexInput([]Message{
+		{Role: RoleUser, Content: "find"},
+		{Role: RoleAssistant, ToolCalls: calls},
+		{Role: RoleTool, ToolCallID: "call_a", Content: "found"},
+		{Role: RoleTool, ToolCallID: "call_b", Content: ""},
+	}, "")
+	payload, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var items []map[string]any
+	if err := json.Unmarshal(payload, &items); err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 5 || items[1]["type"] != "function_call" || items[1]["call_id"] != "call_a" ||
+		items[1]["name"] != "lookup" || items[1]["arguments"] != `{"term":"test"}` ||
+		items[3]["type"] != "function_call_output" || items[3]["call_id"] != "call_a" || items[3]["output"] != "found" ||
+		items[4]["call_id"] != "call_b" || items[4]["output"] != "" {
+		t.Fatalf("unexpected request input: %s", payload)
+	}
+}
+
+func TestCodexIncompleteTurnDoesNotRunTools(t *testing.T) {
+	stream := strings.NewReader(strings.Join([]string{
+		`data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_a","name":"lookup","arguments":"{}","status":"completed"}}`,
+		"",
+		`data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}`,
+		"",
+	}, "\n"))
+	err := parseCodexSSE(stream, func(chunk StreamChunk) {
+		if chunk.Type == "tool_call" || chunk.Done {
+			t.Errorf("incomplete turn emitted %s", chunk.Type)
+		}
+	})
+	if err == nil || !strings.Contains(err.Error(), "max_output_tokens") {
+		t.Fatalf("expected the incomplete reason, got %v", err)
+	}
+}
+
+func TestCodexInputHandlesUnpairedToolsInExistingHistory(t *testing.T) {
+	_, input := buildCodexInput([]Message{
+		{Role: RoleTool, ToolCallID: "pruned_call", Content: "earlier result"},
+		{Role: RoleAssistant, ToolCalls: []ToolCall{
+			{ID: "interrupted_call", Function: ToolCallFunc{Name: "lookup", Arguments: "{}"}},
+		}},
+		{Role: RoleUser, Content: "continue"},
+	}, "")
+	payload, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(input) != 2 || !strings.Contains(string(payload), "earlier result") ||
+		strings.Contains(string(payload), "pruned_call") || strings.Contains(string(payload), "interrupted_call") {
+		t.Fatalf("unexpected request input: %s", payload)
+	}
+}

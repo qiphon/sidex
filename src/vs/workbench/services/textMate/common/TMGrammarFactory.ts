@@ -3,7 +3,9 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { raceTimeout } from '../../../../base/common/async.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
+import { Schemas } from '../../../../base/common/network.js';
 import { URI } from '../../../../base/common/uri.js';
 import { IValidEmbeddedLanguagesMap, IValidGrammarDefinition, TMScopeRegistry } from './TMScopeRegistry.js';
 import type { IGrammar, IOnigLib, IRawTheme, Registry, StateStack } from 'vscode-textmate';
@@ -25,6 +27,7 @@ export interface ICreateGrammarResult {
 }
 
 export const missingTMGrammarErrorMessage = 'No TM Grammar registered for this language.';
+const remoteGrammarTimeoutMs = 2500;
 
 export class TMGrammarFactory extends Disposable {
 	private readonly _host: ITMGrammarFactoryHost;
@@ -62,7 +65,14 @@ export class TMGrammarFactory extends Disposable {
 					const location = grammarDefinition.location;
 					let parseTrace: ReturnType<typeof vueScopeSpan> | undefined;
 					try {
-						const content = await this._host.readFile(location);
+						const read = this._host.readFile(location);
+						// TextMate waits for every injection before it can tokenize the root grammar.
+						const content = location.scheme === Schemas.https || location.scheme === Schemas.http
+							? await raceTimeout(read, remoteGrammarTimeoutMs)
+							: await read;
+						if (content === undefined) {
+							throw new Error('Timed out loading remote TextMate grammar');
+						}
 						readTrace.ready();
 						parseTrace = vueScopeSpan(scopeName, 'parse');
 						const parsed = vscodeTextmate.parseRawGrammar(content, location.path);

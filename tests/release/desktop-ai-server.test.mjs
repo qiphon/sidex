@@ -61,3 +61,11 @@ test('health probe retries until the server reports ready, rejects terminal fail
   assert.equal(calls,2);
   await assert.rejects(waitForAiHealth('http://127.0.0.1:1',{attempts:2,delay:0,request:async()=>({ok:false})}), /health/i);
 });
+
+test('filtering tools by mode preserves the original assistant tool calls for the next provider request', () => {
+  const source = fs.readFileSync('sidexai/sidex-server/internal/api/handler.go', 'utf8');
+  const start = source.indexOf('assistantMsg := ai.Message{Role: ai.RoleAssistant, Content: fullText, ToolCalls: pendingToolCalls}');
+  const filter = source.slice(start, source.indexOf('pendingToolCalls = allowedToolCalls', start));
+  assert.match(filter, /sess\.AddMessage\(assistantMsg\)/);
+  assert.doesNotMatch(filter, /allowedToolCalls := pendingToolCalls\[:0\]/, 'filtering must not overwrite the stored call IDs');
+});

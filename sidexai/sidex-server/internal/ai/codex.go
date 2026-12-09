@@ -101,8 +101,13 @@ type codexContentPart struct {
 }
 
 type codexInputItem struct {
-	Role    string             `json:"role"`
-	Content []codexContentPart `json:"content"`
+	Type      string             `json:"type,omitempty"`
+	Role      string             `json:"role,omitempty"`
+	Content   []codexContentPart `json:"content,omitempty"`
+	CallID    string             `json:"call_id,omitempty"`
+	Name      string             `json:"name,omitempty"`
+	Arguments string             `json:"arguments,omitempty"`
+	Output    *string            `json:"output,omitempty"`
 }
 
 type codexFunctionTool struct {
@@ -129,7 +134,14 @@ type codexRequest struct {
 func buildCodexInput(messages []Message, systemPrompt string) (string, []codexInputItem) {
 	instructions := systemPrompt
 	input := make([]codexInputItem, 0, len(messages))
-	for _, m := range messages {
+	resultIndexes := make(map[string]int)
+	for i, m := range messages {
+		if m.Role == RoleTool && m.ToolCallID != "" {
+			resultIndexes[m.ToolCallID] = i
+		}
+	}
+	pending := make(map[string]struct{})
+	for i, m := range messages {
 		switch m.Role {
 		case RoleSystem:
 			if strings.TrimSpace(m.Content) != "" {
@@ -147,14 +159,32 @@ func buildCodexInput(messages []Message, systemPrompt string) (string, []codexIn
 				Content: []codexContentPart{{Type: "input_text", Text: m.Content}},
 			})
 		case RoleAssistant:
-			if strings.TrimSpace(m.Content) == "" {
+			if strings.TrimSpace(m.Content) != "" {
+				input = append(input, codexInputItem{
+					Role:    "assistant",
+					Content: []codexContentPart{{Type: "output_text", Text: m.Content}},
+				})
+			}
+			for _, call := range m.ToolCalls {
+				// Old or compressed histories can contain interrupted calls or orphaned results.
+				_, duplicate := pending[call.ID]
+				if resultIndexes[call.ID] <= i || duplicate {
+					continue
+				}
+				pending[call.ID] = struct{}{}
+				input = append(input, codexInputItem{
+					Type: "function_call", CallID: call.ID,
+					Name: call.Function.Name, Arguments: call.Function.Arguments,
+				})
+			}
+		case RoleTool:
+			if _, ok := pending[m.ToolCallID]; ok {
+				delete(pending, m.ToolCallID)
+				input = append(input, codexInputItem{
+					Type: "function_call_output", CallID: m.ToolCallID, Output: &m.Content,
+				})
 				continue
 			}
-			input = append(input, codexInputItem{
-				Role:    "assistant",
-				Content: []codexContentPart{{Type: "output_text", Text: m.Content}},
-			})
-		case RoleTool:
 			if strings.TrimSpace(m.Content) == "" {
 				continue
 			}
@@ -238,13 +268,23 @@ func (c *Client) streamCodex(
 }
 
 type codexEvent struct {
-	Type     string `json:"type"`
-	Delta    string `json:"delta"`
-	Text     string `json:"text"`
+	Type  string `json:"type"`
+	Delta string `json:"delta"`
+	Text  string `json:"text"`
+	Item  struct {
+		Type      string `json:"type"`
+		Status    string `json:"status"`
+		CallID    string `json:"call_id"`
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"item"`
 	Response struct {
 		Error *struct {
 			Message string `json:"message"`
 		} `json:"error"`
+		IncompleteDetails struct {
+			Reason string `json:"reason"`
+		} `json:"incomplete_details"`
 	} `json:"response"`
 	Error *struct {
 		Message string `json:"message"`
@@ -257,6 +297,8 @@ func parseCodexSSE(r io.Reader, onChunk func(StreamChunk)) error {
 	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 
 	var dataLines []string
+	var calls []ToolCall
+	var completed, emittedText bool
 	flush := func() error {
 		if len(dataLines) == 0 {
 			return nil
@@ -270,16 +312,35 @@ func parseCodexSSE(r io.Reader, onChunk func(StreamChunk)) error {
 		if err := json.Unmarshal([]byte(raw), &ev); err != nil {
 			return nil
 		}
-		switch {
-		case strings.Contains(ev.Type, "output_text.delta") || ev.Type == "response.output_text.delta":
+		switch ev.Type {
+		case "response.output_text.delta":
 			text := ev.Delta
 			if text == "" {
 				text = ev.Text
 			}
 			if text != "" {
+				emittedText = true
 				onChunk(StreamChunk{Type: "text", Content: text})
 			}
-		case ev.Type == "response.failed" || ev.Type == "error":
+		case "response.output_item.done":
+			item := ev.Item
+			if item.Type == "function_call" && item.Status != "incomplete" {
+				if item.CallID == "" || item.Name == "" || !json.Valid([]byte(item.Arguments)) {
+					return fmt.Errorf("Codex returned an invalid function call")
+				}
+				calls = append(calls, ToolCall{
+					ID: item.CallID, Type: "function",
+					Function: ToolCallFunc{Name: item.Name, Arguments: item.Arguments},
+				})
+			}
+		case "response.completed":
+			completed = true
+		case "response.incomplete":
+			if reason := ev.Response.IncompleteDetails.Reason; reason != "" {
+				return fmt.Errorf("Codex response incomplete: %s", reason)
+			}
+			return fmt.Errorf("Codex response incomplete")
+		case "response.failed", "error":
 			msg := "Codex request failed"
 			if ev.Error != nil && ev.Error.Message != "" {
 				msg = ev.Error.Message
@@ -308,6 +369,16 @@ func parseCodexSSE(r io.Reader, onChunk func(StreamChunk)) error {
 	}
 	if err := scanner.Err(); err != nil {
 		return err
+	}
+	// Only publish tool calls after the server completes the response.
+	if !completed && (len(calls) != 0 || !emittedText) {
+		return fmt.Errorf("Codex stream ended before the response completed")
+	}
+	for _, call := range calls {
+		onChunk(StreamChunk{Type: "tool_call", ToolCalls: []ToolCall{call}})
+	}
+	if len(calls) != 0 {
+		onChunk(StreamChunk{Type: "tool_calls_complete", ToolCalls: calls})
 	}
 	onChunk(StreamChunk{Type: "done", Done: true})
 	return nil

@@ -1108,7 +1108,8 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 			assistantMsg := ai.Message{Role: ai.RoleAssistant, Content: fullText, ToolCalls: pendingToolCalls}
 			sess.AddMessage(assistantMsg)
 
-			allowedToolCalls := pendingToolCalls[:0]
+			// The saved assistant message still owns the original calls and IDs.
+			allowedToolCalls := make([]ai.ToolCall, 0, len(pendingToolCalls))
 			for _, tc := range pendingToolCalls {
 				if agent.IsToolAllowedInMode(tc.Function.Name, currentMode) {
 					allowedToolCalls = append(allowedToolCalls, tc)
