@@ -102,7 +102,7 @@ jobs:
             rust_targets: aarch64-apple-darwin
             artifact_name: macos-arm64
 
-          - platform: macos-latest
+          - platform: macos-15-intel
             target: x86_64-apple-darwin
             rust_targets: x86_64-apple-darwin
             artifact_name: macos-x64
@@ -316,13 +316,29 @@ jobs:
       - name: Collect macOS artifacts
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          SIDEX_RELEASE_TARGET: ${{ matrix.target }}
         run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bundle_dir="target/$SIDEX_RELEASE_TARGET/release/bundle"
+          dmgs=("$bundle_dir"/dmg/*.dmg)
+          if [[ ${#dmgs[@]} -ne 1 || ! -s "${dmgs[0]}" ]]; then
+            echo "::error::Expected one nonempty DMG for $SIDEX_RELEASE_TARGET" >&2
+            exit 1
+          fi
+          artifacts=("${dmgs[0]}")
+          # The updater filenames are shared across macOS architectures.
+          if [[ "$SIDEX_RELEASE_TARGET" == universal-apple-darwin ]]; then
+            updater="$bundle_dir/macos/SideX.app.tar.gz"
+            if [[ ! -s "$updater" || ! -s "$updater.sig" ]]; then
+              echo "::error::Missing Universal macOS updater bundle or signature" >&2
+              exit 1
+            fi
+            artifacts+=("$updater" "$updater.sig")
+          fi
           mkdir -p dist-artifacts
-          find target \( \
-            -name "*.dmg" \
-            -o -name "*.app.tar.gz" \
-            -o -name "*.app.tar.gz.sig" \
-          \) -exec cp {} dist-artifacts/ \; 2>/dev/null || true
+          cp "${artifacts[@]}" dist-artifacts/
           ls -la dist-artifacts/
 
       - name: Collect Windows artifacts
