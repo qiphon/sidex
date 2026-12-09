@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { Range } from '../core/range.js';
 import { URI } from '../../../base/common/uri.js';
 import { LanguageFeatureRegistry, NotebookInfo, NotebookInfoResolver } from '../languageFeatureRegistry.js';
 import {
@@ -91,6 +92,22 @@ export class LanguageFeaturesService implements ILanguageFeaturesService {
 	readonly documentPasteEditProvider = new LanguageFeatureRegistry<DocumentPasteEditProvider>(this._score.bind(this));
 
 	private _notebookTypeResolver?: NotebookInfoResolver;
+
+	constructor() {
+		// Template definitions use the live editor buffer, including before the extension host starts.
+		this.definitionProvider.register('vue', {
+			provideDefinition: async (model, position, token) => {
+				const version = model.getVersionId();
+				const { vueTemplateDefinition } = await import('../../../../vue-template-definition.js');
+				if (token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== version) { return null; }
+				const word = model.getWordAtPosition(position);
+				// A click on the right half of the last glyph can hit the caret just after it.
+				const offset = model.getOffsetAt(position) - (word?.endColumn === position.column ? 1 : 0);
+				const span = vueTemplateDefinition(model.getValue(), offset);
+				return span ? { uri: model.uri, range: Range.fromPositions(model.getPositionAt(span[0]), model.getPositionAt(span[1])) } : null;
+			},
+		});
+	}
 
 	setNotebookTypeResolver(resolver: NotebookInfoResolver | undefined) {
 		this._notebookTypeResolver = resolver;

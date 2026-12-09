@@ -12,17 +12,20 @@ export function vueTemplateDefinition(source: string, offset: number): Span | un
 	const stack: { tag: string; locals: Map<string, Span> }[] = [];
 	let lookup: string | undefined;
 	let local: Span | undefined;
+	function resolveName(name: string) {
+		lookup = name;
+		for (let i = stack.length - 1; i >= 0; i--) {
+			local = stack[i].locals.get(name);
+			if (local) { break; }
+		}
+	}
 	function expression(text: string, start: number) {
 		if (offset < start || offset >= start + text.length) { return; }
 		const file = ts.createSourceFile('expression.ts', '(' + text + ')', ts.ScriptTarget.Latest, true);
 		function visit(node: ts.Node) {
 			if (ts.isIdentifier(node) && node.getStart(file) <= offset - start + 1 && node.end > offset - start + 1) {
 				if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) { return; }
-				lookup = node.text;
-				for (let i = stack.length - 1; i >= 0; i--) {
-					local = stack[i].locals.get(node.text);
-					if (local) { break; }
-				}
+				resolveName(node.text);
 			} else { ts.forEachChild(node, visit); }
 		}
 		visit(file);
@@ -68,7 +71,16 @@ export function vueTemplateDefinition(source: string, offset: number): Span | un
 			}
 			for (const attr of attrs) {
 				const value = attr[2] ?? attr[3] ?? attr[4];
-				if (value && /^(?:[:@]|v-)/.test(attr[1]) && attr[1] !== 'v-for') {
+				if (value === undefined) {
+					const shorthand = /^(?::|v-bind:)([\w$-]+)(?:\.[\w-]+)*$/u.exec(attr[1]);
+					if (shorthand) {
+						const name = shorthand[1];
+						const start = match.index + tag.length + 1 + attr.index! + attr[1].indexOf(':') + 1;
+						if (start <= offset && offset < start + name.length) {
+							resolveName(name.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase()));
+						}
+					}
+				} else if (value && /^(?:[:@]|v-)/.test(attr[1]) && attr[1] !== 'v-for') {
 					expression(value, match.index + tag.length + 1 + attr.index! + attr[0].lastIndexOf(value));
 				}
 			}
@@ -80,13 +92,26 @@ export function vueTemplateDefinition(source: string, offset: number): Span | un
 		const file = ts.createSourceFile('setup.ts', script.text, ts.ScriptTarget.Latest, true);
 		const names: ts.Identifier[] = [];
 		const props: ts.Identifier[] = [];
+		function propTypeMembers(type: ts.TypeNode | undefined): readonly ts.TypeElement[] {
+			if (!type) { return []; }
+			if (ts.isTypeLiteralNode(type)) { return type.members; }
+			if (!ts.isTypeReferenceNode(type) || !ts.isIdentifier(type.typeName)) { return []; }
+			const name = type.typeName.text;
+			for (const stmt of file.statements) {
+				if (ts.isInterfaceDeclaration(stmt) && stmt.name.text === name) { return stmt.members; }
+				if (ts.isTypeAliasDeclaration(stmt) && stmt.name.text === name && ts.isTypeLiteralNode(stmt.type)) {
+					return stmt.type.members;
+				}
+			}
+			return [];
+		}
 		function collectProps(expr: ts.Expression | undefined) {
 			if (!expr || !ts.isCallExpression(expr) || !ts.isIdentifier(expr.expression)) { return; }
 			if (expr.expression.text === 'withDefaults') { collectProps(expr.arguments[0]); return; }
 			if (expr.expression.text !== 'defineProps') { return; }
 			const type = expr.typeArguments?.[0];
 			const arg = expr.arguments[0];
-			const members = type && ts.isTypeLiteralNode(type) ? type.members : arg && ts.isObjectLiteralExpression(arg) ? arg.properties : [];
+			const members = arg && ts.isObjectLiteralExpression(arg) ? arg.properties : propTypeMembers(type);
 			for (const member of members) {
 				if (member.name && ts.isIdentifier(member.name)) { props.push(member.name); }
 			}

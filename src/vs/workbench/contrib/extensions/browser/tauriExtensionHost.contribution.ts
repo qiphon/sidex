@@ -633,17 +633,6 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._wasmProviderRegistrations.forEach(d => d.dispose());
 		this._wasmProviderRegistrations = [];
 
-		this._wasmProviderRegistrations.push(this.languageFeatures.definitionProvider.register('vue', {
-			provideDefinition: async (model, position, token) => {
-				const version = model.getVersionId();
-				const { vueTemplateDefinition } = await import('../../../../../vue-template-definition.js');
-				if (token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId()) { return null; }
-				const span = vueTemplateDefinition(model.getValue(), model.getOffsetAt(position));
-				if (!span) { return null; }
-				return { uri: model.uri, range: Range.fromPositions(model.getPositionAt(span[0]), model.getPositionAt(span[1])) };
-			},
-		}));
-
 		const wasmLanguages: LanguageSelector = [
 			'css', 'scss', 'less',
 			'html', 'htm',
