@@ -341,39 +341,23 @@ jobs:
           cp "${artifacts[@]}" dist-artifacts/
           ls -la dist-artifacts/
 
-      - name: Collect Windows artifacts
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          mkdir -p dist-artifacts
-          find target \( \
-            -name "*-setup.exe" \
-            -o -name "*.exe.zip" \
-            -o -name "*.exe.zip.sig" \
-          \) -exec cp {} dist-artifacts/ \; 2>/dev/null || true
-          ls -la dist-artifacts/
+      - name: Collect Windows and Linux installers
+        if: runner.os != 'macOS'
+        run: bun scripts/collect-installers.mjs ${{ matrix.target }}
 
-      - name: test current path
-        if: runner.os == 'Linux'
-        run: pwd
-      - name: Collect Linux artifacts
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          mkdir -p dist-artifacts
-          find target \( \
-            -name "*.deb" \
-            -name "*.rpm" \
-            -o -name "*.AppImage" \
-            -o -name "*.AppImage.tar.gz" \
-            -o -name "*.AppImage.tar.gz.sig" \
-          \) -exec cp {} dist-artifacts/ \; 2>/dev/null || true
-          ls -la dist-artifacts/
+      - name: Archive platform installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidex-${{ matrix.artifact_name }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: dist-artifacts/*
+          if-no-files-found: error
+          compression-level: 0
 
       - name: 🚀 Create GitHub Release
         uses: softprops/action-gh-release@v1
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}  # 优先用手动输入的 tag
+          fail_on_unmatched_files: true
           files: dist-artifacts/*
           name: Release ${{ github.event.inputs.tag || github.ref_name }}
           draft: false
