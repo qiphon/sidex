@@ -24,7 +24,11 @@ env:
 
 jobs:
   prepare-wasm:
-    name: Prepare shared WASM extensions
+    name: Prepare shared ${{ matrix.component }}
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [wasm, frontend]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -50,15 +54,18 @@ jobs:
           bun-version: 1.4.5
 
       - name: Install Rust stable
+        if: matrix.component == 'wasm'
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-wasip2
 
       - name: Resolve WASM dependencies
+        if: matrix.component == 'wasm'
         working-directory: extensions-rust
         run: cargo generate-lockfile
 
       - name: Cache WASM compilation
+        if: matrix.component == 'wasm'
         uses: Swatinem/rust-cache@v2
         with:
           key: release-wasm32-wasip2
@@ -66,6 +73,7 @@ jobs:
           cache-workspace-crates: true
 
       - name: Build WASM extensions
+        if: matrix.component == 'wasm'
         working-directory: extensions-rust
         run: >-
           cargo build --locked --release --target wasm32-wasip2
@@ -76,9 +84,11 @@ jobs:
           -p cpp-language-extension
 
       - name: Verify WASM extensions
+        if: matrix.component == 'wasm'
         run: bun scripts/verify-release-wasm.mjs
 
       - name: Upload shared WASM extensions
+        if: matrix.component == 'wasm'
         uses: actions/upload-artifact@v4
         with:
           name: release-wasm-${{ github.sha }}
@@ -89,6 +99,40 @@ jobs:
             extensions-rust/target/wasm32-wasip2/release/python_language_extension.wasm
             extensions-rust/target/wasm32-wasip2/release/cpp_language_extension.wasm
           if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+      - name: Restore frontend extension catalog
+        if: matrix.component == 'frontend'
+        uses: actions/cache@v4
+        with:
+          path: extensions
+          key: release-extensions-${{ runner.os }}-${{ hashFiles('scripts/setup-extensions.mjs', 'scripts/generate-extension-meta.js', 'resources/builtin-extensions/**') }}
+
+      - name: Prepare frontend dependencies
+        if: matrix.component == 'frontend'
+        run: |
+          bun install --frozen-lockfile
+          bash scripts/setup-extensions.sh
+
+      - name: Test and build shared frontend
+        if: matrix.component == 'frontend'
+        run: bun run build
+
+      # Native jobs restore the bulky extension catalog from their platform cache.
+      - name: Pack compiled frontend
+        if: matrix.component == 'frontend'
+        run: tar --exclude=dist/extensions -czf frontend.tar.gz dist
+
+      - name: Upload compiled frontend
+        if: matrix.component == 'frontend'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-frontend-${{ github.sha }}
+          path: frontend.tar.gz
+          overwrite: true
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 1
 
   build:
@@ -301,9 +345,34 @@ jobs:
       #     KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
       #   run: security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
 
+      - name: Download compiled frontend
+        uses: actions/download-artifact@v4
+        with:
+          name: release-frontend-${{ github.sha }}
+          path: shared-frontend
+
+      - name: Restore frontend and verify platform resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf shared-frontend/frontend.tar.gz
+          grep -Fq "$GITHUB_SHA" dist/index.html
+          bun run setup
+          bun scripts/postbuild.js
+          bun scripts/verify-build-resources.js
+          bun test tests/release/desktop-preferences.test.mjs tests/release/zsh-login.test.mjs
+
+      - name: Build and smoke-test Go server
+        run: bun scripts/stage-ai-server.js
+
+      - name: Stage and test platform runtimes
+        run: bun scripts/stage-typescript-runtime.js
+
       - name: Build Tauri app
-        # The default Tauri beforeBuildCommand runs build:desktop (including
-        # the complete release tests and frontend build). Do not build twice.
+        timeout-minutes: 60
+        run: bun run tauri build --no-bundle --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.prebuilt.conf.json -- --timings
+
+      - name: Bundle and sign installers
         timeout-minutes: 60
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -311,7 +380,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: bun run tauri build --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
+        run: bun run tauri bundle --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
 
       - name: Collect macOS artifacts
         if: runner.os == 'macOS'
@@ -365,3 +434,11 @@ jobs:
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Archive Cargo timing reports
+        if: ${{ !cancelled() && hashFiles('target/cargo-timings/*.html') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-timings-${{ matrix.artifact_name }}-${{ github.run_attempt }}
+          path: target/cargo-timings/*.html
+          retention-days: 7
