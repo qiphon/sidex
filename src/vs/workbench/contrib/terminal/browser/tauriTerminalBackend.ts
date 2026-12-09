@@ -3,6 +3,7 @@
  *  Bridges VSCode's terminal infrastructure to Tauri's PTY commands.
  *--------------------------------------------------------------------------------------------*/
 
+import { terminalShellArgs } from '../../../../../terminal-shell-args.js';
 import { Emitter } from '../../../../base/common/event.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { isMacintosh, isWindows, OperatingSystem } from '../../../../base/common/platform.js';
@@ -139,13 +140,7 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 				envToPass['LANG'] = 'en_US.UTF-8';
 			}
 
-			// Pass args from shell launch config; Rust will add -l if none provided
-			let shellArgs: string[] | undefined;
-			if (Array.isArray(args)) {
-				shellArgs = args as string[];
-			} else if (typeof args === 'string') {
-				shellArgs = [args];
-			}
+			const shellArgs = terminalShellArgs(shell, args, isMacintosh);
 			const shellBasename = shell ? shell.split('/').pop() || '' : '';
 
 			const dataBuffer: string[] = [];
