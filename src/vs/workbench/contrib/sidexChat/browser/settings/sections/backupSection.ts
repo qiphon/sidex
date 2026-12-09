@@ -18,16 +18,37 @@ export class BackupSection implements SettingsSection {
 		const feedback = document.createElement('p'); feedback.setAttribute('role', 'status'); container.appendChild(feedback);
 		if (!this.invoke) { status.textContent = '请在 SideX 桌面版使用此功能。'; return; }
 		const api = new BackupPlatformClient(this.invoke);
-		const buttons = document.createElement('div');
-		buttons.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;margin:12px 0';
-		container.appendChild(buttons);
+		function group(title: string) {
+			const box = document.createElement('fieldset');
+			box.style.cssText = 'min-width:0;margin:16px 0;padding:12px;border:1px solid var(--vscode-widget-border,var(--vscode-panel-border));border-radius:4px';
+			const legend = document.createElement('legend');
+			legend.textContent = title;
+			box.appendChild(legend);
+			const body = document.createElement('div');
+			body.style.cssText = 'display:flex;align-items:center;flex-wrap:wrap;gap:8px';
+			box.appendChild(body);
+			container.appendChild(box);
+			return body;
+		}
+		const account = group('网盘账号');
+		account.parentElement!.insertBefore(status, account);
+		const settings = group('备份设置');
+		const cloud = group('云端备份');
+		function field(label: string, input: HTMLInputElement) {
+			const row = document.createElement('label');
+			row.style.cssText = 'display:grid;gap:4px;width:100%;max-width:32rem';
+			row.textContent = label;
+			input.style.cssText = 'min-width:0;padding:6px 8px;color:var(--vscode-input-foreground);background:var(--vscode-input-background);border:1px solid var(--vscode-input-border,var(--vscode-panel-border))';
+			row.appendChild(input);
+			settings.appendChild(row);
+		}
 		const key = document.createElement('input');
 		key.type = 'password'; key.autocomplete = 'new-password'; key.placeholder = '备份密码（至少 8 字节）';
-		container.appendChild(key);
+		field('备份加密密码', key);
 		const name = document.createElement('input');
 		name.type = 'text'; name.maxLength = 128; name.placeholder = '用于备份的用户显示名称（可选）';
 		key.disabled = name.disabled = true;
-		container.appendChild(name);
+		field('用户显示名称', name);
 		let pending = false;
 		const controls: { button: HTMLButtonElement; type: 'login' | 'configure' | 'upload' | 'history' | 'linked' }[] = [];
 		const refresh = async () => {
@@ -51,17 +72,24 @@ export class BackupSection implements SettingsSection {
 				catch (e) { if (!this.disposed) { status.textContent = typeof e === 'string' ? e : e instanceof Error ? e.message : '操作失败，请重试。'; } }
 				finally { pending = false; }
 			});
-			buttons.appendChild(b);
+			const parent = type === 'configure' ? settings : type === 'login' || !type || label === '退出登录' ? account : cloud;
+			parent.appendChild(b);
 		};
 		button('登录百度网盘', async () => {
 			const dialog = document.createElement('dialog');
 			dialog.style.cssText = 'max-width:460px;padding:24px;border:1px solid var(--vscode-widget-border);background:var(--vscode-editor-background);color:var(--vscode-editor-foreground)';
 			const heading = document.createElement('h2'); heading.textContent = '登录百度网盘';
-			const instructions = document.createElement('p'); instructions.textContent = '请在百度官方网页使用手机号、账号或扫码登录，并同意网盘授权。SideX 不收集百度登录密码。';
+			const instructions = document.createElement('p'); instructions.textContent = '请在百度官方网页登录，并确认授予 SideX 网盘访问权限。授权完成后，返回此窗口继续设置备份。';
 			const message = document.createElement('p'); message.setAttribute('role', 'status'); message.textContent = '正在准备授权…';
 			const reopen = document.createElement('button'); reopen.textContent = '重新打开百度登录页'; reopen.disabled = true;
 			const cancel = document.createElement('button'); cancel.textContent = '取消登录';
-			dialog.append(heading, instructions, message, reopen, cancel); container.appendChild(dialog);
+			dialog.setAttribute('aria-label', heading.textContent);
+			const actions = document.createElement('div');
+			actions.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;margin-top:16px';
+			reopen.className = 'monaco-button'; cancel.className = 'monaco-button secondary';
+			reopen.style.width = cancel.style.width = 'auto';
+			actions.append(reopen, cancel);
+			dialog.append(heading, instructions, message, actions); container.appendChild(dialog);
 			let cancelled = false; let id: string | undefined; let completed = false;
 			const stop = () => { cancelled = true; if (id) { void api.cancelAuth(id).catch(() => {}); } if (dialog.open) { dialog.close(); } };
 			this.cancelLogin = stop;
@@ -107,7 +135,7 @@ export class BackupSection implements SettingsSection {
 		button('刷新状态', refresh);
 		button('退出登录', async () => { if (window.confirm('解除连接并停止自动备份？云端已有备份不会被删除。')) { await api.disconnect(); list.replaceChildren(); cursor = undefined; } }, 'linked');
 		const list = document.createElement('div');
-		container.appendChild(list);
+		cloud.parentElement!.append(feedback, list);
 		let cursor: string | undefined;
 		const loadPage = async (next: boolean) => {
 			if (next && !cursor) { return; }
