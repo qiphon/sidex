@@ -308,6 +308,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				return;
 			}
 
+			this.logService.info(`[ExtHost] Hot-loading extension ${extId} from ${installed.path}`);
+			const loadResult = await this._request<{ extensionId?: string; alreadyActive?: boolean }>('loadExtension', { extensionPath: installed.path });
+
 			if (result.local?.manifest?.contributes) {
 				const cmds: { command?: string }[] = (result.local.manifest.contributes as any).commands || [];
 				for (const cmd of cmds) {
@@ -317,8 +320,6 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				}
 			}
 
-			this.logService.info(`[ExtHost] Hot-loading extension ${extId} from ${installed.path}`);
-			const loadResult = await this._request<{ extensionId?: string; alreadyActive?: boolean }>('loadExtension', { extensionPath: installed.path });
 			if (loadResult?.extensionId && !loadResult.alreadyActive) {
 				this._send({ id: this._nextId(), type: 'activateExtension', params: { extensionId: loadResult.extensionId } });
 			}

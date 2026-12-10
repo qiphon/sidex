@@ -163,7 +163,7 @@ class ExtensionHost extends EventEmitter {
     this._fileWatchers = new Map();
     this._nextWatcherId = 1;
     this._activationPromises = new Map();
-    this._failedExtensions = new Set();
+    this._failedExtensions = new Map();
   }
 
   initialize() {
@@ -420,6 +420,7 @@ class ExtensionHost extends EventEmitter {
       if (existing && existing.activated) {
         return { id, result: { extensionId: manifest.id, name: manifest.name, alreadyActive: true } };
       }
+      this._failedExtensions.delete(manifest.id);
       this._extensions.set(manifest.id, {
         manifest,
         extensionPath,
@@ -476,14 +477,9 @@ class ExtensionHost extends EventEmitter {
 
   async _handleExecuteCommand(id, params) {
     const { command, args } = params;
-    let handler = this._commands.get(command);
-    if (!handler) {
-      this._checkActivationEvents(`onCommand:${command}`);
-      await new Promise((r) => setTimeout(r, 100));
-      handler = this._commands.get(command);
-    }
-    if (!handler) return { id, error: `unknown command: ${command}` };
     try {
+      const handler = await this._resolveCommand(command);
+      if (!handler) return { id, error: `unknown command: ${command}` };
       const result = handler(...(args || []));
       if (result && typeof result.then === 'function') {
         result
@@ -1043,7 +1039,11 @@ class ExtensionHost extends EventEmitter {
   }
 
   _handleGetExtensionState(id) {
-    const commands = [...this._commands.keys()];
+    const registered = new Set(this._commands.keys());
+    for (const { manifest } of this._extensions.values()) {
+      for (const command of manifest.commandIds) registered.add(command);
+    }
+    const commands = [...registered];
     const webviewViewProviders = this._webviewViewProviders ? [...this._webviewViewProviders.keys()] : [];
     const customEditorProviders = this._customEditorProviders ? [...this._customEditorProviders.keys()] : [];
     return {
@@ -1547,6 +1547,18 @@ class ExtensionHost extends EventEmitter {
     };
   }
 
+  async _resolveCommand(command) {
+    if (!this._commands.has(command)) {
+      for (const [id, { manifest }] of this._extensions) {
+        if (!manifest.commandIds.includes(command) && !manifest.activationEvents.includes(`onCommand:${command}`)) continue;
+        if (this._failedExtensions.has(id)) throw this._failedExtensions.get(id);
+        await this._activateExtension(id);
+        if (this._commands.has(command)) break;
+      }
+    }
+    return this._commands.get(command);
+  }
+
   _checkActivationEvents(event) {
     for (const [extId, ext] of this._extensions) {
       if (ext.activated) continue;
@@ -1561,6 +1573,10 @@ class ExtensionHost extends EventEmitter {
     const pkgPath = path.join(extensionPath, 'package.json');
     if (!fs.existsSync(pkgPath)) throw new Error(`no package.json at ${extensionPath}`);
     const raw = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+    const commands = raw.contributes?.commands;
+    const commandIds = raw.main || raw.browser
+      ? (Array.isArray(commands) ? commands : [commands]).map(entry => entry?.command).filter(id => typeof id === 'string' && id)
+      : [];
     const publisher = raw.publisher || 'unknown';
     const name = raw.name || path.basename(extensionPath);
     return {
@@ -1569,6 +1585,7 @@ class ExtensionHost extends EventEmitter {
       version: raw.version || '0.0.0',
       main: raw.main || raw.browser,
       activationEvents: raw.activationEvents || [],
+      commandIds,
       contributes: raw.contributes || {},
       extensionDependencies: raw.extensionDependencies || [],
       packageJSON: raw,
@@ -1616,7 +1633,7 @@ class ExtensionHost extends EventEmitter {
         this.emit('event', { type: 'extensionActivated', extensionId });
         return ext.exports;
       } catch (e) {
-        this._failedExtensions.add(extensionId);
+        this._failedExtensions.set(extensionId, e);
         log(`activate error (${extensionId}): ${e.stack || e.message}`);
         throw e;
       } finally {
@@ -2822,12 +2839,7 @@ function createVscodeShim() {
       };
     },
     async executeCommand(id, ...args) {
-      let fn = host._commands.get(id);
-      if (!fn) {
-        host._checkActivationEvents(`onCommand:${id}`);
-        await new Promise((r) => setTimeout(r, 100));
-        fn = host._commands.get(id);
-      }
+      const fn = await host._resolveCommand(id);
       if (fn) return fn(...args);
       return new Promise((resolve, reject) => {
         const reqId = ++host._reqId;

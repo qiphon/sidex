@@ -11,6 +11,7 @@ import {
 } from '../../../../base/common/async.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
+import { MenuRegistry } from '../../../../platform/actions/common/actions.js';
 import { CommandsRegistry, ICommandEvent, ICommandService } from '../../../../platform/commands/common/commands.js';
 import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
@@ -85,6 +86,15 @@ export class CommandService extends Disposable implements ICommandService {
 				Event.toPromise(Event.filter(CommandsRegistry.onDidRegisterCommand, e => e === id))
 			])
 		]);
+
+		// Desktop extensions use a separate worker. The web extension service can finish
+		// activation before the worker has advertised the command shown in the palette.
+		if ((globalThis as any).__SIDEX_TAURI__ && !CommandsRegistry.getCommand(id) && MenuRegistry.getCommand(id)?.source) {
+			await raceCancellablePromises<unknown>([
+				Event.toPromise(Event.filter(CommandsRegistry.onDidRegisterCommand, command => command === id)),
+				timeout(30000)
+			]);
+		}
 
 		return this._tryExecuteCommand(id, args);
 	}
