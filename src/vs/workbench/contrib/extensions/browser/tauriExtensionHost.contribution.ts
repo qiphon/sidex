@@ -1,4 +1,4 @@
-import { relativeModuleAt } from './relativeModuleAt.js';
+import { modulePathAtPosition } from '../../../../editor/common/core/modulePathAt.js';
 import { dirname, joinPath } from '../../../../base/common/resources.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { startupSpan } from '../../../../../startup-log.js';
@@ -773,17 +773,6 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 							if (_token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId()) {
 								return null;
 							}
-							if (isTypeScriptModel(model) && !model.isDisposed() && version === model.getVersionId() && !_token.isCancellationRequested) {
-								const specifier = relativeModuleAt(model.getLineContent(position.lineNumber), position.column);
-								if (specifier && model.uri.scheme === 'file') {
-									for (const suffix of ['', '.ts', '.tsx', '.js', '.jsx', '/index.ts', '/index.tsx', '/index.js', '/index.jsx']) {
-										if (_token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== version) { return null; }
-										const uri = joinPath(dirname(model.uri), specifier + suffix);
-										const stat = await this.fileService.stat(uri).catch(() => undefined);
-										if (stat?.isFile && !_token.isCancellationRequested && !model.isDisposed() && version === model.getVersionId()) { return [{ uri, range: new Range(1, 1, 1, 1) }]; }
-									}
-								}
-							}
 							const result = await wasmProvideDefinitionAll(
 								model.uri.toString(),
 								model.getLanguageId(),
@@ -803,6 +792,32 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 							return null;
 						}
 					};
+					if (isSyncedModelScheme(model.uri.scheme)) {
+						const module = modulePathAtPosition(model, position);
+						if (module) {
+							return (async () => {
+								const active = () => !_token.isCancellationRequested && !model.isDisposed() && model.getVersionId() === version;
+								if (!active()) { return null; }
+								const originSelectionRange = new Range(position.lineNumber, module.startColumn, position.lineNumber, module.endColumn);
+								const target = (uri: URI) => [{ uri, range: new Range(1, 1, 1, 1), originSelectionRange }];
+								const file = await this._request<string | null>('resolveModuleSource', {
+									file: model.uri.fsPath, specifier: module.word,
+								}).catch(() => null);
+								if (!active()) { return null; }
+								if (file) { return target(URI.file(file)); }
+								// Relative imports also work while the extension host starts.
+								if (/^\.{1,2}\//.test(module.word)) {
+									for (const suffix of ['', '.ts', '.tsx', '.js', '.jsx', '/index.ts', '/index.tsx', '/index.js', '/index.jsx']) {
+										const uri = joinPath(dirname(model.uri), module.word + suffix);
+										const stat = await this.fileService.stat(uri).catch(() => undefined);
+										if (!active()) { return null; }
+										if (stat?.isFile) { return target(uri); }
+									}
+								}
+								return this._tsDefinitionRequests.queue(provideDefinition);
+							})();
+						}
+					}
 					return isTypeScriptModel(model) ? this._tsDefinitionRequests.queue(provideDefinition) : provideDefinition();
 				},
 			})

@@ -134,6 +134,7 @@ async function boot() {
 	}
 
 	const { create, commands } = await import('./vs/workbench/browser/web.factory.js');
+	setupMenuActions(commands.executeCommand);
 	const { URI } = await import('./vs/base/common/uri.js');
 
 	if (document.readyState === 'loading') {
@@ -354,7 +355,6 @@ async function boot() {
 	}
 
 	setupTauriExternalOpener();
-	setupMenuActions();
 	setupWindowStateSave();
 	setupNativeWindowDragging();
 	setupTauriFolderDrop();
@@ -523,7 +523,7 @@ function setupNativeWindowDragging() {
 	});
 }
 
-function setupMenuActions() {
+function setupMenuActions(executeCommand: (commandId: string) => Promise<unknown>) {
 	const menuToCommand: Record<string, string> = {
 		// File
 		new_file: 'workbench.action.files.newUntitledFile',
@@ -641,12 +641,7 @@ function setupMenuActions() {
 			return;
 		}
 		try {
-			const commandService = (window as any).__sidex_commandService;
-			if (commandService) {
-				await commandService.executeCommand(commandId);
-			} else {
-				console.warn(`[SideX] Command service not ready, queuing: ${commandId}`);
-			}
+			await executeCommand(commandId);
 		} catch (err) {
 			console.error(`[SideX] Command ${commandId} failed:`, err);
 		}

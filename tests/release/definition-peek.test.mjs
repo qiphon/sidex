@@ -63,6 +63,9 @@ test('Cmd+Click cancels pending hover and dispatches the definition action on th
   const position={lineNumber:65,column:15};
   await gesture.gotoDefinition(position,false);
   assert.deepEqual(calls,['cancel-hover',['position',position],['clicked-editor',gesture.editor,true]]);
+  calls.length = 0;
+  await gesture.gotoDefinition(position, false, true);
+  assert.deepEqual(calls,['cancel-hover',['position',position],['clicked-editor',gesture.editor,false]]);
 });
 
 // Exercise the actual widget method in isolation with a delayed model resolver.

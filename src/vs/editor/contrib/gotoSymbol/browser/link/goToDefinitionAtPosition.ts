@@ -29,6 +29,7 @@ import { IContextKeyService } from '../../../../../platform/contextkey/common/co
 import { ServicesAccessor } from '../../../../../platform/instantiation/common/instantiation.js';
 import { DefinitionAction } from '../goToCommands.js';
 import { getDefinitionsAtPosition } from '../goToSymbol.js';
+import { modulePathAtPosition } from '../../../../common/core/modulePathAt.js';
 import { IWordAtPosition } from '../../../../common/core/wordHelper.js';
 import { ILanguageFeaturesService } from '../../../../common/services/languageFeatures.js';
 import { ModelDecorationInjectedTextOptions } from '../../../../common/model/textModel.js';
@@ -65,7 +66,9 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 		this.toUnhook.add(
 			linkGesture.onExecute((mouseEvent: ClickLinkMouseEvent) => {
 				if (this.isEnabled(mouseEvent)) {
-					this.gotoDefinition(mouseEvent.target.position!, mouseEvent.hasSideBySideModifier)
+					const position = mouseEvent.target.position!;
+					const isModulePath = !!modulePathAtPosition(this.editor.getModel(), position);
+					this.gotoDefinition(position, mouseEvent.hasSideBySideModifier, isModulePath)
 						.catch((error: Error) => {
 							onUnexpectedError(error);
 						})
@@ -139,7 +142,7 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 
 		// Find word at mouse position
 		const model = this.editor.getModel();
-		const word = position ? model?.getWordAtPosition(position) : null;
+		const word = modulePathAtPosition(model, position) ?? model?.getWordAtPosition(position);
 		if (!model || !word) {
 			this.cancelPendingDefinition();
 			return;
@@ -337,12 +340,12 @@ export class GotoDefinitionAtPositionEditorContribution implements IEditorContri
 		return getDefinitionsAtPosition(this.languageFeaturesService.definitionProvider, model, position, false, token);
 	}
 
-	private async gotoDefinition(position: Position, openToSide: boolean): Promise<unknown> {
+	private async gotoDefinition(position: Position, openToSide: boolean, isModulePath = false): Promise<unknown> {
 		this.cancelPendingDefinition();
 		this.editor.setPosition(position);
 		return this.editor.invokeWithinContext(accessor => {
 			const canPeek =
-				!openToSide && this.editor.getOption(EditorOption.definitionLinkOpensInPeek) && !this.isInPeekEditor(accessor);
+				!isModulePath && !openToSide && this.editor.getOption(EditorOption.definitionLinkOpensInPeek) && !this.isInPeekEditor(accessor);
 			const action = new DefinitionAction(
 				{ openToSide, openInPeek: canPeek, muteMessage: true },
 				{ title: { value: '', original: '' }, id: '', precondition: undefined }

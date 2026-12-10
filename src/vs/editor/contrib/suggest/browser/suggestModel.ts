@@ -286,7 +286,7 @@ export class SuggestModel implements IDisposable {
 			}
 		}
 
-		const checkTriggerCharacter = (text?: string) => {
+		const checkTriggerCharacter = async (text?: string) => {
 			if (!canShowSuggestOnTriggerCharacters(this._editor, this._contextKeyService, this._configurationService)) {
 				return;
 			}
@@ -312,6 +312,19 @@ export class SuggestModel implements IDisposable {
 				lastChar = text.charAt(text.length - 1);
 			}
 
+			const model = this._editor.getModel();
+			const position = this._editor.getPosition();
+			if (lastChar === ' ' && model && position && !model.isTooLargeForTokenization() &&
+				['typescriptreact', 'javascriptreact'].includes(model.getLanguageId())) {
+				const version = model.getVersionId();
+				const { isJsxPropPosition } = await import('./jsxPropPosition.js');
+				if (this._toDispose.isDisposed || this._editor.getModel() !== model || model.getVersionId() !== version ||
+					!this._editor.getPosition()?.equals(position) || !this._editor.hasTextFocus()) { return; }
+				if (isJsxPropPosition(model.getValue(), model.getOffsetAt(position))) {
+					this.trigger({ auto: true, triggerKind: CompletionTriggerKind.Invoke });
+					return;
+				}
+			}
 			const supports = supportsByTriggerCharacter.get(lastChar);
 			if (supports) {
 				// keep existing items that where not computed by the

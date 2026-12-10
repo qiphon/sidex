@@ -164,11 +164,8 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .build()?;
 
     let view_menu = SubmenuBuilder::with_id(app, "view_menu", "View")
-        .item(
-            &MenuItemBuilder::with_id("command_palette", "Command Palette...")
-                .accelerator("CmdOrCtrl+Shift+P")
-                .build(app)?,
-        )
+        // The focused workbench owns this binding, including user remaps and terminal focus.
+        .item(&MenuItemBuilder::with_id("command_palette", "Command Palette...").build(app)?)
         .item(&MenuItemBuilder::with_id("open_view", "Open View...").build(app)?)
         .separator()
         .item(

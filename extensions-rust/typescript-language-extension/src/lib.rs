@@ -453,43 +453,21 @@ fn tsserver_request(
 }
 
 fn parse_ts_completions(json: &str) -> Option<CompletionList> {
-    let body_start = json.find("\"entries\":")?;
-    let arr_start = json[body_start..].find('[')? + body_start;
-    let mut items = Vec::new();
-    let mut pos = arr_start + 1;
-    let chars: Vec<char> = json.chars().collect();
-
-    while pos < chars.len() {
-        while pos < chars.len() && chars[pos].is_whitespace() {
-            pos += 1;
-        }
-        if pos >= chars.len() || chars[pos] == ']' {
-            break;
-        }
-        if chars[pos] == '{' {
-            let (obj, next) = extract_json_object(&chars, pos);
-            if let Some(name) = extract_field(&chars, &obj, "name") {
-                let kind_str = extract_field(&chars, &obj, "kind").unwrap_or_default();
-                let kind = ts_kind_to_completion_kind(&kind_str);
-                items.push(CompletionItem {
-                    label: name.clone(),
-                    kind: Some(kind),
-                    detail: extract_field(&chars, &obj, "kindModifiers"),
-                    documentation: None,
-                    insert_text: Some(name),
-                    sort_text: extract_field(&chars, &obj, "sortText"),
-                    filter_text: None,
-                });
-            }
-            pos = next;
-        } else {
-            pos += 1;
-        }
-        while pos < chars.len() && (chars[pos] == ',' || chars[pos].is_whitespace()) {
-            pos += 1;
-        }
-    }
-
+    let response: serde_json::Value = serde_json::from_str(json).ok()?;
+    let body = response.get("body")?;
+    let entries = body.as_array().or_else(|| body.get("entries")?.as_array())?;
+    let items: Vec<_> = entries.iter().filter_map(|entry| {
+        let label = entry.get("name")?.as_str()?.to_owned();
+        Some(CompletionItem {
+            kind: Some(ts_kind_to_completion_kind(entry["kind"].as_str().unwrap_or(""))),
+            detail: entry["kindModifiers"].as_str().map(str::to_owned),
+            documentation: None,
+            insert_text: Some(label.clone()),
+            label,
+            sort_text: entry["sortText"].as_str().map(str::to_owned),
+            filter_text: None,
+        })
+    }).collect();
     if items.is_empty() {
         return None;
     }
@@ -815,29 +793,6 @@ fn extract_string_value(s: &str) -> Option<String> {
     Some(out)
 }
 
-fn extract_field(_chars: &[char], obj_json: &str, field: &str) -> Option<String> {
-    extract_field_from_str(obj_json, field)
-}
-
-fn extract_json_object(chars: &[char], start: usize) -> (String, usize) {
-    let mut depth = 0i32;
-    let mut end = start;
-    for i in start..chars.len() {
-        if chars[i] == '{' {
-            depth += 1;
-        }
-        if chars[i] == '}' {
-            depth -= 1;
-            if depth == 0 {
-                end = i + 1;
-                break;
-            }
-        }
-    }
-    let s: String = chars[start..end].iter().collect();
-    (s, end)
-}
-
 fn ts_kind_to_completion_kind(kind: &str) -> u32 {
     match kind {
         "function" | "local function" => 2,
@@ -878,6 +833,15 @@ fn ts_kind_to_symbol_kind(kind: &str) -> u32 {
 #[cfg(test)]
 mod navigation_tests {
     use super::*;
+
+    #[test]
+    fn react_prop_completions_accept_tsserver_body_array() {
+        let response = json!({"type":"response","success":true,"command":"completions",
+            "body":[{"name":"age","kind":"property","sortText":"11"}]});
+        let list = parse_ts_completions(&response.to_string()).expect("prop completion list");
+        assert_eq!(list.items[0].label, "age");
+        assert_eq!(list.items[0].insert_text.as_deref(), Some("age"));
+    }
 
     #[test]
     fn definition_body_array_maps_cross_file_and_dependency() {

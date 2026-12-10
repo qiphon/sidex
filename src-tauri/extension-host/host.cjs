@@ -221,6 +221,8 @@ class ExtensionHost extends EventEmitter {
         return this._handleDocumentClosed(id, params);
       case 'provideCompletionItems':
         return this._handleProvideCompletionItems(id, params);
+      case 'resolveModuleSource':
+        return { id, result: require('./module-source.cjs').resolveModuleSource(require('./typescript/lib/typescript.js'), params.file, params.specifier) };
       case 'resolveVirtualDocument': {
         const uri = VscUri.parse(params.uri);
         const provider = this._textContentProviders?.get(uri.scheme);
