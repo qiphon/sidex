@@ -29,3 +29,19 @@ export class WebKitTerminalInput {
 		}
 	}
 }
+
+// A WebKit IME can leave xterm's composition helper waiting for text even
+// though Control+C is a terminal control character with no text commit.
+export function handleMacTerminalInterrupt(event: KeyboardEvent, send: (data: string) => void): boolean {
+	if (!event.ctrlKey || event.shiftKey || event.metaKey || event.altKey ||
+		!(event.key.toLowerCase() === 'c' || (event.keyCode === 229 && event.code === 'KeyC')) ||
+		(event.type !== 'keydown' && event.type !== 'keypress')) {
+		return false;
+	}
+	event.preventDefault();
+	event.stopPropagation();
+	if (event.type === 'keydown') {
+		send('\x03');
+	}
+	return true;
+}

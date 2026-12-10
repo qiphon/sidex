@@ -3,7 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { WebKitTerminalInput } from './webKitTerminalInput.js';
+import { handleMacTerminalInterrupt, WebKitTerminalInput } from './webKitTerminalInput.js';
 import { isFirefox, isSafari, isWebkitWebView } from '../../../../base/browser/browser.js';
 import { BrowserFeatures } from '../../../../base/browser/canIUse.js';
 import { DataTransfers } from '../../../../base/browser/dnd.js';
@@ -1487,6 +1487,10 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 				return false;
 			}
 
+			if (isMacintosh && (isSafari || isWebkitWebView) &&
+				handleMacTerminalInterrupt(event, data => xterm.raw.input(data, true))) {
+				return false;
+			}
 			return true;
 		});
 		this._register(
