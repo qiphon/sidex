@@ -1,16 +1,18 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::process::{Command, Stdio};
+use std::{
+    ffi::OsStr,
+    io::IsTerminal,
+    path::Path,
+    process::{Command, Stdio},
+};
 
-const WINDOW_CHILD: &str = "--sidex-window-child";
+const DESKTOP_CHILD: &str = "--sidex-desktop-child";
 
-fn spawn_window(target: Option<&sidex_lib::cli::args::Target>) -> std::io::Result<()> {
+fn spawn_desktop(args: &[String]) -> std::io::Result<()> {
     let mut child = Command::new(std::env::current_exe()?);
-    child.arg(WINDOW_CHILD).arg("--new-window");
-    if let Some(target) = target {
-        child.arg(&target.path);
-    }
+    child.arg(DESKTOP_CHILD).args(args);
     child
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -39,6 +41,20 @@ fn spawn_window(target: Option<&sidex_lib::cli::args::Target>) -> std::io::Resul
     child.spawn().map(|_| ())
 }
 
+fn launched_from_shell(executable: Option<&OsStr>) -> bool {
+    // The installed command is a symlink. Also recognize a shell's bare argv[0]
+    // so a launch with all three streams redirected still detaches.
+    std::io::stdin().is_terminal()
+        || std::io::stdout().is_terminal()
+        || std::io::stderr().is_terminal()
+        || executable.is_some_and(|executable| {
+            executable == "sidex"
+                || executable == "sidex.exe"
+                || std::fs::symlink_metadata(Path::new(executable))
+                    .is_ok_and(|metadata| metadata.is_symlink())
+        })
+}
+
 fn main() {
     use sidex_lib::cli::{self, args::Action};
     let cwd = match std::env::current_dir() {
@@ -48,14 +64,20 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let mut args = std::env::args_os().skip(1).peekable();
-    let window_child = args.next_if(|arg| arg == WINDOW_CHILD).is_some();
+    let mut args = std::env::args_os().peekable();
+    let executable = args.next();
+    let desktop_child = args.next_if(|arg| arg == DESKTOP_CHILD).is_some();
     let args = args
         .map(|arg| arg.into_string().map_err(|_| "arguments must be UTF-8"))
         .collect::<Result<Vec<_>, _>>();
-    let action = args
-        .map_err(str::to_owned)
-        .and_then(|args| cli::args::parse(args, &cwd));
+    let args = match args {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("[SideX-CLI] {e}");
+            std::process::exit(2);
+        }
+    };
+    let action = cli::args::parse(&args, &cwd);
     let _instance = match action {
         Ok(Action::Help) => {
             println!("SideX\nUsage: sidex [PATH] | -n, --new-window [PATH] | --add DIRECTORY | -g FILE:LINE[:COLUMN] | --install-shell-command | --uninstall-shell-command | --help | --version");
@@ -92,9 +114,12 @@ fn main() {
             }
             return;
         }
-        Ok(Action::NewWindow(target)) if !window_child => {
-            if let Err(e) = spawn_window(target.as_ref()) {
-                eprintln!("[SideX-CLI] Cannot start new window: {e}");
+        Ok(_)
+            if !desktop_child
+                && (!args.is_empty() || launched_from_shell(executable.as_deref())) =>
+        {
+            if let Err(e) = spawn_desktop(&args) {
+                eprintln!("[SideX-CLI] Cannot start SideX: {e}");
                 std::process::exit(1);
             }
             return;
