@@ -487,6 +487,19 @@ fn get_best_shell(preferred: Option<&str>) -> (String, String) {
 // Process Tree Management
 // ============================================================================
 
+#[cfg(unix)]
+pub(super) fn force_kill_process_tree(pid: u32) -> Result<(), String> {
+    signal_process_tree(pid, libc::SIGKILL)
+}
+
+#[cfg(windows)]
+pub(super) use kill_process_tree as force_kill_process_tree;
+
+#[cfg(unix)]
+fn kill_process_tree(pid: u32) -> Result<(), String> {
+    signal_process_tree(pid, libc::SIGTERM)
+}
+
 /// Kill a process and all its children
 #[cfg(unix)]
 #[allow(
@@ -494,7 +507,7 @@ fn get_best_shell(preferred: Option<&str>) -> (String, String) {
     clippy::cast_possible_wrap,
     clippy::unnecessary_wraps
 )]
-fn kill_process_tree(pid: u32) -> Result<(), String> {
+fn signal_process_tree(pid: u32, signal: i32) -> Result<(), String> {
     use std::process::Command;
 
     // Try to get child PIDs using pgrep (Linux/macOS)
@@ -507,7 +520,7 @@ fn kill_process_tree(pid: u32) -> Result<(), String> {
         for line in stdout.lines() {
             if let Ok(child_pid) = line.trim().parse::<u32>() {
                 // Recursively kill children first
-                let _ = kill_process_tree(child_pid);
+                let _ = signal_process_tree(child_pid, signal);
             }
         }
     }
@@ -515,7 +528,7 @@ fn kill_process_tree(pid: u32) -> Result<(), String> {
     // Kill the main process
     #[allow(unsafe_code)]
     unsafe {
-        let result = libc::kill(pid as i32, libc::SIGTERM);
+        let result = libc::kill(pid as i32, signal);
         if result != 0 {
             // Try SIGKILL if SIGTERM fails
             libc::kill(pid as i32, libc::SIGKILL);
@@ -526,7 +539,7 @@ fn kill_process_tree(pid: u32) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn kill_process_tree(pid: u32) -> Result<(), String> {
+pub(super) fn kill_process_tree(pid: u32) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 

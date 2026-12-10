@@ -467,6 +467,11 @@ pub fn run() {
         .manage(startup::managed("auth", AuthState::new))
         .manage(startup::managed("updater-state", UpdateManagerState::new))
         .manage(startup::managed("marketplace", || Arc::new(commands::extensions::MarketplaceClientState::new())))
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<Arc<TerminalStore>>().close_window(window.label());
+            }
+        })
         .manage(startup::managed("terminal", || Arc::new(TerminalStore::new())))
         .manage(startup::managed("debug-adapters", || Arc::new(DebugAdapterStore::new())))
         .manage(startup::managed("dap-client", || Arc::new(DapClientStore::new())))

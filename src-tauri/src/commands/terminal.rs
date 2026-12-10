@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 pub struct PtyHandle {
+    owner: String,
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn portable_pty::Child + Send>,
@@ -16,7 +17,34 @@ pub struct TerminalStore {
     next_id: Mutex<u32>,
 }
 
+impl PtyHandle {
+    fn terminate(&mut self) -> Result<(), String> {
+        if self.child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            return Ok(());
+        }
+        if let Some(pid) = self.child.process_id() {
+            super::process::force_kill_process_tree(pid)?;
+        } else {
+            self.child.kill().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
 impl TerminalStore {
+    pub fn close_window(&self, owner: &str) {
+        let mut terminals = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
+        let ids: Vec<_> = terminals.iter().filter(|(_, handle)| handle.owner == owner)
+            .map(|(id, _)| *id).collect();
+        let handles: Vec<_> = ids.iter().filter_map(|id| terminals.remove(id)).collect();
+        drop(terminals);
+        for mut handle in handles {
+            if let Err(error) = handle.terminate() {
+                eprintln!("[SideX Terminal] Window cleanup failed: {error}");
+            }
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             terminals: Mutex::new(HashMap::new()),
@@ -98,6 +126,7 @@ fn resolve_git_bash() -> Option<String> {
     clippy::too_many_arguments
 )]
 pub fn terminal_spawn(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, Arc<TerminalStore>>,
     shell: Option<String>,
@@ -149,6 +178,7 @@ pub fn terminal_spawn(
             for fb in &fallbacks {
                 if std::path::Path::new(fb).exists() {
                     return terminal_spawn(
+                        window,
                         app,
                         state,
                         Some(fb.to_string()),
@@ -268,6 +298,7 @@ pub fn terminal_spawn(
         terminals.insert(
             id,
             PtyHandle {
+                owner: window.label().to_owned(),
                 writer,
                 master: pair.master,
                 child,
@@ -390,12 +421,8 @@ pub fn terminal_kill(state: State<'_, Arc<TerminalStore>>, terminal_id: u32) -> 
         .remove(&terminal_id)
         .ok_or_else(|| format!("Terminal {terminal_id} not found"))?;
 
-    handle
-        .child
-        .kill()
-        .map_err(|e| format!("Failed to kill terminal {terminal_id}: {e}"))?;
-
-    Ok(())
+    drop(terminals);
+    handle.terminate()
 }
 
 #[tauri::command]
