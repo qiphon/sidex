@@ -160,14 +160,27 @@ pub struct RemoteBackup {
     pub path: String,
     pub size: usize,
 }
-pub struct BaiduClient<T> {
+pub struct BaiduClient<'a, T> {
+    refresh: Option<Box<dyn FnMut() -> Result<String, String> + 'a>>,
     transport: T,
     token: String,
 }
-impl<T: HttpTransport> BaiduClient<T> {
+impl<'a, T: HttpTransport> BaiduClient<'a, T> {
     pub fn new(transport: T, token: String) -> Self {
-        Self { transport, token }
+        Self { transport, token, refresh: None }
     }
+    pub fn with_refresh(mut self, refresh: impl FnMut() -> Result<String, String> + 'a) -> Self {
+        self.refresh = Some(Box::new(refresh));
+        self
+    }
+
+    pub fn verify_connection(&mut self) -> Result<(), String> {
+        let query = BTreeMap::from([("dir".into(), "/apps".into()), ("limit".into(), "1".into())]);
+        let response = self.request("GET", FILE, "list", query, BTreeMap::new(), None)?;
+        response["list"].as_array().ok_or("invalid Baidu directory listing")?;
+        Ok(())
+    }
+
     pub fn into_transport(self) -> T {
         self.transport
     }
@@ -182,19 +195,24 @@ impl<T: HttpTransport> BaiduClient<T> {
     ) -> Result<Value, String> {
         let mut query = query;
         query.insert("method".into(), operation.into());
-        query.insert("access_token".into(), self.token.clone());
-        let r = self
-            .transport
-            .send(HttpRequest {
+        let mut send = |token: &str| {
+            query.insert("access_token".into(), token.into());
+            self.transport.send(HttpRequest {
                 method: method.into(),
                 endpoint: endpoint.into(),
-                query,
-                form,
-                multipart,
-            })
-            .map_err(|_| "network error")?;
-        if r.status == 401 || r.body["errno"].as_i64() == Some(-6) {
-            return Err("auth_expired".into());
+                query: query.clone(),
+                form: form.clone(),
+                multipart: multipart.clone(),
+            }).map_err(|_| "network error".to_string())
+        };
+        let expired = |r: &HttpResponse| r.status == 401
+            || matches!(r.body["errno"].as_i64(), Some(-6 | 111))
+            || r.body["error_code"].as_i64() == Some(111);
+        let mut r = send(&self.token)?;
+        if expired(&r) {
+            self.token = self.refresh.as_mut().ok_or("auth_expired")?()?;
+            r = send(&self.token)?;
+            if expired(&r) { return Err("auth_expired".into()); }
         }
         if (200..300).contains(&r.status) && r.body["errno"].as_i64() == Some(-9) {
             return Err("not_found".into());
@@ -308,7 +326,7 @@ fn config_file(v: &Value, dir: &str) -> bool {
         && v["path"].as_str().and_then(|p| p.strip_prefix(&format!("{dir}/cfg-"))).and_then(|p| p.strip_suffix(".sidexbackup")).is_some_and(super::v2::safe_id)
 }
 
-impl BaiduClient<ReqwestTransport> {
+impl BaiduClient<'_, ReqwestTransport> {
     pub fn download_config(&mut self, dir: &str, id: u64) -> Result<Vec<u8>, String> {
         use std::io::Read;
         let (link, size) = self.config_download_metadata(dir, id)?;
@@ -373,7 +391,7 @@ impl HttpTransport for ReqwestTransport {
         }
         let res = req.send().map_err(|_| "network error")?;
         let status = res.status().as_u16();
-        let body = res.json().map_err(|_| "invalid API response")?;
+        let body = if status == 401 { Value::Null } else { res.json().map_err(|_| "invalid API response")? };
         Ok(HttpResponse { status, body })
     }
 }

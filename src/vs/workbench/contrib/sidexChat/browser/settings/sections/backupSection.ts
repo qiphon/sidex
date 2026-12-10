@@ -57,7 +57,7 @@ export class BackupSection implements SettingsSection {
 				const state = backupControls(s);
 				for (const {button, type} of controls) { button.disabled = type === 'linked' ? s.linked !== true : !state[type]; }
 				key.disabled = name.disabled = !state.configure;
-				status.textContent = [s.linked ? `已连接：${s.accountLabel || '百度网盘'}` : '请先登录百度网盘', s.authConfigured === false ? '尚未配置百度应用和授权服务（SIDEX_BAIDU_APP_NAME / SIDEX_BAIDU_BACKUP_BROKER_URL）' : '', s.linked && !s.keyConfigured ? '请设置备份密码' : '', s.enabled ? '自动备份已开启' : '自动备份已关闭', s.lastSuccessMs ? `最近成功：${new Date(Number(s.lastSuccessMs)).toLocaleString()}` : '', s.errorCode].filter(Boolean).join(' · ');
+				status.textContent = [s.linked ? `已连接：${s.accountLabel || '百度网盘'}` : '请先登录百度网盘', s.authConfigured === false ? '此版本尚未配置百度网盘授权服务，请联系发行方。' : '', s.linked && !s.keyConfigured ? '请设置备份密码' : '', s.enabled ? '自动备份已开启' : '自动备份已关闭', s.lastSuccessMs ? `最近成功：${new Date(Number(s.lastSuccessMs)).toLocaleString()}` : '', s.errorCode].filter(Boolean).join(' · ');
 			}
 		};
 		const button = (label: string, action: () => Promise<void>, type?: typeof controls[number]['type']) => {
@@ -102,7 +102,7 @@ export class BackupSection implements SettingsSection {
 				if (cancelled || this.disposed) { return; }
 				await api.openAuth(id);
 				reopen.disabled = false; reopen.onclick = () => { if (id && !cancelled) { void api.openAuth(id).catch(() => { message.textContent = '无法打开登录页，请重试。'; }); } };
-				message.textContent = '等待百度授权完成…';
+				message.textContent = '等待百度授权，完成后将自动验证网盘访问权限…';
 				for (let i = 0; i < 120; i++) {
 					await new Promise<void>(resolve => setTimeout(resolve, 3000));
 					if (cancelled || this.disposed) { return; }

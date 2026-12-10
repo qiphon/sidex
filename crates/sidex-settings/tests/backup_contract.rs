@@ -133,3 +133,32 @@ fn scheduler_debounce_busy_retry_and_account_switch() {
     s.link("b".into());
     assert_eq!(s.decide(100000,true,Trigger::Auto),Decision::Disabled);
 }
+
+#[test]
+fn netdisk_connection_probes_listing_and_retries_only_rejected_tokens() {
+    for (status, body, retry) in [
+        (200, json!({"errno":111}), true), (200, json!({"errno":-6}), true),
+        (401, json!({}), true), (200, json!({"errno":2}), false),
+        (200, json!({"unexpected":"body"}), false),
+    ] {
+        let responses = [HttpResponse {status, body}, HttpResponse {status:200, body:json!({"errno":0,"list":[]})}];
+        let mock = Mock {requests: vec![], responses: responses.into_iter().collect()};
+        let mut client = BaiduClient::new(mock, "old".into()).with_refresh(|| Ok("new".into()));
+        assert_eq!(client.verify_connection().is_ok(), retry);
+        let calls = client.into_transport().requests;
+        assert_eq!(calls.len(), if retry {2} else {1});
+        assert_eq!(calls[0].query["dir"], "/apps");
+        assert_eq!(calls[0].query["method"], "list");
+        if retry { assert_eq!(calls[1].query["access_token"], "new"); }
+    }
+}
+
+#[test]
+fn netdisk_repeated_auth_rejection_stops_after_one_refresh() {
+    let mock = Mock { requests: vec![], responses: (0..2).map(|_| HttpResponse {
+        status:200, body:json!({"errno":111})
+    }).collect() };
+    let mut client = BaiduClient::new(mock, "old".into()).with_refresh(|| Ok("renewed".into()));
+    assert_eq!(client.verify_connection().unwrap_err(), "auth_expired");
+    assert_eq!(client.into_transport().requests.len(), 2);
+}

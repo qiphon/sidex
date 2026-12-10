@@ -44,3 +44,8 @@ test('restore preview sends selected categories and returns only a review summar
   await api.confirmRestore('restore-1');
   assert.deepEqual(calls[1], ['backup_confirm_restore', { restoreId: 'restore-1' }]);
 });
+
+test('login is unavailable when the installed build has no authorization service', () => {
+  assert.equal(backupControls({ linked: false, authConfigured: false }).login, false);
+  assert.equal(backupControls({ linked: false, authConfigured: true }).login, true);
+});

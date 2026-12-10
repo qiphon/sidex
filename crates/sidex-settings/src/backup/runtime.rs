@@ -128,13 +128,18 @@ impl BackupRuntime {
         atomic_json(&self.root.join("backup/state.json"), &state)
     }
     fn app_name() -> Result<String, String> {
-        let name = std::env::var("SIDEX_BAIDU_APP_NAME").map_err(|_| "未配置百度网盘应用名称")?;
+        Self::registered_app_name(std::env::var("SIDEX_BAIDU_APP_NAME").ok()
+            .or_else(|| option_env!("SIDEX_BAIDU_APP_NAME").map(str::to_owned)))
+    }
+    fn registered_app_name(configured: Option<String>) -> Result<String, String> {
+        let name = configured.unwrap_or_else(|| "sidex".to_owned());
         plan_upload(&name, "default", "check", b"x")?;
         Ok(name)
     }
     fn broker_url() -> Result<Url, String> {
         let base =
-            std::env::var("SIDEX_BAIDU_BACKUP_BROKER_URL").map_err(|_| "未配置百度网盘授权服务")?;
+            std::env::var("SIDEX_BAIDU_BACKUP_BROKER_URL").ok()
+            .or_else(|| option_env!("SIDEX_BAIDU_BACKUP_BROKER_URL").map(str::to_owned)).ok_or("未配置百度网盘授权服务")?;
         let url = Url::parse(&base).map_err(|_| "invalid OAuth service URL")?;
         if url.scheme() != "https"
             || !url.username().is_empty()
@@ -178,18 +183,27 @@ impl BackupRuntime {
     fn key(&self) -> Result<String, String> {
         self.vault.get("key")?.filter(|s| (8..=1024).contains(&s.len())).ok_or("请先设置备份密码".into())
     }
-    fn client(&self) -> Result<BaiduClient<ReqwestTransport>, String> {
-        let mut grant = self.grant()?;
-        if grant["expiresAtMs"].as_u64().unwrap_or(0) <= now().saturating_add(300_000) {
-            let r = Self::broker("refresh", json!({"refreshHandle":grant["refreshHandle"]}))?;
-            if r["account"] != grant["account"] { return Err("百度账号不匹配，请重新登录".into()); }
-            let auth = validate_grant(&r, now())?;
-            let handle = r["refreshHandle"].as_str().filter(|s|!s.is_empty()).ok_or("missing refresh handle")?;
-            grant = json!({"account":grant["account"],"accessToken":auth.access_token,"expiresAtMs":auth.expires_at_ms,"refreshHandle":handle});
-            self.vault.set("grant", &grant.to_string())?;
-        }
-        Ok(BaiduClient::new(ReqwestTransport::new()?, grant["accessToken"].as_str().ok_or("missing access token")?.into()))
+    fn refresh_access_token(&self, grant: &Value) -> Result<String, String> {
+        let response = Self::broker("refresh", json!({"refreshHandle":grant["refreshHandle"]}))?;
+        if response["account"] != grant["account"] { return Err("百度账号不匹配，请重新登录".into()); }
+        let auth = validate_grant(&response, now())?;
+        let handle = response["refreshHandle"].as_str().filter(|s| !s.is_empty()).ok_or("missing refresh handle")?;
+        self.vault.set("grant", &json!({"account":grant["account"], "accessToken":auth.access_token,
+            "expiresAtMs":auth.expires_at_ms, "refreshHandle":handle}).to_string())?;
+        Ok(auth.access_token)
     }
+
+    fn client(&self) -> Result<BaiduClient<'_, ReqwestTransport>, String> {
+        let grant = self.grant()?;
+        let token = if grant["expiresAtMs"].as_u64().unwrap_or(0) <= now().saturating_add(300_000) {
+            self.refresh_access_token(&grant)?
+        } else {
+            grant["accessToken"].as_str().ok_or("missing access token")?.to_owned()
+        };
+        Ok(BaiduClient::new(ReqwestTransport::new()?, token)
+            .with_refresh(|| self.refresh_access_token(&self.grant()?)))
+    }
+
     fn cloud_dir() -> Result<String, String> {
         Ok(format!("/apps/{}/SideX-backups/v2/config", Self::app_name()?))
     }
@@ -273,6 +287,7 @@ impl BackupRuntime {
         if uk != account {
             return Err("account binding mismatch".into());
         }
+        c.verify_connection()?;
         self.vault.set("grant",&json!({"account":account,"accessToken":a.access_token,"expiresAtMs":a.expires_at_ms,"refreshHandle":handle}).to_string())?;
         self.scheduler.link(account.clone());
         self.scheduler.enable(false, now())?;
@@ -416,5 +431,17 @@ impl BackupRuntime {
         self.save()?;
         self.vault.delete("grant")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod baidu_config_tests {
+    use super::*;
+
+    #[test]
+    fn registered_app_directory_defaults_to_sidex_and_preserves_overrides() {
+        assert_eq!(BackupRuntime::registered_app_name(None).unwrap(), "sidex");
+        assert_eq!(BackupRuntime::registered_app_name(Some("OldApp".into())).unwrap(), "OldApp");
+        assert!(BackupRuntime::registered_app_name(Some("../other".into())).is_err());
     }
 }

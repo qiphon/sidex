@@ -3,7 +3,7 @@ type Fields = Record<string, unknown>;
 export function backupControls(status: Fields) {
 	const linked = status.linked === true;
 	const ready = linked && status.cloudAvailable === true && status.keyConfigured === true;
-	return { login: !linked, configure: linked, upload: ready, history: ready };
+	return { login: !linked && status.authConfigured !== false, configure: linked, upload: ready, history: ready };
 }
 function pick(value: unknown, keys: readonly string[]): Fields {
 	const result: Fields = {};
