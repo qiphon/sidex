@@ -42,9 +42,6 @@ export class BackupSection implements SettingsSection {
 			row.appendChild(input);
 			parent.appendChild(row);
 		}
-		const callback = document.createElement('p');
-		callback.textContent = '在百度网盘开放平台为 sidex 登记回调地址 http://127.0.0.1:8787/oauth/callback。请在这台电脑的浏览器中授权，并允许访问 /apps/sidex。';
-		account.appendChild(callback);
 		const appKey = document.createElement('input');
 		const secretKey = document.createElement('input');
 		for (const input of [appKey, secretKey]) {
@@ -100,7 +97,7 @@ export class BackupSection implements SettingsSection {
 			const dialog = document.createElement('dialog');
 			dialog.style.cssText = 'max-width:460px;padding:24px;border:1px solid var(--vscode-widget-border);background:var(--vscode-editor-background);color:var(--vscode-editor-foreground)';
 			const heading = document.createElement('h2'); heading.textContent = '登录百度网盘';
-			const instructions = document.createElement('p'); instructions.textContent = '请在百度官方网页登录，并确认授予 SideX 网盘访问权限。授权完成后，返回此窗口继续设置备份。';
+			const instructions = document.createElement('p'); instructions.textContent = '请在这台电脑的浏览器中登录百度网盘，授权访问 /apps/sidex，然后返回 SideX。';
 			const message = document.createElement('p'); message.setAttribute('role', 'status'); message.textContent = '正在准备授权…';
 			const reopen = document.createElement('button'); reopen.textContent = '重新打开百度登录页'; reopen.disabled = true;
 			const cancel = document.createElement('button'); cancel.textContent = '取消登录';

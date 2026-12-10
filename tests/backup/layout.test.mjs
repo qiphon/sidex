@@ -6,3 +6,9 @@ test('backup controls have labelled groups and visible input labels', () => {
   expect(view).toContain("createElement('legend')");
   expect(view).toContain("createElement('label')");
 });
+
+test('Baidu account setup asks only for the two application keys', () => {
+  const labels = [...view.matchAll(/field\('([^']+)',\s*\w+,\s*account\)/g)].map(match => match[1]);
+  expect(labels).toEqual(['AppKey', 'SecretKey']);
+  expect(view).not.toMatch(/登记回调地址|127\.0\.0\.1:8787/);
+});

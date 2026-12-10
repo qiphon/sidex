@@ -24,9 +24,10 @@
 
 ## 本机授权设置
 
-1. 在[百度网盘开放平台](https://pan.baidu.com/union)为应用 `sidex` 登记精确回调地址 `http://127.0.0.1:8787/oauth/callback`。
-2. 打开 SideX 的「百度云备份」，输入该应用的 AppKey 和 SecretKey，点击「保存应用凭据」。
-3. 点击「登录百度网盘」，在同一台电脑的系统浏览器中授权访问 `/apps/sidex`。回到 SideX 后设置独立的备份密码。
+1. 打开 SideX 的「百度云备份」，输入该应用的 AppKey 和 SecretKey，点击「保存应用凭据」。
+2. 点击「登录百度网盘」，在同一台电脑的系统浏览器中授权访问 `/apps/sidex`。回到 SideX 后设置独立的备份密码。
+
+**应用维护者的一次性配置**　在[百度网盘开放平台](https://pan.baidu.com/union)为对应的 AppKey 登记 `http://127.0.0.1:8787/oauth/callback`。SideX 内置该地址，同一应用的所有安装共用这项登记。
 
 桌面端直接向百度换取令牌，核对账号和目录读取权限后保存连接。AppKey、SecretKey 和令牌使用 macOS 钥匙串、Windows 凭据管理器或 Linux Secret Service 保存。凭据库不可用时保存失败，不会写入普通配置、备份或明文文件。
 

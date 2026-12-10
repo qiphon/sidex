@@ -26,7 +26,7 @@ SideX 是一个跨平台桌面代码编辑器。它将来自 Void 和 VS Code �
 | 项目开发 | 资源管理器、文件监控、文本搜索和集成终端。终端通过原生 PTY 运行 shell。源代码管理面板提供差异、暂存、提交和分支操作。 |
 | 扩展 | 可从 Open VSX 搜索、安装扩展。桌面端包含基于 Bun 的 JavaScript 扩展宿主和 Rust/WASM 语言扩展。第三方扩展的可用能力取决于宿主已实现的 API。[API 覆盖情况](EXTENSION_API_COVERAGE.md) · [市场故障排查](docs/MARKETPLACE_TROUBLESHOOTING.md) |
 | AI 对话与自检 | 在 **SideX Settings → Models** 配置模型。桌面端启动监听本机回环地址的 Go 服务，由它连接模型提供方、读取或编辑文件及执行命令。模型可使用 API 密钥、本地端点或支持的 CLI 登录。**AI 自检** 可检查服务连接、扩展宿主和启动状态，并导出诊断报告。[服务入口](sidexai/sidex-server/) |
-| 配置备份 | 左下角齿轮 → **百度云备份**。登录百度网盘并设置独立备份密码后，可备份显示名、受支持的用户设置、快捷键和代码片段，也可预览后恢复。插件文件和工作区源码不在当前云备份范围内。在设置中输入个人应用的 AppKey 和 SecretKey，登记本机回调即可，无需部署公网服务。[部署与恢复说明](docs/BAIDU_NETDISK_BACKUP_DESIGN.md) |
+| 配置备份 | 左下角齿轮 → **百度云备份**。登录百度网盘并设置独立备份密码后，可备份显示名、受支持的用户设置、快捷键和代码片段，也可预览后恢复。插件文件和工作区源码不在当前云备份范围内。在设置中保存应用的 AppKey 和 SecretKey，然后点击「登录百度网盘」。SideX 会自动使用固定的本机回调地址。[部署与恢复说明](docs/BAIDU_NETDISK_BACKUP_DESIGN.md) |
 
 ## 从源码运行
 
