@@ -36,3 +36,41 @@ fn runtime_opt_in_and_vault_only_key() {
     assert!(!state.to_string().contains("test-password"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn personal_app_uses_only_the_vault_and_a_state_bound_local_callback() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let root = std::env::temp_dir().join(format!("sidex-personal-{}", rand::random::<u128>()));
+    let vault = MemoryVault::default();
+    let mut runtime = BackupRuntime::new(root.clone(), Box::new(vault.clone()));
+    assert!(runtime.begin_auth().is_err());
+    runtime.configure_app("test-app-key", "test-private-key").unwrap();
+    let status = runtime.status();
+    assert_eq!(status["authConfigured"], true);
+    assert!(!status.to_string().contains("test-"));
+    assert!(vault.get("oauth-app").unwrap().unwrap().contains("test-private-key"));
+    let attempt = runtime.begin_auth().unwrap();
+    let id = attempt["attemptId"].as_str().unwrap();
+    let url = url::Url::parse(&runtime.auth_url(id).unwrap()).unwrap();
+    assert_eq!(url.host_str(), Some("pan.baidu.com"));
+    assert!(!url.as_str().contains("test-private-key"));
+    let params: std::collections::HashMap<_,_> = url.query_pairs().collect();
+    assert_eq!(params["redirect_uri"], "http://127.0.0.1:8787/oauth/callback");
+    assert_eq!(params["client_id"], "test-app-key");
+    let callback = |state: &str| {
+        let mut stream = TcpStream::connect("127.0.0.1:8787").unwrap();
+        write!(stream, "GET /oauth/callback?state={state}&error=access_denied HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n").unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    };
+    assert!(callback("unknown").contains("400"));
+    assert_eq!(runtime.poll_auth(id).unwrap()["state"], "pending");
+    assert!(callback(&params["state"]).contains("200"));
+    assert!(runtime.poll_auth(id).is_err());
+    assert!(runtime.auth_url(id).is_err());
+    for key in ["test-private-key", "test-app-key"] {
+        assert!(!std::fs::read_to_string(root.join("backup/state.json")).unwrap_or_default().contains(key));
+    }
+}

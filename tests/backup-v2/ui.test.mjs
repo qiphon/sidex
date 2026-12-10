@@ -49,3 +49,11 @@ test('login is unavailable when the installed build has no authorization service
   assert.equal(backupControls({ linked: false, authConfigured: false }).login, false);
   assert.equal(backupControls({ linked: false, authConfigured: true }).login, true);
 });
+
+test('application credentials go to a write-only native command', async () => {
+  const calls = [];
+  const api = new BackupPlatformClient(async (cmd,args) => { calls.push([cmd,args]); return {secretKey:'hidden'}; });
+  assert.equal(await api.configureApp('app','secret'), undefined);
+  assert.deepEqual(calls, [['backup_configure_app',{appKey:'app',secretKey:'secret'}]]);
+  assert.deepEqual(await api.status(), {});
+});

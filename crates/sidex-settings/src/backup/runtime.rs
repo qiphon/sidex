@@ -6,13 +6,13 @@ use super::{
     v2_archive::{pack_config_backup, prepare_config_archive, restore_archive, confirm_archive, CONFIG_CATEGORIES},
 };
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use super::loopback::{Attempt, REDIRECT};
 use std::{
     collections::BTreeMap,
     io::Read,
     path::{Path, PathBuf},
 };
-use url::Url;
+use serde::{Deserialize, Serialize};
 
 pub trait Vault: Send {
     fn get(&self, key: &str) -> Result<Option<String>, String>;
@@ -25,7 +25,7 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
-fn random_id() -> String {
+pub(super) fn random_id() -> String {
     format!("{:032x}", rand::random::<u128>())
 }
 fn atomic_json(path: &Path, value: &Value) -> Result<(), String> {
@@ -69,11 +69,10 @@ pub(crate) fn read_json(path: &Path) -> Result<Value, String> {
     let text = std::str::from_utf8(&bytes).map_err(|_| "invalid settings encoding")?;
     crate::parse_jsonc(text).map_err(|_| "invalid settings JSON".into())
 }
-struct Attempt {
-    id: String,
-    verifier: String,
-    url: String,
-    expires: u64,
+#[derive(Serialize, Deserialize, PartialEq)]
+struct AppCredentials {
+    app_key: String,
+    secret_key: String,
 }
 struct RestorePending { id: String, archive: PathBuf, account: String }
 impl Drop for RestorePending {
@@ -136,46 +135,31 @@ impl BackupRuntime {
         plan_upload(&name, "default", "check", b"x")?;
         Ok(name)
     }
-    fn broker_url() -> Result<Url, String> {
-        let base =
-            std::env::var("SIDEX_BAIDU_BACKUP_BROKER_URL").ok()
-            .or_else(|| option_env!("SIDEX_BAIDU_BACKUP_BROKER_URL").map(str::to_owned)).ok_or("未配置百度网盘授权服务")?;
-        let url = Url::parse(&base).map_err(|_| "invalid OAuth service URL")?;
-        if url.scheme() != "https"
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err("invalid OAuth service URL".into());
-        }
-        Ok(url)
+    fn credentials(&self) -> Result<AppCredentials, String> {
+        let raw = self.vault.get("oauth-app")?.ok_or("请先保存百度应用凭据")?;
+        serde_json::from_str(&raw).map_err(|_| "请重新保存百度应用凭据".into())
     }
-    fn broker(operation: &str, body: Value) -> Result<Value, String> {
-        let mut url = Self::broker_url()?;
-        let path = format!(
-            "{}/v1/backup/oauth/{operation}",
-            url.path().trim_end_matches('/')
-        );
-        url.set_path(&path);
-        let transport = ReqwestTransport::new()?;
-        let r = transport
-            .0
-            .post(url)
-            .json(&body)
-            .send()
-            .map_err(|_| "OAuth service unavailable")?;
-        if !r.status().is_success() {
-            return Err("OAuth service rejected request".into());
-        }
-        r.json()
-            .map_err(|_| "invalid OAuth service response".into())
+
+    pub fn configure_app(&mut self, app_key: &str, secret_key: &str) -> Result<(), String> {
+        let valid = |s: &str| !s.is_empty() && s.len() <= 512 && s.bytes().all(|b| b.is_ascii_graphic());
+        let (app_key, secret_key) = (app_key.trim(), secret_key.trim());
+        if !valid(app_key) || !valid(secret_key) { return Err("请输入有效的 AppKey 和 SecretKey".into()); }
+        let creds = AppCredentials { app_key: app_key.into(), secret_key: secret_key.into() };
+        let raw = serde_json::to_string(&creds).map_err(|_| "无法保存百度应用凭据")?;
+        if self.vault.get("oauth-app")?.as_deref() == Some(&raw) { return Ok(()); }
+        self.disconnect()?;
+        self.vault.set("oauth-app", &raw)
+    }
+
+    pub fn forget_app(&mut self) -> Result<(), String> {
+        self.disconnect()?;
+        self.vault.delete("oauth-app")
     }
     fn grant(&self) -> Result<Value, String> {
         let account = self.account.as_deref().ok_or("请先登录百度网盘")?;
         let raw = self.vault.get("grant")?.ok_or("请先登录百度网盘")?;
         let grant: Value = serde_json::from_str(&raw).map_err(|_| "请重新登录百度网盘")?;
-        if grant["account"].as_str()!=Some(account) || !grant["accessToken"].as_str().is_some_and(|s| !s.is_empty()) || !grant["refreshHandle"].as_str().is_some_and(|s| !s.is_empty()) || grant["expiresAtMs"].as_u64().is_none() {
+        if grant["account"].as_str()!=Some(account) || !grant["accessToken"].as_str().is_some_and(|s| !s.is_empty()) || grant["mode"] != "loopback" || grant["expiresAtMs"].as_u64().is_none() {
             return Err("请重新登录百度网盘".into());
         }
         Ok(grant)
@@ -184,12 +168,18 @@ impl BackupRuntime {
         self.vault.get("key")?.filter(|s| (8..=1024).contains(&s.len())).ok_or("请先设置备份密码".into())
     }
     fn refresh_access_token(&self, grant: &Value) -> Result<String, String> {
-        let response = Self::broker("refresh", json!({"refreshHandle":grant["refreshHandle"]}))?;
-        if response["account"] != grant["account"] { return Err("百度账号不匹配，请重新登录".into()); }
-        let auth = validate_grant(&response, now())?;
-        let handle = response["refreshHandle"].as_str().filter(|s| !s.is_empty()).ok_or("missing refresh handle")?;
-        self.vault.set("grant", &json!({"account":grant["account"], "accessToken":auth.access_token,
-            "expiresAtMs":auth.expires_at_ms, "refreshHandle":handle}).to_string())?;
+        let creds = self.credentials()?;
+        let refresh = grant["refreshToken"].as_str().filter(|s| !s.is_empty()).ok_or("授权已过期，请重新登录百度网盘")?;
+        let response = ReqwestTransport::new()?.0.post("https://openapi.baidu.com/oauth/2.0/token")
+            .form(&[("grant_type", "refresh_token"), ("refresh_token", refresh),
+                ("client_id", &creds.app_key), ("client_secret", &creds.secret_key)])
+            .send().map_err(|_| "百度令牌刷新网络错误")?.error_for_status()
+            .map_err(|_| "无法续期，请重新登录百度网盘")?.json::<Value>().map_err(|_| "百度响应无效")?;
+        let auth = Self::local_token(&response)?;
+        let account = Self::verify_account(&auth.access_token)?;
+        if Some(account.as_str()) != grant["account"].as_str() { return Err("百度账号不匹配，请重新登录".into()); }
+        self.vault.set("grant", &json!({"account":account, "accessToken":auth.access_token,
+            "mode":"loopback","expiresAtMs":auth.expires_at_ms,"refreshToken":response["refresh_token"].as_str().unwrap_or(refresh)}).to_string())?;
         Ok(auth.access_token)
     }
 
@@ -215,103 +205,89 @@ impl BackupRuntime {
     }
     pub fn status(&self) -> Value {
         let linked = self.grant().is_ok();
-        let configured = Self::app_name().is_ok() && Self::broker_url().is_ok();
+        let configured = Self::app_name().is_ok() && self.credentials().is_ok();
         let label = if linked { self.account.as_ref().map(|s| format!("百度网盘 · {}", s.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>())) } else { None };
         json!({"linked":linked,"accountLabel":label,"enabled":linked && self.scheduler.enabled(),"state":if linked {"idle"}else{"login_required"},"cloudAvailable":configured,"authConfigured":configured,"keyConfigured":self.key().is_ok(),"schemaVersion":2,"lastSuccessMs":if linked {self.scheduler.last_success_ms()}else{None},"errorCode":self.error})
     }
     pub fn begin_auth(&mut self) -> Result<Value, String> {
         Self::app_name()?;
-        let verifier = format!("{}{}", random_id(), random_id());
-        let challenge = format!("{:x}", Sha256::digest(verifier.as_bytes()));
-        let r = Self::broker("start", json!({"challenge":challenge}))?;
-        let id = r["attemptId"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .ok_or("invalid OAuth attempt")?
-            .to_owned();
-        let url = r["authorizationUrl"]
-            .as_str()
-            .ok_or("missing authorization URL")?;
-        let u = Url::parse(url).map_err(|_| "invalid authorization URL")?;
-        if u.scheme() != "https"
-            || u.host_str() != Some("openapi.baidu.com")
-            || u.path() != "/oauth/2.0/authorize"
-            || !u.username().is_empty()
-            || u.password().is_some()
-            || u.port_or_known_default() != Some(443)
-        {
-            return Err("untrusted authorization URL".into());
-        }
-        self.attempt = Some(Attempt {
-            id: id.clone(),
-            verifier,
-            url: url.into(),
-            expires: now() + 360_000,
-        });
-        Ok(json!({"attemptId":id,"authorizationUrl":url}))
+        let creds = self.credentials()?;
+        self.attempt = None;
+        let attempt = Attempt::start(&creds.app_key)?;
+        let id = attempt.id.clone();
+        self.attempt = Some(attempt);
+        Ok(json!({"attemptId":id}))
     }
     pub fn auth_url(&self, id: &str) -> Result<String, String> {
-        self.attempt
-            .as_ref()
-            .filter(|a| a.id == id && now() < a.expires)
-            .map(|a| a.url.clone())
-            .ok_or("OAuth attempt expired".into())
+        self.attempt.as_ref().filter(|a| a.id == id && std::time::Instant::now() < a.deadline)
+            .map(|a| a.url.to_string()).ok_or("授权会话已过期".into())
     }
-    pub fn cancel_auth(&mut self, id: &str) { if self.attempt.as_ref().is_some_and(|a|a.id==id) { self.attempt=None; } }
-    fn accept_grant(&mut self, r: &Value) -> Result<(), String> {
-        let a = validate_grant(r, now())?;
-        let account = r["account"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .ok_or("missing account binding")?
-            .to_owned();
-        let handle = r["refreshHandle"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or("missing refresh handle")?;
-        // Confirm the account from Baidu, not from a renderer-supplied label.
-        let mut c = BaiduClient::new(ReqwestTransport::new()?, a.access_token.clone());
-        let info = c.request(
-            "GET",
-            "https://pan.baidu.com/rest/2.0/xpan/nas",
-            "uinfo",
-            BTreeMap::new(),
-            BTreeMap::new(),
-            None,
-        )?;
-        let uk = info["uk"]
-            .as_u64()
-            .map(|id| id.to_string())
-            .or_else(|| info["uk"].as_str().map(str::to_owned))
-            .ok_or("missing Baidu account id")?;
-        if uk != account {
-            return Err("account binding mismatch".into());
+    pub fn cancel_auth(&mut self, id: &str) {
+        if self.attempt.as_ref().is_some_and(|a| a.id == id) { self.attempt = None; }
+    }
+
+    fn verify_account(token: &str) -> Result<String, String> {
+        let mut c = BaiduClient::new(ReqwestTransport::new()?, token.to_owned());
+        let info = c.request("GET", "https://pan.baidu.com/rest/2.0/xpan/nas", "uinfo",
+            BTreeMap::new(), BTreeMap::new(), None)?;
+        let account = info["uk"].as_u64().map(|id| id.to_string())
+            .or_else(|| info["uk"].as_str().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).map(str::to_owned))
+            .ok_or("无法验证百度账号")?;
+        c.verify_directory(&format!("/apps/{}", Self::app_name()?))?;
+        Ok(account)
+    }
+
+    fn exchange_data<'a>(reply: &'a Value, state: &str) -> Result<&'a Value, String> {
+        if reply["errno"].as_i64() != Some(0) {
+            return Err("百度授权失败，请核对应用凭据和回调地址".into());
         }
-        c.verify_connection()?;
-        self.vault.set("grant",&json!({"account":account,"accessToken":a.access_token,"expiresAtMs":a.expires_at_ms,"refreshHandle":handle}).to_string())?;
+        let data = &reply["data"];
+        if let Some(raw) = data["redirect_uri"].as_str().filter(|s| !s.is_empty()) {
+            let mut url = url::Url::parse(raw).map_err(|_| "百度返回的回调地址无效")?;
+            let matches = url.query_pairs().filter(|(k, _)| k == "state").map(|(_, v)| v)
+                .eq(std::iter::once(std::borrow::Cow::Borrowed(state)));
+            url.set_query(None);
+            if url.as_str() != REDIRECT || !matches { return Err("百度授权会话不匹配".into()); }
+        }
+        Ok(data)
+    }
+
+    fn local_token(response: &Value) -> Result<super::baidu::AuthState, String> {
+        let mut token = response.clone();
+        let scope = response["scope"].as_str().unwrap_or_default();
+        let scopes: Vec<_> = scope.split(|c: char| c == ',' || c.is_whitespace()).collect();
+        if scopes.contains(&"nd_open_read") && scopes.contains(&"nd_open_write") {
+            token["scope"] = json!("basic,netdisk");
+        }
+        validate_grant(&token, now())
+    }
+
+    pub fn poll_auth(&mut self, id: &str) -> Result<Value, String> {
+        let attempt = self.attempt.as_ref().filter(|a| a.id == id).ok_or("无效的授权会话")?;
+        let code = match attempt.poll() {
+            Ok(None) => return Ok(json!({"linked":false,"state":"pending"})),
+            Ok(Some(code)) => code,
+            Err(e) => { self.attempt = None; return Err(e); }
+        };
+        let state = attempt.state.clone();
+        self.attempt = None;
+        let creds = self.credentials()?;
+        let reply = ReqwestTransport::new()?.0.get("https://pan.baidu.com/xpan/oauth/get")
+            .query(&[("method","token"), ("client_id",&creds.app_key), ("client_secret",&creds.secret_key),
+                ("redirect_uri", REDIRECT), ("state",&state), ("code",&code)])
+            .send().map_err(|_| "连接百度失败")?.error_for_status().map_err(|_| "百度拒绝授权请求")?
+            .json::<Value>().map_err(|_| "百度响应无效")?;
+        let data = Self::exchange_data(&reply, &state)?;
+        let auth = Self::local_token(data)?;
+        let account = Self::verify_account(&auth.access_token)?;
+        self.vault.set("grant", &json!({"mode":"loopback","account":account,"accessToken":auth.access_token,
+            "expiresAtMs":auth.expires_at_ms,"refreshToken":data["refresh_token"].as_str()}).to_string())?;
         self.scheduler.link(account.clone());
         self.scheduler.enable(false, now())?;
         self.account = Some(account);
         self.restore = None;
         self.error = None;
-        self.save()
-    }
-    pub fn poll_auth(&mut self, id: &str) -> Result<Value, String> {
-        let a = self
-            .attempt
-            .as_ref()
-            .filter(|a| a.id == id && now() < a.expires)
-            .ok_or("OAuth attempt expired")?;
-        let r = Self::broker("poll", json!({"attemptId":a.id,"verifier":a.verifier}))?;
-        if r["state"] == "pending" {
-            return Ok(json!({"linked":false,"state":"pending"}));
-        }
-        if r["state"] != "authorized" {
-            self.attempt = None;
-            return Err("OAuth authorization failed".into());
-        }
-        self.accept_grant(&r)?;
-        self.attempt = None;
+        self.save()?;
         Ok(json!({"linked":true,"state":"idle","accountLabel":"百度网盘"}))
     }
     pub fn configure_key(&mut self, pass: &str) -> Result<(), String> {
@@ -325,7 +301,7 @@ impl BackupRuntime {
     }
     pub fn enable(&mut self, enabled: bool) -> Result<(), String> {
         if enabled {
-            self.grant()?; self.key()?; Self::app_name()?; Self::broker_url()?;
+            self.grant()?; self.key()?; Self::app_name()?; self.credentials()?;
             self.scheduler.link(self.account.clone().ok_or("请先登录百度网盘")?);
         }
         self.scheduler.enable(enabled, now())?;
@@ -359,7 +335,7 @@ impl BackupRuntime {
         if !manual && !self.scheduler.enabled() { return Ok(json!({"state":"disabled"})); }
         self.grant()?;
         let pass = self.key()?;
-        Self::app_name()?; Self::broker_url()?;
+        Self::app_name()?; self.credentials()?;
         self.scheduler.link(self.account.clone().ok_or("请先登录百度网盘")?);
         let state = self.capture_state()?;
         if state["categories"].as_array().is_none_or(|a|a.iter().any(|v|!v.as_str().is_some_and(|s| CONFIG_CATEGORIES.contains(&s)))) { return Err("当前仅支持用户配置备份，请检查备份分类".into()); }
@@ -428,8 +404,8 @@ impl BackupRuntime {
         self.attempt = None;
         self.restore = None;
         self.error = None;
-        self.save()?;
         self.vault.delete("grant")?;
+        self.save()?;
         Ok(())
     }
 }
@@ -437,6 +413,19 @@ impl BackupRuntime {
 #[cfg(test)]
 mod baidu_config_tests {
     use super::*;
+
+    #[test]
+    fn exchange_validates_the_returned_callback_and_granted_scope() {
+        let mut reply = json!({"errno":0, "data":{"access_token":"token","expires_in":3600,
+            "scope":"nd_open_read,nd_open_write", "redirect_uri":format!("{REDIRECT}?state=test")}});
+        let data = BackupRuntime::exchange_data(&reply, "test").unwrap();
+        assert!(BackupRuntime::local_token(data).is_ok());
+        assert!(BackupRuntime::exchange_data(&reply, "other").is_err());
+        reply["data"]["redirect_uri"] = json!("https://example.com/oauth/callback?state=test");
+        assert!(BackupRuntime::exchange_data(&reply, "test").is_err());
+        reply["errno"] = json!(1);
+        assert!(BackupRuntime::exchange_data(&reply, "test").is_err());
+    }
 
     #[test]
     fn registered_app_directory_defaults_to_sidex_and_preserves_overrides() {

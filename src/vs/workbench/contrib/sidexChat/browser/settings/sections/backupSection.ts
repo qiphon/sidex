@@ -34,14 +34,24 @@ export class BackupSection implements SettingsSection {
 		account.parentElement!.insertBefore(status, account);
 		const settings = group('备份设置');
 		const cloud = group('云端备份');
-		function field(label: string, input: HTMLInputElement) {
+		function field(label: string, input: HTMLInputElement, parent = settings) {
 			const row = document.createElement('label');
 			row.style.cssText = 'display:grid;gap:4px;width:100%;max-width:32rem';
 			row.textContent = label;
 			input.style.cssText = 'min-width:0;padding:6px 8px;color:var(--vscode-input-foreground);background:var(--vscode-input-background);border:1px solid var(--vscode-input-border,var(--vscode-panel-border))';
 			row.appendChild(input);
-			settings.appendChild(row);
+			parent.appendChild(row);
 		}
+		const callback = document.createElement('p');
+		callback.textContent = '在百度网盘开放平台为 sidex 登记回调地址 http://127.0.0.1:8787/oauth/callback。请在这台电脑的浏览器中授权，并允许访问 /apps/sidex。';
+		account.appendChild(callback);
+		const appKey = document.createElement('input');
+		const secretKey = document.createElement('input');
+		for (const input of [appKey, secretKey]) {
+			input.type = 'password'; input.autocomplete = 'new-password'; input.maxLength = 512; input.spellcheck = false;
+		}
+		field('AppKey', appKey, account);
+		field('SecretKey', secretKey, account);
 		const key = document.createElement('input');
 		key.type = 'password'; key.autocomplete = 'new-password'; key.placeholder = '备份密码（至少 8 字节）';
 		field('备份加密密码', key);
@@ -57,7 +67,7 @@ export class BackupSection implements SettingsSection {
 				const state = backupControls(s);
 				for (const {button, type} of controls) { button.disabled = type === 'linked' ? s.linked !== true : !state[type]; }
 				key.disabled = name.disabled = !state.configure;
-				status.textContent = [s.linked ? `已连接：${s.accountLabel || '百度网盘'}` : '请先登录百度网盘', s.authConfigured === false ? '此版本尚未配置百度网盘授权服务，请联系发行方。' : '', s.linked && !s.keyConfigured ? '请设置备份密码' : '', s.enabled ? '自动备份已开启' : '自动备份已关闭', s.lastSuccessMs ? `最近成功：${new Date(Number(s.lastSuccessMs)).toLocaleString()}` : '', s.errorCode].filter(Boolean).join(' · ');
+				status.textContent = [s.linked ? `已连接：${s.accountLabel || '百度网盘'}` : '请先登录百度网盘', s.authConfigured === false ? '请先填写并保存本机应用凭据。' : '本机应用凭据已保存', s.linked && !s.keyConfigured ? '请设置备份密码' : '', s.enabled ? '自动备份已开启' : '自动备份已关闭', s.lastSuccessMs ? `最近成功：${new Date(Number(s.lastSuccessMs)).toLocaleString()}` : '', s.errorCode].filter(Boolean).join(' · ');
 			}
 		};
 		const button = (label: string, action: () => Promise<void>, type?: typeof controls[number]['type']) => {
@@ -75,6 +85,17 @@ export class BackupSection implements SettingsSection {
 			const parent = type === 'configure' ? settings : type === 'login' || !type || label === '退出登录' ? account : cloud;
 			parent.appendChild(b);
 		};
+		button('保存应用凭据', async () => {
+			const app = appKey.value.trim(), secret = secretKey.value.trim();
+			if (!app || !secret) { throw new Error('请完整填写 AppKey 和 SecretKey。'); }
+			try { await api.configureApp(app, secret); }
+			finally { appKey.value = ''; secretKey.value = ''; }
+		});
+		button('清除本机应用凭据', async () => {
+			if (window.confirm('清除本机 AppKey、SecretKey 和登录令牌，并停止自动备份？')) {
+				await api.forgetApp(); appKey.value = ''; secretKey.value = ''; list.replaceChildren(); cursor = undefined;
+			}
+		});
 		button('登录百度网盘', async () => {
 			const dialog = document.createElement('dialog');
 			dialog.style.cssText = 'max-width:460px;padding:24px;border:1px solid var(--vscode-widget-border);background:var(--vscode-editor-background);color:var(--vscode-editor-foreground)';

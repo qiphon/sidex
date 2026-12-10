@@ -76,6 +76,14 @@ pub async fn backup_coverage(app: AppHandle) -> Result<Value, String> {
     call(app, |r| r.coverage()).await
 }
 #[tauri::command]
+pub async fn backup_configure_app(app: AppHandle, app_key: String, secret_key: String) -> Result<(), String> {
+    call(app, move |r| r.configure_app(&app_key, &secret_key)).await
+}
+#[tauri::command]
+pub async fn backup_forget_app(app: AppHandle) -> Result<(), String> {
+    call(app, |r| r.forget_app()).await
+}
+#[tauri::command]
 pub async fn backup_begin_auth(app: AppHandle) -> Result<Value, String> {
     call(app, |r| r.begin_auth()).await
 }

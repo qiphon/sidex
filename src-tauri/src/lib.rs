@@ -871,6 +871,8 @@ pub fn run() {
             commands::settings_get,
             commands::backup::backup_status,
             commands::backup::backup_coverage,
+            commands::backup::backup_configure_app,
+            commands::backup::backup_forget_app,
             commands::backup::backup_begin_auth,
             commands::backup::backup_open_auth,
             commands::backup::backup_poll_auth,

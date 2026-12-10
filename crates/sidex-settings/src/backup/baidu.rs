@@ -175,7 +175,11 @@ impl<'a, T: HttpTransport> BaiduClient<'a, T> {
     }
 
     pub fn verify_connection(&mut self) -> Result<(), String> {
-        let query = BTreeMap::from([("dir".into(), "/apps".into()), ("limit".into(), "1".into())]);
+        self.verify_directory("/apps")
+    }
+
+    pub fn verify_directory(&mut self, directory: &str) -> Result<(), String> {
+        let query = BTreeMap::from([("dir".into(), directory.into()), ("limit".into(), "1".into())]);
         let response = self.request("GET", FILE, "list", query, BTreeMap::new(), None)?;
         response["list"].as_array().ok_or("invalid Baidu directory listing")?;
         Ok(())
