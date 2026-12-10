@@ -3,7 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { isFirefox } from '../../../../base/browser/browser.js';
+import { WebKitTerminalInput } from './webKitTerminalInput.js';
+import { isFirefox, isSafari, isWebkitWebView } from '../../../../base/browser/browser.js';
 import { BrowserFeatures } from '../../../../base/browser/canIUse.js';
 import { DataTransfers } from '../../../../base/browser/dnd.js';
 import * as dom from '../../../../base/browser/dom.js';
@@ -1405,6 +1406,21 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 
 		this._setAriaLabel(xterm.raw, this._instanceId, this._title);
 
+		if (isMacintosh && (isSafari || isWebkitWebView)) {
+			const input = new WebKitTerminalInput();
+			const textarea = xterm.raw.textarea;
+			// Capture on the parent before xterm handles keydown on the textarea.
+			this._register(dom.addDisposableListener(xterm.raw.element, 'keydown', () => input.keyDown(), true));
+			this._register(xterm.raw.onKey(() => input.keyHandled()));
+			for (const type of ['keyup', 'blur', 'compositionstart', 'compositionend']) {
+				this._register(dom.addDisposableListener(textarea, type, () => input.reset()));
+			}
+			this._register(dom.addDisposableListener(textarea, 'beforeinput', (event: InputEvent) => {
+				if (!this._isExiting && !xterm.raw.options.disableStdin && !xterm.raw.options.screenReaderMode) {
+					input.beforeInput(event, text => xterm.raw.input(text, true));
+				}
+			}));
+		}
 		xterm.raw.attachCustomKeyEventHandler((event: KeyboardEvent): boolean => {
 			// Disable all input if the terminal is exiting
 			if (this._isExiting) {
