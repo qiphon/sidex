@@ -3173,82 +3173,37 @@ function createVscodeShim() {
     registerTunnelProvider: (tunnelProvider, features) => noopDisposable,
   };
 
+  function showExtensionMessage(severity, message, args) {
+    log(`[${severity}] ${message}`);
+    host.emit('event', { type: 'showMessage', severity, message });
+
+    const first = args[0];
+    const options = first && typeof first === 'object' && typeof first.title !== 'string' ? args.shift() : {};
+    const items = args.filter(item => typeof item === 'string' || typeof item?.title === 'string');
+    const modal = options.modal === true;
+    if (!modal && items.length === 0) {
+      return Promise.resolve(undefined);
+    }
+    return new Promise(resolve => {
+      const id = ++host._reqId;
+      host._pendingRequests.set(id, index => resolve(items[index]));
+      host.emit('event', {
+        type: 'showMessageRequest',
+        id,
+        severity,
+        message,
+        modal,
+        detail: options.detail,
+        items: items.map(item => typeof item === 'string' ? item : item.title),
+        closeIndex: items.findIndex(item => item?.isCloseAffordance === true),
+      });
+    });
+  }
+
   const window = {
-    showInformationMessage(msg, ...rest) {
-      log(`[info] ${msg}`);
-      host.emit('event', { type: 'showMessage', severity: 'info', message: msg });
-      const items = rest.filter((r) => typeof r === 'string' || (typeof r === 'object' && r !== null));
-      if (items.length) {
-        return new Promise((resolve) => {
-          const reqId = ++host._reqId;
-          host._pendingRequests.set(reqId, resolve);
-          host.emit('event', {
-            type: 'showMessageRequest',
-            id: reqId,
-            severity: 'info',
-            message: msg,
-            items: items.map((i) => (typeof i === 'string' ? i : i.title)),
-          });
-          setTimeout(() => {
-            if (host._pendingRequests.has(reqId)) {
-              host._pendingRequests.delete(reqId);
-              resolve(undefined);
-            }
-          }, 30000);
-        });
-      }
-      return Promise.resolve(undefined);
-    },
-    showWarningMessage(msg, ...rest) {
-      log(`[warn] ${msg}`);
-      host.emit('event', { type: 'showMessage', severity: 'warning', message: msg });
-      const items = rest.filter((r) => typeof r === 'string' || (typeof r === 'object' && r !== null));
-      if (items.length) {
-        return new Promise((resolve) => {
-          const reqId = ++host._reqId;
-          host._pendingRequests.set(reqId, resolve);
-          host.emit('event', {
-            type: 'showMessageRequest',
-            id: reqId,
-            severity: 'warning',
-            message: msg,
-            items: items.map((i) => (typeof i === 'string' ? i : i.title)),
-          });
-          setTimeout(() => {
-            if (host._pendingRequests.has(reqId)) {
-              host._pendingRequests.delete(reqId);
-              resolve(undefined);
-            }
-          }, 30000);
-        });
-      }
-      return Promise.resolve(undefined);
-    },
-    showErrorMessage(msg, ...rest) {
-      log(`[error] ${msg}`);
-      host.emit('event', { type: 'showMessage', severity: 'error', message: msg });
-      const items = rest.filter((r) => typeof r === 'string' || (typeof r === 'object' && r !== null));
-      if (items.length) {
-        return new Promise((resolve) => {
-          const reqId = ++host._reqId;
-          host._pendingRequests.set(reqId, resolve);
-          host.emit('event', {
-            type: 'showMessageRequest',
-            id: reqId,
-            severity: 'error',
-            message: msg,
-            items: items.map((i) => (typeof i === 'string' ? i : i.title)),
-          });
-          setTimeout(() => {
-            if (host._pendingRequests.has(reqId)) {
-              host._pendingRequests.delete(reqId);
-              resolve(undefined);
-            }
-          }, 30000);
-        });
-      }
-      return Promise.resolve(undefined);
-    },
+    showInformationMessage: (message, ...args) => showExtensionMessage('info', message, args),
+    showWarningMessage: (message, ...args) => showExtensionMessage('warning', message, args),
+    showErrorMessage: (message, ...args) => showExtensionMessage('error', message, args),
     createOutputChannel(name, opts) {
       const logLevelEmitter = new VscEventEmitter();
       const ch = {

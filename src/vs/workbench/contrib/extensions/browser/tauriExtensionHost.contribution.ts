@@ -79,11 +79,11 @@ import { ProviderRequestQueue } from './providerRequestQueue.js';
 import { DocumentSyncQueue } from './documentSyncQueue.js';
 import { listen } from '@tauri-apps/api/event';
 import { ITerminalService, ITerminalGroupService } from '../../terminal/browser/terminal.js';
-import { INotificationService, Severity as _Severity } from '../../../../platform/notification/common/notification.js';
+import { INotificationService, NotificationPriority, Severity as _Severity } from '../../../../platform/notification/common/notification.js';
 import { IProgressService, ProgressLocation } from '../../../../platform/progress/common/progress.js';
 import { IOpenerService } from '../../../../platform/opener/common/opener.js';
 import { IDebugService } from '../../debug/common/debug.js';
-import { IFileDialogService } from '../../../../platform/dialogs/common/dialogs.js';
+import { IDialogService, IFileDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
 import { IWebviewWorkbenchService } from '../../webviewPanel/browser/webviewWorkbenchService.js';
 import type { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
@@ -218,6 +218,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		@ITerminalService private readonly terminalService: ITerminalService,
 		@ITerminalGroupService private readonly terminalGroupService: ITerminalGroupService,
 		@INotificationService private readonly notificationService: INotificationService,
+		@IDialogService private readonly dialogService: IDialogService,
 		@IProgressService private readonly progressService: IProgressService,
 		@IOpenerService private readonly openerService: IOpenerService,
 		@IDebugService private readonly debugService: IDebugService,
@@ -937,6 +938,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._connected = false;
 				this._handshakeSeen = false;
 				this._capabilitiesQueried = false;
+				this._extensionMessageRequests.clear();
 				this._rejectPending('connection closed');
 				this._scheduleReconnect();
 			};
@@ -976,6 +978,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._ws = undefined;
 		this._connected = false;
 		this._handshakeSeen = false;
+		this._extensionMessageRequests.clear();
 		this._rejectPending('disposed');
 		this._providerRegistrations.forEach(d => d.dispose());
 		this._wasmProviderRegistrations.forEach(d => d.dispose());
@@ -1154,7 +1157,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._onShowInputBox(msg.id, msg.options);
 				break;
 			case 'showMessageRequest':
-				this._onShowMessageRequest(msg.id, msg.severity, msg.message, msg.items);
+				void this._onShowMessageRequest(msg.id, msg.severity, msg.message, msg.items, msg.modal, msg.detail, msg.closeIndex);
 				break;
 			case 'languageConfigurationChanged':
 				this._onLanguageConfigurationChanged(msg.language, msg.configuration);
@@ -2923,22 +2926,54 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 	}
 
-	private async _onShowMessageRequest(requestId: number, severity: string, message: string, items: string[]): Promise<void> {
-		if (!items?.length) {
-			return;
+	private readonly _extensionMessageRequests = new Map<string, Promise<number | undefined>>();
+
+	private async _onShowMessageRequest(
+		requestId: number, severity: string, message: string, items: string[],
+		modal = false, detail?: string, closeIndex = -1,
+	): Promise<void> {
+		const socket = this._ws;
+		const key = JSON.stringify([severity, message, items, modal, detail, closeIndex]);
+		let value: number | undefined;
+		if (modal || (message.trim() && items.length)) {
+			let pending = this._extensionMessageRequests.get(key);
+			if (!pending) {
+				const level = severity === 'error' ? _Severity.Error : severity === 'warning' ? _Severity.Warning : _Severity.Info;
+				const choices = items.map((label, index) => ({ label, run: () => index }));
+				if (modal) {
+					pending = this.dialogService.prompt<number>({
+						type: level,
+						message,
+						detail,
+						buttons: choices.filter((_, index) => index !== closeIndex),
+						cancelButton: choices[closeIndex] ?? (choices.length > 0 ? true : undefined),
+					}).then(result => result.result);
+				} else {
+					pending = new Promise(resolve => {
+						this.notificationService.prompt(level, message, items.map((label, index) => ({
+							label, run: () => resolve(index),
+						})), {
+							priority: level === _Severity.Info ? NotificationPriority.DEFAULT : NotificationPriority.SILENT,
+							onCancel: () => resolve(undefined),
+						});
+					});
+				}
+				this._extensionMessageRequests.set(key, pending);
+			}
+			try {
+				value = await pending;
+			} catch {
+				value = undefined;
+			} finally {
+				if (this._extensionMessageRequests.get(key) === pending) {
+					this._extensionMessageRequests.delete(key);
+				}
+			}
 		}
-		try {
-			const picked = await this.quickInputService.pick(
-				items.map(label => ({ label })),
-				{ placeHolder: message },
-			);
-			const value = picked ? (Array.isArray(picked) ? picked[0]?.label : picked.label) : undefined;
+		if (socket === this._ws) {
 			this._send({ id: this._nextId(), type: 'messageResponse', params: { requestId, value } });
-		} catch {
-			this._send({ id: this._nextId(), type: 'messageResponse', params: { requestId, value: undefined } });
 		}
 	}
-
 
 	private _langConfigDisposables = new Map<string, IDisposable>();
 
