@@ -11,6 +11,7 @@ pub struct Target {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Start,
+    NewWindow(Option<Target>),
     Help,
     Version,
     Open(Target),
@@ -31,6 +32,8 @@ where
         [flag] if flag == "--version" || flag == "-v" => return Ok(Action::Version),
         [flag] if flag == "--install-shell-command" => return Ok(Action::InstallShellCommand),
         [flag] if flag == "--uninstall-shell-command" => return Ok(Action::UninstallShellCommand),
+        [flag] if flag == "-n" || flag == "--new-window" => return Ok(Action::NewWindow(None)),
+        [flag, path] if flag == "-n" || flag == "--new-window" => (path.as_str(), None, None),
         [flag, path] if flag == "--add" || flag == "-a" => (path.as_str(), None, None),
         [path] if !path.starts_with('-') => (path.as_str(), None, None),
         [flag, path] if flag == "--" => (path.as_str(), None, None),
@@ -83,6 +86,8 @@ where
             return Err("--add requires a directory".into());
         }
         Ok(Action::Add(target))
+    } else if matches!(args.first().map(String::as_str), Some("-n" | "--new-window")) {
+        Ok(Action::NewWindow(Some(target)))
     } else {
         Ok(Action::Open(target))
     }

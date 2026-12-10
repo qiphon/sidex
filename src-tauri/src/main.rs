@@ -19,7 +19,7 @@ fn main() {
         .and_then(|args| cli::args::parse(args, &cwd));
     let _instance = match action {
         Ok(Action::Help) => {
-            println!("SideX\nUsage: sidex [PATH] | --add DIRECTORY | -g FILE:LINE[:COLUMN] | --install-shell-command | --uninstall-shell-command | --help | --version");
+            println!("SideX\nUsage: sidex [PATH] | -n, --new-window [PATH] | --add DIRECTORY | -g FILE:LINE[:COLUMN] | --install-shell-command | --uninstall-shell-command | --help | --version");
             return;
         }
         Ok(Action::Version) => {

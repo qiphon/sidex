@@ -67,11 +67,21 @@ fn launch(target: args::Target, add: bool) -> Result<Launch, String> {
 
 pub struct InstanceGuard {
     #[cfg(unix)]
-    _primary: instance::Primary,
+    _primary: Option<instance::Primary>,
 }
 
 pub fn start_or_forward(action: args::Action) -> Result<Option<InstanceGuard>, String> {
     let request = match action {
+        args::Action::NewWindow(target) => {
+            // Each desktop process owns its workbench, workspace services and CLI queue.
+            if !enqueue(target.map(|target| launch(target, false)).transpose()?) {
+                return Err("CLI launch queue unavailable".into());
+            }
+            return Ok(Some(InstanceGuard {
+                #[cfg(unix)]
+                _primary: None,
+            }));
+        }
         args::Action::Open(target) => Some(launch(target, false)?),
         args::Action::Add(target) => Some(launch(target, true)?),
         args::Action::Start => None,
@@ -93,7 +103,7 @@ pub fn start_or_forward(action: args::Action) -> Result<Option<InstanceGuard>, S
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(primary.map(|_primary| InstanceGuard { _primary }))
+        Ok(primary.map(|_primary| InstanceGuard { _primary: Some(_primary) }))
     }
     #[cfg(not(unix))]
     {

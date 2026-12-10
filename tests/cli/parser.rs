@@ -24,3 +24,16 @@ fn handles_help_version_and_invalid_input() {
     assert!(parse(["-g", "Cargo.toml:0:1"], &cwd).is_err());
     assert!(parse(["-g", ".:1:1"], &cwd).is_err());
 }
+
+#[test]
+fn requests_an_independent_window_with_optional_path() {
+    let cwd = std::env::current_dir().unwrap();
+    for flag in ["-n", "--new-window"] {
+        assert_eq!(parse([flag], &cwd).unwrap(), Action::NewWindow(None));
+        let Action::NewWindow(Some(target)) = parse([flag, "."], &cwd).unwrap() else {
+            panic!("expected a new project window");
+        };
+        assert_eq!(target.path, cwd.canonicalize().unwrap());
+        assert!(parse([flag, "missing-project-directory"], &cwd).is_err());
+    }
+}

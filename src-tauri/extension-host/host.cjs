@@ -221,6 +221,15 @@ class ExtensionHost extends EventEmitter {
         return this._handleDocumentClosed(id, params);
       case 'provideCompletionItems':
         return this._handleProvideCompletionItems(id, params);
+      case 'resolveVirtualDocument': {
+        const uri = VscUri.parse(params.uri);
+        const provider = this._textContentProviders?.get(uri.scheme);
+        if (!provider) return { id, result: null };
+        const cached = this._textDocuments.get(uri.toString());
+        if (params.initial && cached) return { id, result: { text: cached.text, languageId: cached.languageId } };
+        return Promise.resolve(provider.provideTextDocumentContent(uri, { isCancellationRequested: false, onCancellationRequested: noopEvent }))
+          .then(text => ({ id, result: typeof text === 'string' ? { text, languageId: cached?.languageId || 'plaintext' } : null }));
+      }
       case 'provideHover':
         return this._handleProvideHover(id, params);
       case 'provideDefinition':
@@ -1460,6 +1469,15 @@ class ExtensionHost extends EventEmitter {
     });
   }
 
+  async _readVirtualDocument(uri, provider) {
+    const key = uri.toString();
+    const text = await provider.provideTextDocumentContent(uri, { isCancellationRequested: false, onCancellationRequested: noopEvent });
+    if (typeof text !== 'string') throw new Error('No content for ' + key);
+    const previous = this._textDocuments.get(key);
+    this._textDocuments.set(key, { uri: key, text, languageId: previous?.languageId || 'plaintext', version: previous ? previous.version + Number(text !== previous.text) : 1 });
+    return this._makeDocumentProxy(key);
+  }
+
   _makeDocumentProxy(uri, fallbackLanguageId, fallbackVersion) {
     const stored = this._textDocuments.get(uri);
     const text = stored ? stored.text : '';
@@ -2586,6 +2604,14 @@ function createVscodeShim() {
   }
 
   const languagesBase = {
+    async setTextDocumentLanguage(document, languageId) {
+      const uri = document.uri.toString();
+      const stored = host._textDocuments.get(uri);
+      if (!stored) throw new Error('Document is not open: ' + uri);
+      stored.languageId = languageId;
+      host.emit('event', { type: 'setDocumentLanguage', uri, languageId });
+      return host._makeDocumentProxy(uri);
+    },
     createDiagnosticCollection(name) {
       const col = new DiagnosticCollection(name || `diag-${Date.now()}`);
       diagnosticCollections.set(col.name, col);
@@ -3025,6 +3051,8 @@ function createVscodeShim() {
           })
           .catch(() => host._makeDocumentProxy(uri.toString()));
       }
+      const provider = host._textContentProviders?.get(uriOrPath?.scheme);
+      if (provider) return host._readVirtualDocument(uriOrPath, provider);
       if (uriOrPath && uriOrPath.fsPath) {
         return fs.promises
           .readFile(uriOrPath.fsPath, 'utf-8')
@@ -3108,7 +3136,14 @@ function createVscodeShim() {
     registerTextDocumentContentProvider: (scheme, provider) => {
       if (!host._textContentProviders) host._textContentProviders = new Map();
       host._textContentProviders.set(scheme, provider);
-      return { dispose() { host._textContentProviders?.delete(scheme); } };
+      host.emit('event', { type: 'registerVirtualDocument', scheme });
+      const listener = provider.onDidChange?.(uri => host.emit('event', { type: 'virtualDocumentChanged', uri: uri.toString() }));
+      return { dispose() {
+        listener?.dispose();
+        if (host._textContentProviders.get(scheme) !== provider) return;
+        host._textContentProviders.delete(scheme);
+        host.emit('event', { type: 'unregisterVirtualDocument', scheme });
+      } };
     },
     registerTaskProvider: (type, provider) => {
       return tasks.registerTaskProvider(type, provider);

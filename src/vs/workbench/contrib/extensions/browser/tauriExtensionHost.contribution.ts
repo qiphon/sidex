@@ -1,6 +1,7 @@
 import { startupSpan } from '../../../../../startup-log.js';
 import { Sequencer } from '../../../../base/common/async.js';
-import { Disposable, IDisposable } from '../../../../base/common/lifecycle.js';
+import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
+import { DisposableMap, Disposable, IDisposable } from '../../../../base/common/lifecycle.js';
 import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import type { IWorkbenchContribution } from '../../../common/contributions.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
@@ -174,6 +175,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _workerReady = false;
 	private readonly _pendingInstalledExtensions = new Map<string, InstallExtensionResult>();
 	private _handshakeTimer: ReturnType<typeof setTimeout> | undefined;
+	private readonly _virtualRefreshes = new WeakMap<ITextModel, object>();
+	private readonly _virtualDocuments = this._register(new DisposableMap<string>());
 	private _providerRegistrations: IDisposable[] = [];
 	private readonly _providerRequestQueue = new ProviderRequestQueue();
 	private _documentsSyncInitialized = false;
@@ -199,6 +202,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	constructor(
 		@ILogService private readonly logService: ILogService,
 		@ILanguageFeaturesService private readonly languageFeatures: ILanguageFeaturesService,
+		@ITextModelService private readonly textModelResolver: ITextModelService,
 		@IModelService private readonly modelService: IModelService,
 		@IMarkerService private readonly markerService: IMarkerService,
 		@IBulkEditService private readonly bulkEditService: IBulkEditService,
@@ -1080,6 +1084,29 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			case 'showMessage':
 				this.logService.info(`[ExtHost] ${msg.severity}: ${msg.message}`);
 				break;
+			case 'registerVirtualDocument':
+				this._virtualDocuments.set(msg.scheme, this.textModelResolver.registerTextModelContentProvider(msg.scheme, {
+					provideTextContent: async uri => {
+						const doc = await this._request<{text: string; languageId: string} | null>('resolveVirtualDocument', { uri: uri.toString(), initial: true });
+						if (!doc) { return null; }
+						const model = this.modelService.getModel(uri) ?? this.modelService.createModel(doc.text, null, uri);
+						model.setLanguage(doc.languageId);
+						this._refreshVirtualDocument(model);
+						return model;
+					},
+				}));
+				break;
+			case 'unregisterVirtualDocument':
+				this._virtualDocuments.deleteAndDispose(msg.scheme);
+				break;
+			case 'virtualDocumentChanged': {
+				const model = this.modelService.getModel(URI.parse(msg.uri));
+				if (model) { this._refreshVirtualDocument(model); }
+				break;
+			}
+			case 'setDocumentLanguage':
+				this.modelService.getModel(URI.parse(msg.uri))?.setLanguage(msg.languageId);
+				break;
 			case 'showTextDocument':
 				this._onShowTextDocument(msg.uri, msg.options);
 				break;
@@ -1370,6 +1397,16 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 	}
 
+	private _refreshVirtualDocument(model: ITextModel): void {
+		const request = {};
+		this._virtualRefreshes.set(model, request);
+		void this._request<{ text: string } | null>('resolveVirtualDocument', { uri: model.uri.toString() }).then(doc => {
+			if (doc && !model.isDisposed() && this._virtualRefreshes.get(model) === request) {
+				this.modelService.updateModel(model, doc.text);
+			}
+		}).catch(error => this.logService.warn('[ExtHost] Virtual document refresh failed', error));
+	}
+
 	private _onTrySetDecorations(editorId: string, key: string, ranges: any[]): void {
 		const editor = this._findTrackedEditor(editorId);
 		if (!editor || !key) {return;}
@@ -1380,7 +1417,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					(range.start?.line ?? 0) + 1, (range.start?.character ?? 0) + 1,
 					(range.end?.line ?? 0) + 1, (range.end?.character ?? 0) + 1,
 				),
-				options: { className: key },
+				renderOptions: r.renderOptions,
+				hoverMessage: r.hoverMessage,
 			};
 		});
 		(editor as any).setDecorationsByType('sidex-exthost', key, decorations);
