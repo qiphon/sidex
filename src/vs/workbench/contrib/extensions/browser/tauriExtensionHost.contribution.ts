@@ -1,3 +1,6 @@
+import { relativeModuleAt } from './relativeModuleAt.js';
+import { dirname, joinPath } from '../../../../base/common/resources.js';
+import { IFileService } from '../../../../platform/files/common/files.js';
 import { startupSpan } from '../../../../../startup-log.js';
 import { Sequencer } from '../../../../base/common/async.js';
 import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
@@ -200,6 +203,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _webviewViewDisposables = new Map<string, IDisposable>();
 
 	constructor(
+		@IFileService private readonly fileService: IFileService,
 		@ILogService private readonly logService: ILogService,
 		@ILanguageFeaturesService private readonly languageFeatures: ILanguageFeaturesService,
 		@ITextModelService private readonly textModelResolver: ITextModelService,
@@ -507,6 +511,12 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 						});
 					} else { this._syncWasmModel(model).catch(() => {}); }
 					this._scheduleNativeDiagnostics(model);
+					// An unchanged consumer can still have stale errors after an imported type changes.
+					for (const consumer of this.modelService.getModels()) {
+						if (consumer !== model && this.markerService.read({ owner: 'sidex.typescript', resource: consumer.uri, take: 1 }).length) {
+							this._scheduleNativeDiagnostics(consumer);
+						}
+					}
 					return;
 				}
 				if (debounceTimer !== undefined) {
@@ -762,6 +772,17 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 							await this._syncWasmModel(model);
 							if (_token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId()) {
 								return null;
+							}
+							if (isTypeScriptModel(model) && !model.isDisposed() && version === model.getVersionId() && !_token.isCancellationRequested) {
+								const specifier = relativeModuleAt(model.getLineContent(position.lineNumber), position.column);
+								if (specifier && model.uri.scheme === 'file') {
+									for (const suffix of ['', '.ts', '.tsx', '.js', '.jsx', '/index.ts', '/index.tsx', '/index.js', '/index.jsx']) {
+										if (_token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== version) { return null; }
+										const uri = joinPath(dirname(model.uri), specifier + suffix);
+										const stat = await this.fileService.stat(uri).catch(() => undefined);
+										if (stat?.isFile && !_token.isCancellationRequested && !model.isDisposed() && version === model.getVersionId()) { return [{ uri, range: new Range(1, 1, 1, 1) }]; }
+									}
+								}
 							}
 							const result = await wasmProvideDefinitionAll(
 								model.uri.toString(),
