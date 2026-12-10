@@ -78,6 +78,7 @@ for (const runtime of runtimes) for (const shutdownMode of ['graceful', 'forced'
       const extensions = entries.map(main => ({
         identifier:{id:`fixture.${path.basename(path.dirname(main))}`},
         extensionLocation:{scheme:'file',path:path.dirname(main)},
+        packageJson:{main:path.basename(main), contributes:{commands:[{command:`fixture.${path.basename(path.dirname(main))}`}]}},
       }));
       const init = f.write('init.json', JSON.stringify({extensions}));
       child = spawn(runtime.binary,[...runtime.args,path.join(hostDir,'server.cjs')],{
@@ -108,7 +109,9 @@ for (const runtime of runtimes) for (const shutdownMode of ['graceful', 'forced'
         return response;
       };
       await t.test('WebSocket handshake and discovery',async()=>{
-        assert.equal((await receive(m=>m.type==='sidex:handshake','handshake')).extensionCount,entries.length);
+        const handshake = await receive(m=>m.type==='sidex:handshake','handshake');
+        assert.equal(handshake.extensionCount,entries.length);
+        assert.deepEqual(handshake.extensions.find(ext=>ext.id==='fixture.cjs').commands,['fixture.cjs']);
       });
       await t.test('initialize request',async()=>assert.ok((await rpc('initialize',{workspaceFolders:[]})).result.capabilities.includes('commands')));
       await t.test('extension worker acknowledges readiness with its actual state', async () => {

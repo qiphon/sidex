@@ -153,7 +153,7 @@ interface HandshakeMessage {
 	connectionToken: string;
 	reconnectionToken: string;
 	extensionCount: number;
-	extensions: { id: string; name: string }[];
+	extensions: { id: string; name: string; commands?: string[] }[];
 }
 
 type ProviderCapabilities = Record<string, unknown[][]>;
@@ -1591,6 +1591,14 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._capabilityRetryTimer = undefined;
 		this.logService.info(`[ExtHost] handshake received extensions=${msg.extensionCount}; waiting for extension worker state`);
 
+		// Clear stale panels before exposing commands that may immediately open one.
+		void this._request('resetPanels', {}, { timeoutMs: 3000, allowBeforeHandshake: true }).catch(() => {});
+		for (const extension of msg.extensions) {
+			for (const command of extension.commands ?? []) {
+				this._onCommandRegistered(command);
+			}
+		}
+
 		const socket = this._ws;
 		const waitForWorker = async (attempt: number): Promise<void> => {
 			const ready = await this._syncExtensionState();
@@ -1605,7 +1613,6 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				}
 				return;
 			}
-			this._request('resetPanels', {}, { timeoutMs: 3000, allowBeforeHandshake: true }).catch(() => {});
 			this._syncOpenDocuments();
 			this._syncActiveEditor();
 			this._startEditorTracking();

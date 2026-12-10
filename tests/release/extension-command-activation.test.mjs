@@ -64,3 +64,31 @@ test('worker advertises contributed commands and waits for their owner to activa
     expect(child.stdout.toString()).toContain('commands verified');
   } finally { cleanupBunVscodeShim(shim.root); rmSync(dir, { recursive: true, force:true }); }
 });
+
+test('Git Graph RS is routed at handshake even while worker state is pending', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { transform } = await import('esbuild');
+  const path = 'src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts';
+  const source = readFileSync(path, 'utf8');
+  const method = source.match(/\tprivate _onHandshake\([\s\S]+?(?=\n\tprivate _syncExtensionState\()/)[0];
+  const { code } = await transform(`class TestHost { ${method} }`, { loader: 'ts' });
+  const TestHost = new Function(code + '\nreturn TestHost;')();
+  const host = new TestHost();
+  const events = [];
+  const registration = [];
+  host.logService = { info() {} };
+  host._syncExtensionState = () => new Promise(() => {});
+  host._request = async type => { events.push(type); };
+  host._onCommandRegistered = id => {
+    events.push(id);
+    registration.push(CommandsRegistry.registerCommand(id, () => 'panel opened'));
+  };
+  const id = 'git-graph-rs.view';
+  try {
+    void host._onHandshake({ extensionCount: 1, extensions: [{ id: 'neophack.git-graph-rs', commands: [id] }] });
+    expect(events).toEqual(['resetPanels', id]);
+    expect(CommandsRegistry.getCommand(id)?.handler()).toBe('panel opened');
+  } finally {
+    registration.forEach(entry => entry.dispose());
+  }
+});

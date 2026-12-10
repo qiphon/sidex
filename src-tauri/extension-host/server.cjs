@@ -372,16 +372,28 @@ class ClientConnection {
       connectionToken,
       reconnectionToken,
       extensionCount: extensions.length,
-      extensions: extensions.map((e) => ({
-        id: e.identifier?.id || e.id || 'unknown',
-        location: e.extensionLocation?.path || e.location?.path || '',
-        name: e.packageJSON?.displayName || e.packageJSON?.name || e.identifier?.id || '',
-        version: e.packageJSON?.version || '0.0.0',
-        activationEvents: e.packageJSON?.activationEvents || [],
-        main: e.packageJSON?.main,
-        browser: e.packageJSON?.browser,
-        contributes: Object.keys(e.packageJSON?.contributes || {}),
-      })),
+      extensions: extensions.map((extension) => {
+        // Rust init data uses packageJson. The filesystem fallback uses packageJSON.
+        const manifest = extension.packageJson ?? extension.packageJSON;
+        const contributes = manifest?.contributes;
+        const entries = contributes?.commands;
+        const commands = manifest?.main || manifest?.browser
+          ? (Array.isArray(entries) ? entries : [entries])
+            .map(entry => entry?.command)
+            .filter(command => typeof command === 'string' && command.length > 0)
+          : [];
+        return {
+          id: extension.identifier?.id || extension.id || 'unknown',
+          location: extension.extensionLocation?.path || extension.location?.path || '',
+          name: manifest?.displayName || manifest?.name || extension.identifier?.id || '',
+          version: manifest?.version || '0.0.0',
+          activationEvents: manifest?.activationEvents || [],
+          main: manifest?.main,
+          browser: manifest?.browser,
+          contributes: Object.keys(contributes || {}),
+          commands,
+        };
+      }),
     });
   }
 
