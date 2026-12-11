@@ -4,7 +4,7 @@ if (!process.versions.bun) throw new Error('SideX extension host requires Bun');
 
 const fs = require('fs');
 const path = require('path');
-const { pathToFileURL } = require('url');
+const { fileURLToPath, pathToFileURL } = require('url');
 const { EventEmitter } = require('events');
 const crypto = require('crypto');
 
@@ -158,6 +158,7 @@ class ExtensionHost extends EventEmitter {
     this._nextDecorationTypeId = 0;
     this._decorationTypes = new Map();
     this._workspaceFolders = [];
+    this._treeProviders = new Map();
     this._configuration = new Map();
     this._languageConfigurations = new Map();
     this._fileWatchers = new Map();
@@ -232,6 +233,10 @@ class ExtensionHost extends EventEmitter {
         return Promise.resolve(provider.provideTextDocumentContent(uri, { isCancellationRequested: false, onCancellationRequested: noopEvent }))
           .then(text => ({ id, result: typeof text === 'string' ? { text, languageId: cached?.languageId || 'plaintext' } : null }));
       }
+      case 'getTreeChildren':
+        return this._getTreeChildren(id, params);
+      case 'executeTreeItem':
+        return this._executeTreeItem(id, params);
       case 'provideHover':
         return this._handleProvideHover(id, params);
       case 'provideDefinition':
@@ -352,8 +357,15 @@ class ExtensionHost extends EventEmitter {
     if (params && params.extensionPaths) {
       this._extensionPaths = params.extensionPaths;
     }
-    if (params && params.workspaceFolders) {
+    if (Array.isArray(params?.workspaceFolders)) {
+      const previous = this._workspaceFolders;
       this._workspaceFolders = params.workspaceFolders;
+      const describe = (folders, other) => folders.flatMap((folder, index) => other.includes(folder) ? [] : [{
+        uri: VscUri.file(folder), name: path.basename(folder), index,
+      }]);
+      const added = describe(this._workspaceFolders, previous);
+      const removed = describe(previous, this._workspaceFolders);
+      if (added.length || removed.length) this._onWorkspaceFoldersChangeEvent.fire({ added, removed });
     }
     return {
       id,
@@ -416,6 +428,7 @@ class ExtensionHost extends EventEmitter {
     try {
       const { extensionPath } = params;
       const manifest = this._readManifest(extensionPath);
+      this._registerConfigurationDefaults(manifest);
       const existing = this._extensions.get(manifest.id);
       if (existing && existing.activated) {
         return { id, result: { extensionId: manifest.id, name: manifest.name, alreadyActive: true } };
@@ -494,15 +507,15 @@ class ExtensionHost extends EventEmitter {
   }
 
   _handleDocumentOpened(id, params) {
-    const { uri, languageId, version, text } = params;
-    this._textDocuments.set(uri, { uri, languageId, version, text: text || '' });
+    const { uri, languageId, version, text, isDirty } = params;
+    this._storeDocument(uri, { languageId, version, text: text || '', isDirty: !!isDirty });
     this._onDocumentEvent.fire(this._makeDocumentProxy(uri));
     this._checkActivationEvents(`onLanguage:${languageId}`);
     return { id, result: true };
   }
 
   _handleDocumentChanged(id, params) {
-    const { uri, previousVersion, version, text, changes } = params;
+    const { uri, previousVersion, version, text, changes, isDirty } = params;
     const doc = this._textDocuments.get(uri);
     const resync = () => {
       this.emit('event', { type: 'documentResyncRequired', uri });
@@ -532,6 +545,7 @@ class ExtensionHost extends EventEmitter {
     }
     if (doc) {
       doc.version = version;
+      if (typeof isDirty === 'boolean') doc.isDirty = isDirty;
       if (text !== undefined) {
         doc.text = text;
       } else if (previousVersion === undefined && changes && changes.length && changes[0].text !== undefined && !changes[0].range) {
@@ -555,7 +569,9 @@ class ExtensionHost extends EventEmitter {
 
   _handleDocumentClosed(id, params) {
     const { uri } = params;
-    const proxy = this._textDocuments.has(uri) ? this._makeDocumentProxy(uri) : null;
+    const doc = this._textDocuments.get(uri);
+    const proxy = doc ? this._makeDocumentProxy(uri) : null;
+    if (doc) doc.isClosed = true;
     this._textDocuments.delete(uri);
     if (proxy) this._onDocumentCloseEvent.fire(proxy);
     return { id, result: true };
@@ -565,6 +581,10 @@ class ExtensionHost extends EventEmitter {
     const { uri } = params;
     const doc = this._textDocuments.get(uri);
     if (doc) {
+      if (doc.isDirty) {
+        doc.isDirty = false;
+        this._onDocumentChangeEvent.fire({ document: this._makeDocumentProxy(uri), contentChanges: [], reason: undefined });
+      }
       this._onDocumentSaveEvent.fire(this._makeDocumentProxy(uri));
     }
     return { id, result: true };
@@ -1333,9 +1353,8 @@ class ExtensionHost extends EventEmitter {
     const callFn = providerFnMap[kind];
     if (!callFn) return { id, result: null };
 
-    const promises = providers
-      .filter((p) => this._matchSelector(p.selector, doc))
-      .map((p, idx) => {
+    const matchingProviders = providers.filter(p => this._matchSelector(p.selector, doc));
+    const promises = matchingProviders.map(p => {
         try {
           return Promise.resolve(callFn(p.provider)).catch(() => null);
         } catch (e) {
@@ -1356,13 +1375,16 @@ class ExtensionHost extends EventEmitter {
                 kind === 'signatureHelp'
               ? null
               : [];
-        for (const r of results) {
+        for (const [index, r] of results.entries()) {
           if (!r) continue;
           if (kind === 'completion') {
             const items = Array.isArray(r) ? r : r.items || [];
             merged.items.push(...items.map(serializeCompletionItem));
           } else if (kind === 'hover') {
-            merged = serializeHover(r);
+            const extensionId = matchingProviders[index].extensionId;
+            const hover = serializeHover(r, this._extensions.get(extensionId)?.manifest.commandIds ?? []);
+            if (!merged) merged = hover;
+            else merged.contents.push(...hover.contents);
           } else if (kind === 'documentSymbol') {
             const items = Array.isArray(r) ? r : [];
             merged = (merged || []).concat(items.map(serializeDocumentSymbol));
@@ -1476,23 +1498,41 @@ class ExtensionHost extends EventEmitter {
     const text = await provider.provideTextDocumentContent(uri, { isCancellationRequested: false, onCancellationRequested: noopEvent });
     if (typeof text !== 'string') throw new Error('No content for ' + key);
     const previous = this._textDocuments.get(key);
-    this._textDocuments.set(key, { uri: key, text, languageId: previous?.languageId || 'plaintext', version: previous ? previous.version + Number(text !== previous.text) : 1 });
+    this._storeDocument(key, { text, languageId: previous?.languageId || 'plaintext', version: previous ? previous.version + Number(text !== previous.text) : 1 });
     return this._makeDocumentProxy(key);
+  }
+
+  _storeDocument(uri, fields) {
+    const document = this._textDocuments.get(uri);
+    if (document) Object.assign(document, fields);
+    else this._textDocuments.set(uri, { uri, ...fields });
   }
 
   _makeDocumentProxy(uri, fallbackLanguageId, fallbackVersion) {
     const stored = this._textDocuments.get(uri);
-    const text = stored ? stored.text : '';
-    const lines = text.split('\n');
+    if (stored?.apiDocument) return stored.apiDocument;
+    let cachedText;
+    let cachedLines;
+    const getText = () => stored?.text ?? '';
+    const getLines = () => {
+      const text = getText();
+      if (text !== cachedText) {
+        cachedText = text;
+        cachedLines = text.split('\n');
+      }
+      return cachedLines;
+    };
     const parsedUri = VscUri.parse(uri || 'file:///untitled');
-    return {
+    const document = {
       uri: parsedUri,
       fileName: parsedUri?.fsPath || (uri ? uri.replace(/^file:\/\//, '') : ''),
-      languageId: stored?.languageId || fallbackLanguageId || 'plaintext',
-      version: stored?.version || fallbackVersion || 1,
-      lineCount: lines.length,
+      get languageId() { return stored?.languageId || fallbackLanguageId || 'plaintext'; },
+      get version() { return stored?.version || fallbackVersion || 1; },
+      get lineCount() { return getLines().length; },
       getText: (range) => {
+        const text = getText();
         if (!range) return text;
+        const lines = getLines();
         const toOffset = (line, char) => {
           let off = 0;
           for (let i = 0; i < line && i < lines.length; i++) off += lines[i].length + 1;
@@ -1504,7 +1544,7 @@ class ExtensionHost extends EventEmitter {
         );
       },
       getWordRangeAtPosition: (pos, regex) => {
-        const line = lines[pos.line] || '';
+        const line = getLines()[pos.line] || '';
         const source = regex ? regex.source : '\\w+';
         const flags = regex ? (regex.flags.includes('g') ? regex.flags : regex.flags + 'g') : 'g';
         const re = new RegExp(source, flags);
@@ -1519,7 +1559,7 @@ class ExtensionHost extends EventEmitter {
       },
       lineAt: (lineOrPos) => {
         const ln = typeof lineOrPos === 'number' ? lineOrPos : lineOrPos.line;
-        const t = lines[ln] || '';
+        const t = (getLines()[ln] || '').replace(/\r$/, '');
         return {
           lineNumber: ln,
           text: t,
@@ -1528,8 +1568,9 @@ class ExtensionHost extends EventEmitter {
           isEmptyOrWhitespace: t.trim().length === 0,
         };
       },
-      offsetAt: (pos) => lines.slice(0, pos.line).join('\n').length + (pos.line > 0 ? 1 : 0) + pos.character,
+      offsetAt: (pos) => getLines().slice(0, pos.line).join('\n').length + (pos.line > 0 ? 1 : 0) + pos.character,
       positionAt: (offset) => {
+        const lines = getLines();
         let remaining = offset;
         for (let i = 0; i < lines.length; i++) {
           if (remaining <= lines[i].length) return new VscPosition(i, remaining);
@@ -1539,12 +1580,14 @@ class ExtensionHost extends EventEmitter {
       },
       validateRange: (r) => r,
       validatePosition: (p) => p,
-      isDirty: false,
+      get isDirty() { return !!stored?.isDirty; },
       isUntitled: false,
-      isClosed: false,
+      get isClosed() { return !!stored?.isClosed; },
       eol: 1,
       save: () => Promise.resolve(true),
     };
+    if (stored) stored.apiDocument = document;
+    return document;
   }
 
   async _resolveCommand(command) {
@@ -1590,6 +1633,15 @@ class ExtensionHost extends EventEmitter {
       extensionDependencies: raw.extensionDependencies || [],
       packageJSON: raw,
     };
+  }
+
+  _registerConfigurationDefaults(manifest) {
+    const config = manifest.contributes?.configuration;
+    for (const section of Array.isArray(config) ? config : config ? [config] : []) {
+      for (const [key, schema] of Object.entries(section.properties || {})) {
+        if (schema && 'default' in schema && !this._configuration.has(key)) this._configuration.set(key, schema.default);
+      }
+    }
   }
 
   async _activateExtension(extensionId) {
@@ -1759,12 +1811,59 @@ class ExtensionHost extends EventEmitter {
 
   _registerBuiltinCommands() {
     this._commands.set('sidex.extHost.ping', () => 'pong');
-    this._commands.set('setContext', () => undefined);
     this._commands.set('sidex.extHost.listLoaded', () => {
       const list = [];
       for (const [id, ext] of this._extensions) list.push({ id, activated: ext.activated });
       return list;
     });
+  }
+
+  _registerTreeProvider(viewId, provider) {
+    this._treeProviders.get(viewId)?.dispose();
+    const state = { provider, items: new Map(), handles: new Map(), nextHandle: 0 };
+    this._treeProviders.set(viewId, state);
+    const listener = provider.onDidChangeTreeData?.(() => {
+      state.items = new Map();
+      state.handles.clear();
+      this.emit('event', { type: 'treeViewRefresh', viewId });
+    });
+    state.dispose = () => {
+      listener?.dispose();
+      if (this._treeProviders.get(viewId) !== state) return;
+      this._treeProviders.delete(viewId);
+      this.emit('event', { type: 'unregisterTreeDataProvider', viewId });
+    };
+    return state;
+  }
+
+  async _getTreeChildren(id, { viewId, handle }) {
+    const state = this._treeProviders.get(viewId);
+    if (!state || (handle !== undefined && !state.items.has(handle))) return { id, result: [] };
+    const items = state.items;
+    const elements = await state.provider.getChildren(items.get(handle)?.element) || [];
+    const children = await Promise.all(elements.map(async element => [element, await state.provider.getTreeItem(element)]));
+    if (this._treeProviders.get(viewId) !== state || items !== state.items) return { id, result: [] };
+    return { id, result: children.map(([element, item]) => {
+      const itemHandle = state.handles.get(element) ?? String(++state.nextHandle);
+      state.handles.set(element, itemHandle);
+      items.set(itemHandle, { element, command: item.command });
+      return {
+        handle: itemHandle,
+        label: item.label,
+        description: item.description,
+        collapsibleState: item.collapsibleState,
+        resourceUri: item.resourceUri,
+        tooltip: item.tooltip,
+        contextValue: item.contextValue,
+        command: item.command && { id: item.command.command, title: item.command.title },
+      };
+    }) };
+  }
+
+  async _executeTreeItem(id, { viewId, handle }) {
+    const command = this._treeProviders.get(viewId)?.items.get(handle)?.command;
+    const result = command && await _vscodeShim.commands.executeCommand(command.command, ...(command.arguments || []));
+    return { id, result: result ?? null };
   }
 }
 
@@ -1804,10 +1903,22 @@ function serializeCompletionItem(item) {
     filterText: item.filterText,
   };
 }
-function serializeHover(h) {
-  if (!h) return null;
+function serializeHover(h, extensionCommands) {
   const contents = Array.isArray(h.contents) ? h.contents : [h.contents];
-  return { contents: contents.map((c) => (typeof c === 'string' ? c : (c && c.value) || '')), range: h.range };
+  return {
+    contents: contents.filter(c => typeof c === 'string' || typeof c?.value === 'string').map(c => {
+      if (typeof c === 'string') return { value: c };
+      return {
+        value: c.value,
+        isTrusted: c.isTrusted === true ? { enabledCommands: extensionCommands } : c.isTrusted,
+        supportThemeIcons: c.supportThemeIcons,
+        supportHtml: c.supportHtml,
+        baseUri: c.baseUri,
+        uris: c.uris,
+      };
+    }),
+    range: h.range,
+  };
 }
 function serializeLocation(loc) {
   if (!loc) return null;
@@ -1962,7 +2073,11 @@ class VscUri {
   static parse(s) {
     try {
       const u = new URL(s);
-      return new VscUri(u.protocol.replace(':', ''), u.host, u.pathname, u.search.slice(1), u.hash.slice(1));
+      const uri = new VscUri(u.protocol.replace(':', ''), u.host, u.pathname, u.search.slice(1), u.hash.slice(1));
+      if (uri.scheme === 'file') {
+        try { uri.fsPath = fileURLToPath(u); } catch {}
+      }
+      return uri;
     } catch {
       return VscUri.file(s);
     }
@@ -2541,6 +2656,7 @@ function createVscodeShim() {
   host._onSelectionChangeEvent = new VscEventEmitter();
   host._onOptionsChangeEvent = new VscEventEmitter();
   host._onVisibleRangesChangeEvent = new VscEventEmitter();
+  host._onWorkspaceFoldersChangeEvent = new VscEventEmitter();
 
   const diagnosticCollections = new Map();
 
@@ -2995,7 +3111,8 @@ function createVscodeShim() {
     onDidSaveTextDocument: (listener, thisArg, disposables) =>
       host._onDocumentSaveEvent.event(listener, thisArg, disposables),
     onWillSaveTextDocument: noopEvent,
-    onDidChangeWorkspaceFolders: noopEvent,
+    onDidChangeWorkspaceFolders: (listener, thisArg, disposables) =>
+      host._onWorkspaceFoldersChangeEvent.event(listener, thisArg, disposables),
     onDidCreateFiles: noopEvent,
     onDidDeleteFiles: noopEvent,
     onDidRenameFiles: noopEvent,
@@ -3057,10 +3174,11 @@ function createVscodeShim() {
     openTextDocument(uriOrPath) {
       if (typeof uriOrPath === 'string') {
         const uri = VscUri.file(uriOrPath);
+        if (host._textDocuments.has(uri.toString())) return Promise.resolve(host._makeDocumentProxy(uri.toString()));
         return fs.promises
           .readFile(uriOrPath, 'utf-8')
           .then((text) => {
-            host._textDocuments.set(uri.toString(), { uri: uri.toString(), languageId: 'plaintext', version: 1, text });
+            host._storeDocument(uri.toString(), { languageId: 'plaintext', version: 1, text });
             return host._makeDocumentProxy(uri.toString());
           })
           .catch(() => host._makeDocumentProxy(uri.toString()));
@@ -3068,11 +3186,11 @@ function createVscodeShim() {
       const provider = host._textContentProviders?.get(uriOrPath?.scheme);
       if (provider) return host._readVirtualDocument(uriOrPath, provider);
       if (uriOrPath && uriOrPath.fsPath) {
+        if (host._textDocuments.has(uriOrPath.toString())) return Promise.resolve(host._makeDocumentProxy(uriOrPath.toString()));
         return fs.promises
           .readFile(uriOrPath.fsPath, 'utf-8')
           .then((text) => {
-            host._textDocuments.set(uriOrPath.toString(), {
-              uri: uriOrPath.toString(),
+            host._storeDocument(uriOrPath.toString(), {
               languageId: 'plaintext',
               version: 1,
               text,
@@ -3319,18 +3437,20 @@ function createVscodeShim() {
       };
       return item;
     },
-    showQuickPick(items, options) {
+    async showQuickPick(items, options) {
+      const choices = await items;
       return new Promise((resolve) => {
         const reqId = ++host._reqId;
-        host._pendingRequests.set(reqId, resolve);
-        const labels = Array.isArray(items) ? items.map((i) => (typeof i === 'string' ? i : i.label)) : [];
-        host.emit('event', { type: 'showQuickPick', id: reqId, items: labels, options: options || {} });
-        setTimeout(() => {
-          if (host._pendingRequests.has(reqId)) {
-            host._pendingRequests.delete(reqId);
-            resolve(undefined);
-          }
+        const timeout = setTimeout(() => {
+          host._pendingRequests.delete(reqId);
+          resolve(undefined);
         }, 60000);
+        host._pendingRequests.set(reqId, selection => {
+          clearTimeout(timeout);
+          resolve(Array.isArray(selection) ? selection.map(index => choices[index]) : choices[selection]);
+        });
+        const labels = choices.map(item => typeof item === 'string' ? item : item.label);
+        host.emit('event', { type: 'showQuickPick', id: reqId, items: labels, options: options || {} });
       });
     },
     showInputBox(options) {
@@ -3504,15 +3624,13 @@ function createVscodeShim() {
     onDidChangeActiveTerminal: noopEvent,
     onDidChangeTerminalState: noopEvent,
     registerTreeDataProvider: (viewId, provider) => {
+      const registration = host._registerTreeProvider(viewId, provider);
       host.emit('event', { type: 'registerTreeDataProvider', viewId });
-      if (!host._treeProviders) host._treeProviders = new Map();
-      host._treeProviders.set(viewId, provider);
-      return { dispose() { host._treeProviders?.delete(viewId); } };
+      return { dispose: registration.dispose };
     },
     createTreeView: (viewId, options) => {
       const provider = options.treeDataProvider;
-      if (!host._treeProviders) host._treeProviders = new Map();
-      host._treeProviders.set(viewId, provider);
+      const registration = host._registerTreeProvider(viewId, provider);
       const selectionEmitter = new VscEventEmitter();
       const visibilityEmitter = new VscEventEmitter();
       const expandEmitter = new VscEventEmitter();
@@ -3546,7 +3664,7 @@ function createVscodeShim() {
           return Promise.resolve();
         },
         dispose() {
-          host._treeProviders?.delete(viewId);
+          registration.dispose();
           selectionEmitter.dispose();
           visibilityEmitter.dispose();
           expandEmitter.dispose();
@@ -4419,6 +4537,7 @@ function createVscodeShim() {
     },
     EndOfLine: { LF: 1, CRLF: 2 },
     TextEditorRevealType: { Default: 0, InCenter: 1, InCenterIfOutsideViewport: 2, AtTop: 3 },
+    TextEditorSelectionChangeKind: { Keyboard: 1, Mouse: 2, Command: 3 },
     OverviewRulerLane: { Left: 1, Center: 2, Right: 4, Full: 7 },
     ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
     ProgressLocation,
@@ -5089,19 +5208,7 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
       try {
         const manifest = host._readManifest(extPath);
         if (skipPrefixes.some(p => manifest.id.startsWith(p))) continue;
-        const configs = manifest.contributes?.configuration;
-        if (configs) {
-          const sections = Array.isArray(configs) ? configs : [configs];
-          for (const section of sections) {
-            const props = section.properties;
-            if (!props) continue;
-            for (const [key, schema] of Object.entries(props)) {
-              if (schema && 'default' in schema && !host._configuration.has(key)) {
-                host._configuration.set(key, schema.default);
-              }
-            }
-          }
-        }
+        host._registerConfigurationDefaults(manifest);
         host._extensions.set(manifest.id, {
           manifest,
           extensionPath: extPath,

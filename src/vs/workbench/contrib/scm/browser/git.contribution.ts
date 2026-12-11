@@ -66,6 +66,7 @@ import {
 } from '../../../services/decorations/common/decorations.js';
 import { registerColor } from '../../../../platform/theme/common/colorRegistry.js';
 import { historyItemRefColor, historyItemRemoteRefColor } from './scmHistory.js';
+import { readGitRevision } from './gitRevisionContent.js';
 
 // ─── Tauri invoke() bridge ──────────────────────────────────────────────────
 
@@ -1438,6 +1439,14 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 
 	private async _init(): Promise<void> {
 		const folders = this.workspaceContextService.getWorkspace().folders;
+		this._register(this.textModelService.registerTextModelContentProvider('git', {
+			provideTextContent: async resource => {
+				const roots = this.workspaceContextService.getWorkspace().folders.map(folder => folder.uri).filter(uri => uri.scheme === Schemas.file);
+				const content = await readGitRevision(resource, roots, (path, args) => invokeGit<string>('git_run', { path, args }));
+				return content === null ? null : this.modelService.getModel(resource) ??
+					this.modelService.createModel(content, this.languageService.createByFilepathOrFirstLine(resource), resource);
+			},
+		}));
 
 		(window as any).__sidex_workspaceFolders = folders.map(f => f.uri.fsPath);
 		this.logService.info('[TauriGit] Initializing Git provider, found workspace folders:', folders.length);

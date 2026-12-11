@@ -240,6 +240,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		if ((globalThis as any).__SIDEX_TAURI__ !== true) {
 			return;
 		}
+		this._register(CommandsRegistry.registerCommand('_sidex.extHost.executeTreeItem', (_accessor, viewId: string, handle: string) =>
+			this._request('executeTreeItem', { viewId, handle })));
 		this._register(this.extensionManagementService.onDidInstallExtensions((results) => {
 			for (const result of results) {
 				if (result.local && !result.error) {
@@ -914,13 +916,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._workerReady = false;
 				this._reconnectAttempts = 0;
 				this.logService.info('[ExtHost] WebSocket open; waiting for handshake');
-				const workspaceFolders = this.workspaceContextService
-					.getWorkspace()
-					.folders
-					.map(folder => folder.uri)
-					.filter(uri => uri.scheme === 'file')
-					.map(uri => uri.fsPath);
-				this._send({ id: this._nextId(), type: 'initialize', params: { extensionPaths: [], workspaceFolders } });
+				this._sendWorkspaceFolders();
 			};
 
 			ws.onmessage = (event) => {
@@ -1097,7 +1093,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		switch (msg.type) {
 			case 'documentResyncRequired': {
 				const model = this.modelService.getModels().find(model => model.uri.toString() === msg.uri);
-				if (model && !model.isDisposed() && isSyncedModelScheme(model.uri.scheme)) {
+				if (model && !model.isDisposed() && this._canSyncExtHostDocument(model.uri.scheme)) {
 					this._notifyDocumentOpened(model);
 				}
 				break;
@@ -1129,8 +1125,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					provideTextContent: async uri => {
 						const doc = await this._request<{text: string; languageId: string} | null>('resolveVirtualDocument', { uri: uri.toString(), initial: true });
 						if (!doc) { return null; }
-						const model = this.modelService.getModel(uri) ?? this.modelService.createModel(doc.text, null, uri);
-						model.setLanguage(doc.languageId);
+						const model = this.modelService.getModel(uri) ??
+							this.modelService.createModel(doc.text, this.languageService.createById(doc.languageId), uri);
 						this._refreshVirtualDocument(model);
 						return model;
 					},
@@ -1240,6 +1236,14 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			case 'registerTreeDataProvider':
 				this._onRegisterTreeDataProvider(msg.viewId);
 				break;
+			case 'unregisterTreeDataProvider': {
+				const view = this._getOrCreateTreeView(msg.viewId);
+				if (view) { view.dataProvider = undefined; }
+				break;
+			}
+			case 'treeViewRefresh':
+				void this._getOrCreateTreeView(msg.viewId)?.refresh();
+				break;
 			case 'createTreeView':
 				this._onCreateTreeView(msg.viewId, msg.canSelectMany);
 				break;
@@ -1319,7 +1323,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private _onExecuteWorkbenchCommand(reqId: number, command: string, args: any[]): void {
-		this.commandService.executeCommand(command, ...(args || [])).then(
+		const workbenchCommand = command === 'setContext' ? '_setContext' : command;
+		this.commandService.executeCommand(workbenchCommand, ...(args || [])).then(
 			(result) => {
 				const editorState = this._getActiveEditorState();
 				this._send({ id: this._nextId(), type: 'workbenchCommandResult', params: { reqId, result: result ?? null, editorState } });
@@ -2199,13 +2204,17 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	private async _provideHover(model: ITextModel, position: Position): Promise<Hover | null> {
 		try {
-			const result = await this._request<{ contents: any[]; range?: any } | null>('provideHover', modelToParams(model, position));
+			const result = await this._request<{ contents: Array<Hover['contents'][number] | string>; range?: any } | null>('provideHover', modelToParams(model, position));
 			if (!result?.contents?.length) {
 				return this._fallbackHover(model, position);
 			}
+			const word = result.range ? null : model.getWordAtPosition(position);
 			return {
-				contents: result.contents.map(c => ({ value: typeof c === 'string' ? c : String(c?.value ?? '') })),
-				range: result.range ? toVscRange(result.range) : undefined,
+				contents: result.contents.map(content => typeof content === 'string' ? { value: content } : content),
+				range: result.range ? toVscRange(result.range) : new Range(
+					position.lineNumber, word?.startColumn ?? position.column,
+					position.lineNumber, word?.endColumn ?? position.column,
+				),
 			};
 		} catch (error) {
 			if (this._shouldLogFailureBurst('hover-error', 3000)) {
@@ -2505,20 +2514,24 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 
+	private _canSyncExtHostDocument(scheme: string): boolean {
+		return isSyncedModelScheme(scheme) || this._virtualDocuments.has(scheme);
+	}
+
 	private _syncOpenDocuments(): void {
 		if (!this._documentsSyncInitialized) {
 			this._documentsSyncInitialized = true;
 			this._register(this.modelService.onModelAdded(model => {
-				if (isSyncedModelScheme(model.uri.scheme)) {
+				if (this._canSyncExtHostDocument(model.uri.scheme)) {
 					this._notifyDocumentOpened(model);
 					this._trackDocumentChanges(model);
 				}
 			}));
 			this._register(this.modelService.onModelRemoved(model => {
-				if (!isSyncedModelScheme(model.uri.scheme)) {
+				const uri = model.uri.toString();
+				if (!this._hostDocumentVersions.has(uri)) {
 					return;
 				}
-				const uri = model.uri.toString();
 				this._hostDocumentVersions.delete(uri);
 				const listener = this._modelContentListeners.get(uri);
 				if (listener) {
@@ -2537,7 +2550,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		for (const model of this.modelService.getModels()) {
-			if (isSyncedModelScheme(model.uri.scheme)) {
+			if (this._canSyncExtHostDocument(model.uri.scheme)) {
 				this._notifyDocumentOpened(model);
 				this._trackDocumentChanges(model);
 			}
@@ -2556,6 +2569,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				languageId: model.getLanguageId(),
 				version: model.getVersionId(),
 				text,
+				isDirty: this.textFileService.isDirty(model.uri),
 			},
 		});
 	}
@@ -2588,6 +2602,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				params: {
 					uri: model.uri.toString(),
 					version,
+					isDirty: this.textFileService.isDirty(model.uri),
 					...(snapshot ? { text: model.getValue() } : { previousVersion }),
 					changes,
 				},
@@ -2601,6 +2616,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			return;
 		}
 		this._activeEditorSyncInitialized = true;
+		this._register(this.workspaceContextService.onDidChangeWorkspaceFolders(() => this._sendWorkspaceFolders()));
 		this._register(this.editorService.onDidActiveEditorChange(() => {
 			if (this._connected) {
 				this._sendActiveEditor();
@@ -2608,10 +2624,16 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}));
 	}
 
+	private _sendWorkspaceFolders(): void {
+		const workspaceFolders = this.workspaceContextService.getWorkspace().folders
+			.filter(folder => folder.uri.scheme === 'file').map(folder => folder.uri.fsPath);
+		this._send({ id: this._nextId(), type: 'initialize', params: { workspaceFolders } });
+	}
+
 	private _sendActiveEditor(): void {
 		const editor = this.editorService.activeTextEditorControl;
 		const model = editor && 'getModel' in editor ? (editor as any).getModel() as ITextModel | null : null;
-		if (model?.uri && isSyncedModelScheme(model.uri.scheme)) {
+		if (model?.uri && this._canSyncExtHostDocument(model.uri.scheme)) {
 			this._send({
 				id: this._nextId(),
 				type: 'activeEditorChanged',
@@ -2637,7 +2659,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		const shouldTrack = (editor: ICodeEditor): boolean => {
 			if ((editor as any).isSimpleWidget) {return false;}
 			const model = editor.getModel();
-			return !!model && isSyncedModelScheme(model.uri.scheme);
+			return !!model && this._canSyncExtHostDocument(model.uri.scheme);
 		};
 
 		const getEditorState = (editor: ICodeEditor) => {
@@ -2687,7 +2709,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			listeners.push(editor.onDidChangeCursorSelection((e) => {
 				if (!this._connected) {return;}
 				const model = editor.getModel();
-				if (!model || !isSyncedModelScheme(model.uri.scheme)) {return;}
+				if (!model || !this._canSyncExtHostDocument(model.uri.scheme)) {return;}
 				const allSelections = editor.getSelections() || [];
 				this._send({
 					id: this._nextId(),
@@ -2896,12 +2918,15 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 
-	private async _onShowTextDocument(uri: string, _options?: any): Promise<void> {
+	private async _onShowTextDocument(uri: string, options?: { preview?: boolean; preserveFocus?: boolean }): Promise<void> {
 		if (!uri) {
 			return;
 		}
 		try {
-			await this.editorService.openEditor({ resource: URI.parse(uri) });
+			await this.editorService.openEditor({
+				resource: URI.parse(uri),
+				options: { pinned: options?.preview === undefined ? undefined : !options.preview, preserveFocus: options?.preserveFocus },
+			});
 		} catch {
 			// best-effort
 		}
@@ -2910,9 +2935,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	private async _onShowQuickPick(requestId: number, items: string[], options: any): Promise<void> {
 		try {
-			const pickItems = items.map(label => ({ label }));
-			const picked = await this.quickInputService.pick(pickItems, { placeHolder: options?.placeHolder });
-			const value = picked ? (picked as { label: string }).label : undefined;
+			const pickItems = items.map((label, index) => ({ label, index }));
+			const placeHolder = options?.placeHolder ?? options?.placeholder;
+			const value = options?.canPickMany
+				? (await this.quickInputService.pick(pickItems, { placeHolder, canPickMany: true }))?.map(item => item.index)
+				: (await this.quickInputService.pick(pickItems, { placeHolder }))?.index;
 			this._send({ id: this._nextId(), type: 'messageResponse', params: { requestId, value } });
 		} catch {
 			this._send({ id: this._nextId(), type: 'messageResponse', params: { requestId, value: undefined } });
@@ -3394,7 +3421,23 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private _onRegisterTreeDataProvider(viewId: string): void {
-		this._getOrCreateTreeView(viewId);
+		const tree = this._getOrCreateTreeView(viewId);
+		if (!tree) { return; }
+		tree.dataProvider = {
+			getChildren: async element => {
+				const items = await this._request<Array<Omit<_ITreeItem, 'label'> & { label?: string | _ITreeItem['label'] }>>(
+					'getTreeChildren', { viewId, handle: element?.handle },
+				);
+				return items.map(item => ({
+					...item,
+					label: typeof item.label === 'string' ? { label: item.label } : item.label,
+					command: item.command && {
+						id: '_sidex.extHost.executeTreeItem', title: item.command.title, originalId: item.command.id,
+						arguments: [viewId, item.handle],
+					},
+				}));
+			},
+		};
 		this._send({ id: this._nextId(), type: 'activateByEvent', params: { event: `onView:${viewId}` } });
 	}
 
@@ -3403,7 +3446,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		if (tv && canSelectMany) {
 			tv.canSelectMany = canSelectMany;
 		}
-		this._send({ id: this._nextId(), type: 'activateByEvent', params: { event: `onView:${viewId}` } });
+		this._onRegisterTreeDataProvider(viewId);
 	}
 
 	private _onTreeViewUpdate(viewId: string, msg: any): void {
