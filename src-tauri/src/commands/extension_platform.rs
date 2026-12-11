@@ -929,6 +929,10 @@ pub async fn extension_platform_restart(
     app: AppHandle,
     supervisor: tauri::State<'_, crate::commands::ext_host::ExtensionPlatformSupervisor>,
 ) -> Result<serde_json::Value, String> {
+    use tauri::Emitter;
+
+    let mut bootstrap_result = supervisor.bootstrap_result.lock().await;
+    *bootstrap_result = None;
     let paths = extension_search_paths(&app);
     let manifests = scan_extensions(&app, &paths);
     let descriptions = build_extension_descriptions(&app, &manifests);
@@ -939,7 +943,11 @@ pub async fn extension_platform_restart(
         .map(|p| p.to_string_lossy().to_string())
         .collect();
     let _ = supervisor.restart(&app, &init_data_json, &search_paths)?;
-    extension_platform_status(app, supervisor).await
+    let status = extension_platform_status(app.clone(), supervisor).await?;
+    if let Err(error) = app.emit("sidex-js-extension-host-restarted", &status) {
+        log::warn!("[ExtPlatform] Could not broadcast extension host restart: {error}");
+    }
+    Ok(status)
 }
 
 #[tauri::command]

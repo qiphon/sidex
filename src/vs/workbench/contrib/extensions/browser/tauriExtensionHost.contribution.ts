@@ -1,10 +1,11 @@
+import { localize } from '../../../../nls.js';
 import { modulePathAtPosition } from '../../../../editor/common/core/modulePathAt.js';
 import { dirname, joinPath } from '../../../../base/common/resources.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { startupSpan } from '../../../../../startup-log.js';
-import { Sequencer } from '../../../../base/common/async.js';
+import { DeferredPromise, raceTimeout, Sequencer } from '../../../../base/common/async.js';
 import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
-import { DisposableMap, Disposable, IDisposable } from '../../../../base/common/lifecycle.js';
+import { DisposableMap, Disposable, IDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import type { IWorkbenchContribution } from '../../../common/contributions.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
@@ -60,6 +61,7 @@ import { URI } from '../../../../base/common/uri.js';
 import { Range } from '../../../../editor/common/core/range.js';
 import {
 	bootstrapExtensionPlatform,
+	restartExtensionPlatform,
 	wasmSyncDocument,
 	wasmApplyDocumentChanges,
 	wasmCloseDocument,
@@ -73,6 +75,7 @@ import {
 	wasmTypescriptDiagnostics,
 	wasmNativeProvider,
 	type IExtensionPlatformBootstrap,
+	type IExtensionPlatformStatus,
 	type IExtensionManifestSummary,
 } from './extensionPlatformClient.js';
 import { ProviderRequestQueue } from './providerRequestQueue.js';
@@ -176,6 +179,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _connected = false;
 	private _handshakeSeen = false;
 	private _workerReady = false;
+	private _desktopRestart: Promise<void> | undefined;
+	private _restartedSessionId: string | undefined;
+	private _restartWorkerReady: DeferredPromise<boolean> | undefined;
 	private readonly _pendingInstalledExtensions = new Map<string, InstallExtensionResult>();
 	private _handshakeTimer: ReturnType<typeof setTimeout> | undefined;
 	private readonly _virtualRefreshes = new WeakMap<ITextModel, object>();
@@ -184,7 +190,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private readonly _providerRequestQueue = new ProviderRequestQueue();
 	private _documentsSyncInitialized = false;
 	private _activeEditorSyncInitialized = false;
-	private _editorTrackingInitialized = false;
+	private _updateTrackedEditors: (() => void) | undefined;
 	private _initialEditorsDeltaSent = false;
 	private _trackedEditors = new Map<string, { editor: ICodeEditor; uri: string; listeners: IDisposable[] }>();
 	private _activeTrackedEditorId: string | null = null;
@@ -201,6 +207,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _treeViews = new Map<string, TreeView>();
 	private _registeredCommands = new Map<string, IDisposable>();
 	private _webviewViewDisposables = new Map<string, IDisposable>();
+	private readonly _webviewViewsToRestore = new Set<string>();
 
 	constructor(
 		@IFileService private readonly fileService: IFileService,
@@ -240,6 +247,23 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		if ((globalThis as any).__SIDEX_TAURI__ !== true) {
 			return;
 		}
+		this._register(CommandsRegistry.registerCommand('_sidex.extHost.restart', () =>
+			this.progressService.withProgress({
+				location: ProgressLocation.Window,
+				title: localize('restartSideXExtensionHost', 'Restarting Extension Host…'),
+			}, () => this._restartDesktopHost())));
+		const closeOnUnload = () => {
+			const socket = this._ws;
+			this._ws = undefined;
+			socket?.close(1000, 'page-unload');
+		};
+		window.addEventListener('beforeunload', closeOnUnload, { once: true });
+		this._register(toDisposable(() => window.removeEventListener('beforeunload', closeOnUnload)));
+		void listen<IExtensionPlatformStatus>('sidex-js-extension-host-restarted', ({ payload }) => {
+			this._acceptRestartedHost(payload);
+		}).then(unlisten => this._register(toDisposable(unlisten)), error => {
+			this.logService.warn('[ExtHost] Could not listen for shared host restarts', error);
+		});
 		this._register(CommandsRegistry.registerCommand('_sidex.extHost.executeTreeItem', (_accessor, viewId: string, handle: string) =>
 			this._request('executeTreeItem', { viewId, handle })));
 		this._register(this.extensionManagementService.onDidInstallExtensions((results) => {
@@ -272,10 +296,12 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			this.logService.info(`[ExtHost] platform bootstrap complete js_transport=${bootstrap.transport.kind} elapsed_ms=${Date.now() - started}`);
 			stage = 'apply-bootstrap';
 			this._applyBootstrap(bootstrap);
-			if (bootstrap.transport.endpoint) {
-				this._connect(bootstrap.transport.endpoint);
-			} else {
-				this.logService.warn('[ExtHost] JS extension host unavailable; no transport returned by native bootstrap');
+			if (!this._restartedSessionId) {
+				if (bootstrap.transport.endpoint) {
+					this._connect(bootstrap.transport.endpoint);
+				} else {
+					this.logService.warn('[ExtHost] JS extension host unavailable; no transport returned by native bootstrap');
+				}
 			}
 		} catch (error) {
 			this.logService.warn(`[ExtHost] platform bootstrap failed stage=${stage} elapsed_ms=${Date.now() - started}`, error);
@@ -895,6 +921,83 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 	}
 
+	private _restartDesktopHost(): Promise<void> {
+		if (!this._desktopRestart) {
+			this._desktopRestart = (async () => {
+				const ready = this._restartWorkerReady = new DeferredPromise<boolean>();
+				const status = await restartExtensionPlatform();
+				if (!this._acceptRestartedHost(status)) {
+					throw new Error('SideX could not start the JavaScript extension host.');
+				}
+				if (!await raceTimeout(ready.p, 40000)) {
+					throw new Error('The restarted JavaScript extension host did not respond. See the SideX logs for details.');
+				}
+				this.logService.info('[ExtHost] JavaScript extension host restarted');
+			})().finally(() => {
+				this._restartWorkerReady = undefined;
+				this._desktopRestart = undefined;
+			});
+		}
+		return this._desktopRestart;
+	}
+
+	private _acceptRestartedHost(status: IExtensionPlatformStatus): boolean {
+		if (!status.running || !status.port || !status.sessionId) {
+			return false;
+		}
+		// The native event and the command reply describe the same session.
+		if (this._restartedSessionId !== status.sessionId) {
+			this._restartedSessionId = status.sessionId;
+			this._replaceHostConnection(status.port);
+		}
+		return true;
+	}
+
+	private _replaceHostConnection(port: number): void {
+		clearTimeout(this._reconnectTimer);
+		this._reconnectTimer = undefined;
+		clearTimeout(this._handshakeTimer);
+		clearTimeout(this._capabilityRetryTimer);
+		this._capabilityRetryTimer = undefined;
+		const oldSocket = this._ws;
+		this._ws = undefined;
+		this._connected = false;
+		this._handshakeSeen = false;
+		this._workerReady = false;
+		this._reconnectAttempts = 0;
+		oldSocket?.close();
+		this._rejectPending('extension host restarted');
+		this._extensionMessageRequests.clear();
+		this._registeredCommands.forEach(registration => registration.dispose());
+		this._registeredCommands.clear();
+		this._typeOverrideInstalled = false;
+		this._providerRegistrations.forEach(registration => registration.dispose());
+		this._providerRegistrations = [];
+		this._virtualDocuments.clearAndDisposeAll();
+		this._decorationTypes.forEach(registration => registration.dispose());
+		this._decorationTypes.clear();
+		this._statusBarItems.forEach(item => item.dispose());
+		this._statusBarItems.clear();
+		this._langConfigDisposables.forEach(registration => registration.dispose());
+		this._langConfigDisposables.clear();
+		this._webviewPanels.forEach(panel => panel.dispose());
+		this._webviewPanels.clear();
+		for (const viewId of this._webviewViewDisposables.keys()) {
+			this._webviewViewsToRestore.add(viewId);
+		}
+		this._activeProgressResolvers.forEach(resolve => resolve());
+		this._activeProgressResolvers.clear();
+		for (const watcherId of this._activeWatches.keys()) {
+			this._onStopFileWatch(watcherId);
+		}
+		this._hostDocumentVersions.clear();
+		this._trackedEditors.forEach(entry => entry.listeners.forEach(listener => listener.dispose()));
+		this._trackedEditors.clear();
+		this._activeTrackedEditorId = null;
+		this._initialEditorsDeltaSent = false;
+		this._connect(`ws://127.0.0.1:${port}/`);
+	}
+
 	private _connect(endpoint: string): void {
 		try {
 			const url = new URL(endpoint);
@@ -911,15 +1014,16 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			}, 10000);
 
 			ws.onopen = () => {
+				if (this._ws !== ws) { return; }
 				this._connected = true;
 				this._handshakeSeen = false;
 				this._workerReady = false;
-				this._reconnectAttempts = 0;
 				this.logService.info('[ExtHost] WebSocket open; waiting for handshake');
 				this._sendWorkspaceFolders();
 			};
 
 			ws.onmessage = (event) => {
+				if (this._ws !== ws) { return; }
 				try {
 					this._handleMessage(JSON.parse(event.data as string));
 				} catch { /* ignore malformed messages */ }
@@ -928,6 +1032,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			ws.onerror = () => { /* handled by onclose */ };
 
 			ws.onclose = ({ code }) => {
+				if (this._ws !== ws) { return; }
 				clearTimeout(this._handshakeTimer);
 				this.logService.info(`[ExtHost] WebSocket closed code=${code} opened=${this._connected} handshake_received=${this._handshakeSeen}`);
 				this._ws = undefined;
@@ -939,12 +1044,6 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._scheduleReconnect();
 			};
 
-			window.addEventListener('beforeunload', () => {
-				if (this._ws?.readyState === WebSocket.OPEN) {
-					this._ws.close(1000, 'page-unload');
-					this._ws = undefined;
-				}
-			}, { once: true });
 		} catch {
 			this.logService.warn('[ExtHost] Could not open the JS extension host WebSocket');
 			this._scheduleReconnect();
@@ -1489,11 +1588,18 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	private _onRegisterWebviewViewProvider(viewId: string): void {
 		if (this._webviewViewDisposables.has(viewId)) {
+			if (this._webviewViewsToRestore.delete(viewId)) {
+				const handles = (this as any)[`_wvvHandles_${viewId}`] as Map<string, { title?: string }>;
+				for (const [webviewHandle, { title }] of handles) {
+					void this._request('resolveWebviewView', { viewId, webviewHandle, title }, { timeoutMs: 30000 })
+						.catch(error => this.logService.warn(`[ExtHost] Could not restore webview ${viewId}`, error));
+				}
+			}
 			return;
 		}
 		this.logService.info(`[ExtHost] registerWebviewViewProvider: ${viewId}`);
 
-		const webviewHandles = new Map<string, { webview: any; listeners: IDisposable[] }>();
+		const webviewHandles = new Map<string, { webview: any; title?: string; listeners: IDisposable[] }>();
 
 		const registration = this.webviewViewService.register(viewId, {
 			resolve: async (webviewView, _cancellation) => {
@@ -1516,7 +1622,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					});
 				}));
 
-				webviewHandles.set(webviewHandle, { webview: webviewView.webview, listeners });
+				listeners.push(webviewView.onDispose(() => {
+					webviewHandles.delete(webviewHandle);
+					listeners.forEach(listener => listener.dispose());
+				}));
+				webviewHandles.set(webviewHandle, { webview: webviewView.webview, title: webviewView.title, listeners });
 
 				await this._request('resolveWebviewView', {
 					viewId,
@@ -1596,8 +1706,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._capabilityRetryTimer = undefined;
 		this.logService.info(`[ExtHost] handshake received extensions=${msg.extensionCount}; waiting for extension worker state`);
 
-		// Clear stale panels before exposing commands that may immediately open one.
-		void this._request('resetPanels', {}, { timeoutMs: 3000, allowBeforeHandshake: true }).catch(() => {});
+		// A fresh supervisor has no panels to clear. Resetting it from another
+		// window would close panels that had already reopened after the restart.
+		if (!this._restartedSessionId) {
+			void this._request('resetPanels', {}, { timeoutMs: 3000, allowBeforeHandshake: true }).catch(() => {});
+		}
 		for (const extension of msg.extensions) {
 			for (const command of extension.commands ?? []) {
 				this._onCommandRegistered(command);
@@ -1624,6 +1737,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			for (const ext of msg.extensions) {
 				this._send({ id: this._nextId(), type: 'activateExtension', params: { extensionId: ext.id } });
 			}
+			void this._restartWorkerReady?.complete(true);
 			setTimeout(() => {
 				if (socket === this._ws && this._handshakeSeen && !this._capabilitiesQueried) {
 					this._queryAndRegisterProviders();
@@ -1657,6 +1771,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				}
 				const kiloCmds = state.commands.filter(c => c.startsWith('kilo-code'));
 				this._workerReady = true;
+				this._reconnectAttempts = 0;
 				for (const [key, result] of this._pendingInstalledExtensions) {
 					this._pendingInstalledExtensions.delete(key);
 					void this._hotLoadInstalledExtension(result);
@@ -1668,10 +1783,10 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				}
 				return true;
 			},
-			() => {
+			(error) => {
 				trace.failed();
 				if (socket === this._ws) {
-					this.logService.warn(`[ExtHost] JS extension host did not confirm readiness: getExtensionState failed elapsed_ms=${Date.now() - started}`);
+					this.logService.warn(`[ExtHost] JS extension host did not confirm readiness: getExtensionState failed elapsed_ms=${Date.now() - started}`, error);
 				}
 				return false;
 			}
@@ -2648,8 +2763,10 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private _startEditorTracking(): void {
-		if (this._editorTrackingInitialized) {return;}
-		this._editorTrackingInitialized = true;
+		if (this._updateTrackedEditors) {
+			this._updateTrackedEditors();
+			return;
+		}
 
 		const getEditorId = (editor: ICodeEditor): string => {
 			const model = editor.getModel();
@@ -2849,6 +2966,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 			sendDelta(removed, added, activeChanged);
 		};
+
+		this._updateTrackedEditors = updateState;
 
 		const handleAddedEditor = (editor: ICodeEditor) => {
 			const listeners: IDisposable[] = [];
@@ -3054,6 +3173,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _tauriWatchUnlisten: (() => void) | undefined;
 
 	private async _onStartFileWatch(watcherId: number, paths: string[], pattern: string, recursive: boolean): Promise<void> {
+		const socket = this._ws;
 		try {
 			const { invoke } = await import('@tauri-apps/api/core');
 
@@ -3073,6 +3193,10 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					emit_content: false,
 				},
 			});
+			if (this._ws !== socket) {
+				await invoke('watch_stop', { id: tauriWatchId });
+				return;
+			}
 			this._activeWatches.set(watcherId, tauriWatchId);
 			this.logService.info(`[ExtHost] File watch ${watcherId} started (tauri=${tauriWatchId}) for ${pattern}`);
 

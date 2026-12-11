@@ -57,7 +57,7 @@ import { IQuickInputService, IQuickPickItem } from '../../../platform/quickinput
 import { IUserDataProfileService } from '../../services/userDataProfile/common/userDataProfile.js';
 import { IEditorService } from '../../services/editor/common/editorService.js';
 import product from '../../../platform/product/common/product.js';
-import { CommandsRegistry } from '../../../platform/commands/common/commands.js';
+import { CommandsRegistry, ICommandService } from '../../../platform/commands/common/commands.js';
 import { IEnvironmentService } from '../../../platform/environment/common/environment.js';
 import { IProductService } from '../../../platform/product/common/productService.js';
 import { IDefaultAccountService } from '../../services/accounts/browser/nullDefaultAccount.js';
@@ -817,8 +817,13 @@ class RestartExtensionHostAction extends Action2 {
 
 	async run(accessor: ServicesAccessor): Promise<void> {
 		const extensionService = accessor.get(IExtensionService);
-		await extensionService.stopExtensionHosts();
-		extensionService.startExtensionHosts();
+		if (await extensionService.stopExtensionHosts(localize('restartExtensionHostReason', 'Restart Extension Host'))) {
+			const desktop = (globalThis as { __SIDEX_TAURI__?: boolean }).__SIDEX_TAURI__;
+			await Promise.all([
+				desktop ? accessor.get(ICommandService).executeCommand('_sidex.extHost.restart') : undefined,
+				extensionService.startExtensionHosts(),
+			]);
+		}
 	}
 }
 
