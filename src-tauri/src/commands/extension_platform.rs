@@ -943,6 +943,8 @@ pub async fn extension_platform_restart(
         .map(|p| p.to_string_lossy().to_string())
         .collect();
     let _ = supervisor.restart(&app, &init_data_json, &search_paths)?;
+    drop(bootstrap_result);
+
     let status = extension_platform_status(app.clone(), supervisor).await?;
     if let Err(error) = app.emit("sidex-js-extension-host-restarted", &status) {
         log::warn!("[ExtPlatform] Could not broadcast extension host restart: {error}");
