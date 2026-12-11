@@ -65,7 +65,7 @@ export function createBrowserAboutDialogDetails(productService: IProductService)
 		return localize(
 			'aboutDetail',
 			'Version: {0}\nCommit: {1}\nDate: {2}\nBrowser: {3}',
-			productService.version || 'Unknown',
+			__SIDEX_APP_VERSION__,
 			productService.commit || 'Unknown',
 			productService.date
 				? `${productService.date}${useAgo ? ' (' + fromNow(new Date(productService.date), true) + ')' : ''}`

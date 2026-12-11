@@ -1406,18 +1406,18 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 
 		this._setAriaLabel(xterm.raw, this._instanceId, this._title);
 
-		if (isMacintosh && (isSafari || isWebkitWebView)) {
-			const input = new WebKitTerminalInput();
+		const webKitInput = isMacintosh && (isSafari || isWebkitWebView) ? new WebKitTerminalInput() : undefined;
+		if (webKitInput) {
 			const textarea = xterm.raw.textarea;
 			// Capture on the parent before xterm handles keydown on the textarea.
-			this._register(dom.addDisposableListener(xterm.raw.element, 'keydown', () => input.keyDown(), true));
-			this._register(xterm.raw.onKey(() => input.keyHandled()));
+			this._register(dom.addDisposableListener(xterm.raw.element, 'keydown', () => webKitInput.keyDown(), true));
+			this._register(xterm.raw.onKey(() => webKitInput.keyHandled()));
 			for (const type of ['keyup', 'blur', 'compositionstart', 'compositionend']) {
-				this._register(dom.addDisposableListener(textarea, type, () => input.reset()));
+				this._register(dom.addDisposableListener(textarea, type, () => webKitInput.reset(type !== 'keyup')));
 			}
 			this._register(dom.addDisposableListener(textarea, 'beforeinput', (event: InputEvent) => {
 				if (!this._isExiting && !xterm.raw.options.disableStdin && !xterm.raw.options.screenReaderMode) {
-					input.beforeInput(event, text => xterm.raw.input(text, true));
+					webKitInput.beforeInput(event, text => xterm.raw.input(text, true));
 				}
 			}));
 		}
@@ -1487,8 +1487,11 @@ export class TerminalInstance extends Disposable implements ITerminalInstance {
 				return false;
 			}
 
-			if (isMacintosh && (isSafari || isWebkitWebView) &&
-				handleMacTerminalInterrupt(event, data => xterm.raw.input(data, true))) {
+			if (webKitInput && handleMacTerminalInterrupt(event, data => xterm.raw.input(data, true))) {
+				return false;
+			}
+			if (webKitInput && !xterm.raw.options.disableStdin && !xterm.raw.options.screenReaderMode &&
+				webKitInput.sendPrintableKey(event, text => xterm.raw.input(text, true))) {
 				return false;
 			}
 			return true;

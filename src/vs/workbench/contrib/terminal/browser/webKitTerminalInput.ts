@@ -3,6 +3,7 @@
 export class WebKitTerminalInput {
 	private pending = false;
 	private handled = false;
+	private deadKeyPending = false;
 
 	keyDown(): void {
 		this.pending = true;
@@ -13,8 +14,37 @@ export class WebKitTerminalInput {
 		this.handled = true;
 	}
 
-	reset(): void {
+	reset(endComposition = false): void {
 		this.pending = false;
+		if (endComposition) {
+			this.deadKeyPending = false;
+		}
+	}
+
+	// Ordinary printable keys have their final text on keydown. WKWebView
+	// can omit the later keypress and text events, especially with overlapping
+	// keystrokes. Leave IME, Option, and control keys to the normal handlers.
+	sendPrintableKey(event: KeyboardEvent, send: (text: string) => void): boolean {
+		if (event.type !== 'keydown') {
+			return false;
+		}
+		if (event.key === 'Dead') {
+			this.deadKeyPending = true;
+			return false;
+		}
+		if (event.defaultPrevented || !event.cancelable ||
+			event.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey ||
+			!/^[ -~]$/.test(event.key)) {
+			return false;
+		}
+		if (this.deadKeyPending) {
+			this.deadKeyPending = false;
+			return false;
+		}
+		this.keyHandled();
+		event.preventDefault();
+		send(event.key);
+		return true;
 	}
 
 	beforeInput(event: InputEvent, send: (text: string) => void): void {
@@ -22,7 +52,7 @@ export class WebKitTerminalInput {
 			event.inputType !== 'insertText' || !event.data) {
 			return;
 		}
-		this.reset();
+		this.reset(true);
 		event.preventDefault();
 		if (!this.handled) {
 			send(event.data);

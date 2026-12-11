@@ -39,3 +39,17 @@ test('the production build and exported diagnostics use the SideX app version', 
   assert.equal(result?.config.define?.__SIDEX_APP_VERSION__, JSON.stringify(version));
   assert.match(read(chatRoot + 'sidexChatView.ts'), /const diagnostics = \{\s*version: __SIDEX_APP_VERSION__,/);
 });
+
+test('the workbench About dialog uses the SideX version rather than the extension API version', () => {
+  const source = read('src/vs/workbench/browser/parts/dialogs/dialog.ts');
+  const js = ts.transpileModule(source.slice(source.indexOf('export function createBrowserAboutDialogDetails'))
+    .replace('export function', 'function'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const createAbout = new Function('__SIDEX_APP_VERSION__', 'localize', 'navigator',
+    js + '; return createBrowserAboutDialogDetails;')(
+    version, (_key, template, appVersion) => template.replace('{0}', appVersion), { userAgent: 'test' });
+  const dialog = createAbout({ nameLong: 'SideX', version: '1.110.0' });
+  assert.match(dialog.details, new RegExp('^Version: ' + version.replaceAll('.', '\\.') + '\\n'));
+  assert.equal(dialog.detailsToCopy, dialog.details);
+});
