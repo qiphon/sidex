@@ -1,4 +1,4 @@
-//! Baidu directory OAuth. Only the system browser receives the authorization URL.
+//! Baidu browser OAuth. Only the system browser receives the authorization URL.
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -13,6 +13,7 @@ pub(super) const REDIRECT: &str = "http://127.0.0.1:8787/oauth/callback";
 const TIMEOUT: Duration = Duration::from_secs(360);
 
 pub(super) struct Attempt {
+    pub standard: bool,
     pub id: String,
     pub url: Url,
     pub state: String,
@@ -22,16 +23,27 @@ pub(super) struct Attempt {
     worker: Option<thread::JoinHandle<()>>,
 }
 
+fn authorization_url(app_key: &str, state: &str, standard: bool) -> Url {
+    let mut url = if standard {
+        Url::parse("https://openapi.baidu.com/oauth/2.0/authorize").unwrap()
+    } else {
+        let mut url = Url::parse("https://pan.baidu.com/union/oauth/authorize").unwrap();
+        url.query_pairs_mut().append_pair("authorization_type", "directory");
+        url
+    };
+    url.query_pairs_mut().extend_pairs([
+        ("client_id", app_key), ("redirect_uri", REDIRECT),
+        ("response_type", "code"), ("scope", "basic,netdisk"), ("state", state),
+    ]);
+    url
+}
+
 impl Attempt {
-    pub fn start(app_key: &str) -> Result<Self, String> {
+    pub fn start(app_key: &str, standard: bool) -> Result<Self, String> {
         let listener = TcpListener::bind(HOST).map_err(|_| "无法监听本机 8787 端口，请关闭占用该端口的程序")?;
         listener.set_nonblocking(true).map_err(|_| "无法启动本机授权")?;
         let state = format!("{:032x}", rand::random::<u128>());
-        let mut url = Url::parse("https://pan.baidu.com/union/oauth/authorize").unwrap();
-        url.query_pairs_mut().extend_pairs([
-            ("authorization_type", "directory"), ("client_id", app_key), ("redirect_uri", REDIRECT),
-            ("response_type", "code"), ("scope", "basic,netdisk"), ("state", state.as_str()),
-        ]);
+        let url = authorization_url(app_key, &state, standard);
         let (tx, result) = mpsc::channel();
         let (cancel, stop) = mpsc::channel();
         let deadline = Instant::now() + TIMEOUT;
@@ -55,7 +67,7 @@ impl Attempt {
                 }
             }
         }).map_err(|_| "无法启动本机授权")?;
-        Ok(Self { id: super::runtime::random_id(), url, state, deadline, result, cancel: Some(cancel), worker: Some(worker) })
+        Ok(Self { standard, id: super::runtime::random_id(), url, state, deadline, result, cancel: Some(cancel), worker: Some(worker) })
     }
 
     pub fn poll(&self) -> Result<Option<String>, String> {
@@ -101,4 +113,24 @@ fn read_callback(stream: &mut TcpStream, state: &str) -> Option<Result<String, S
     let code = fields.get("code")?;
     if code.is_empty() || code.len() > 4096 { return None; }
     Some(Ok(code.to_string()))
+}
+
+#[test]
+fn standard_login_uses_a_distinct_endpoint_and_keeps_callback_protection() {
+    for standard in [false, true] {
+        let url = authorization_url("app+key", "fresh", standard);
+        let fields: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(fields["state"], "fresh");
+        assert_eq!(fields["redirect_uri"], REDIRECT);
+        assert_eq!(fields["client_id"], "app+key");
+        assert!(!fields.contains_key("client_secret"));
+        if standard {
+            assert_eq!(url.host_str(), Some("openapi.baidu.com"));
+            assert_eq!(url.path(), "/oauth/2.0/authorize");
+            assert!(!fields.contains_key("authorization_type"));
+        } else {
+            assert_eq!(url.host_str(), Some("pan.baidu.com"));
+            assert_eq!(fields["authorization_type"], "directory");
+        }
+    }
 }

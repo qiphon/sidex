@@ -70,6 +70,17 @@ fn personal_app_uses_only_the_vault_and_a_state_bound_local_callback() {
     assert!(callback(&params["state"]).contains("200"));
     assert!(runtime.poll_auth(id).is_err());
     assert!(runtime.auth_url(id).is_err());
+    let standard = runtime.begin_auth_with_mode(true).unwrap();
+    let next_id = standard["attemptId"].as_str().unwrap();
+    let next_url = url::Url::parse(&runtime.auth_url(next_id).unwrap()).unwrap();
+    assert_eq!(next_url.host_str(), Some("openapi.baidu.com"));
+    assert!(!next_url.as_str().contains("test-private-key"));
+    let next: std::collections::HashMap<_, _> = next_url.query_pairs().collect();
+    assert!(callback(&params["state"]).contains("400"));
+    assert_eq!(runtime.poll_auth(next_id).unwrap()["state"], "pending");
+    assert!(callback(&next["state"]).contains("200"));
+    assert!(runtime.poll_auth(next_id).is_err());
+    assert!(runtime.auth_url(next_id).is_err());
     for key in ["test-private-key", "test-app-key"] {
         assert!(!std::fs::read_to_string(root.join("backup/state.json")).unwrap_or_default().contains(key));
     }

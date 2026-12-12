@@ -210,10 +210,14 @@ impl BackupRuntime {
         json!({"linked":linked,"accountLabel":label,"enabled":linked && self.scheduler.enabled(),"state":if linked {"idle"}else{"login_required"},"cloudAvailable":configured,"authConfigured":configured,"keyConfigured":self.key().is_ok(),"schemaVersion":2,"lastSuccessMs":if linked {self.scheduler.last_success_ms()}else{None},"errorCode":self.error})
     }
     pub fn begin_auth(&mut self) -> Result<Value, String> {
+        self.begin_auth_with_mode(false)
+    }
+
+    pub fn begin_auth_with_mode(&mut self, standard: bool) -> Result<Value, String> {
         Self::app_name()?;
         let creds = self.credentials()?;
         self.attempt = None;
-        let attempt = Attempt::start(&creds.app_key)?;
+        let attempt = Attempt::start(&creds.app_key, standard)?;
         let id = attempt.id.clone();
         self.attempt = Some(attempt);
         Ok(json!({"attemptId":id}))
@@ -238,10 +242,10 @@ impl BackupRuntime {
     }
 
     fn exchange_data<'a>(reply: &'a Value, state: &str) -> Result<&'a Value, String> {
-        if reply["errno"].as_i64() != Some(0) {
+        if reply.get("error").is_some() || reply.get("errno").is_some_and(|v| v.as_i64() != Some(0)) {
             return Err("百度授权失败，请核对应用凭据和回调地址".into());
         }
-        let data = &reply["data"];
+        let data = reply.get("data").unwrap_or(reply);
         if let Some(raw) = data["redirect_uri"].as_str().filter(|s| !s.is_empty()) {
             let mut url = url::Url::parse(raw).map_err(|_| "百度返回的回调地址无效")?;
             let matches = url.query_pairs().filter(|(k, _)| k == "state").map(|(_, v)| v)
@@ -269,13 +273,22 @@ impl BackupRuntime {
             Ok(Some(code)) => code,
             Err(e) => { self.attempt = None; return Err(e); }
         };
+        let standard = attempt.standard;
         let state = attempt.state.clone();
         self.attempt = None;
         let creds = self.credentials()?;
-        let reply = ReqwestTransport::new()?.0.get("https://pan.baidu.com/xpan/oauth/get")
-            .query(&[("method","token"), ("client_id",&creds.app_key), ("client_secret",&creds.secret_key),
-                ("redirect_uri", REDIRECT), ("state",&state), ("code",&code)])
-            .send().map_err(|_| "连接百度失败")?.error_for_status().map_err(|_| "百度拒绝授权请求")?
+        let client = ReqwestTransport::new()?.0;
+        let mut params = vec![("client_id", creds.app_key.as_str()), ("client_secret", creds.secret_key.as_str()),
+            ("redirect_uri", REDIRECT), ("code", code.as_str())];
+        let request = if standard {
+            params.push(("grant_type", "authorization_code"));
+            client.post("https://openapi.baidu.com/oauth/2.0/token").form(&params)
+        } else {
+            client.get("https://pan.baidu.com/xpan/oauth/get")
+                .query(&params).query(&[("method", "token"), ("state", state.as_str())])
+        };
+        let reply = request.send().map_err(|_| "连接百度失败")?
+            .error_for_status().map_err(|_| "百度拒绝授权请求，请检查应用凭据及回调地址")?
             .json::<Value>().map_err(|_| "百度响应无效")?;
         let data = Self::exchange_data(&reply, &state)?;
         let auth = Self::local_token(data)?;
@@ -413,6 +426,17 @@ impl BackupRuntime {
 #[cfg(test)]
 mod baidu_config_tests {
     use super::*;
+
+    #[test]
+    fn flat_oauth_response_still_requires_permissions_and_rejects_errors() {
+        let mut reply = json!({"access_token":"test","scope":"basic netdisk","expires_in":3600});
+        let data = BackupRuntime::exchange_data(&reply, "fresh").unwrap();
+        assert!(BackupRuntime::local_token(data).is_ok());
+        reply["scope"] = json!("basic");
+        assert!(BackupRuntime::local_token(&reply).is_err());
+        reply["error"] = json!("invalid_grant");
+        assert!(BackupRuntime::exchange_data(&reply, "fresh").is_err());
+    }
 
     #[test]
     fn exchange_validates_the_returned_callback_and_granted_scope() {

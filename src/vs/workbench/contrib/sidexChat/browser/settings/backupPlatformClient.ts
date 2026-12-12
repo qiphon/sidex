@@ -28,7 +28,7 @@ export class BackupPlatformClient {
 	}
 	async configureApp(appKey: string, secretKey: string) { await this.invoke('backup_configure_app', { appKey, secretKey }); }
 	async forgetApp() { await this.invoke('backup_forget_app'); }
-	async beginAuth() { return pick(await this.invoke('backup_begin_auth'), ['attemptId']); }
+	async beginAuth(standard = false) { return pick(await this.invoke('backup_begin_auth', { standard }), ['attemptId']); }
 	async openAuth(attemptId: string) { await this.invoke('backup_open_auth', { attemptId }); }
 	async cancelAuth(attemptId: string) { await this.invoke('backup_cancel_auth', { attemptId }); }
 	async pollAuth(attemptId: string) { return pick(await this.invoke('backup_poll_auth', { attemptId }), ['linked', 'accountLabel', 'state']); }

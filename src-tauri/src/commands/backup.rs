@@ -84,8 +84,8 @@ pub async fn backup_forget_app(app: AppHandle) -> Result<(), String> {
     call(app, |r| r.forget_app()).await
 }
 #[tauri::command]
-pub async fn backup_begin_auth(app: AppHandle) -> Result<Value, String> {
-    call(app, |r| r.begin_auth()).await
+pub async fn backup_begin_auth(app: AppHandle, standard: Option<bool>) -> Result<Value, String> {
+    call(app, move |r| r.begin_auth_with_mode(standard.unwrap_or(false))).await
 }
 #[tauri::command]
 pub async fn backup_open_auth(app: AppHandle, attempt_id: String) -> Result<(), String> {

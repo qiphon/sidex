@@ -93,7 +93,8 @@ export class BackupSection implements SettingsSection {
 				await api.forgetApp(); appKey.value = ''; secretKey.value = ''; list.replaceChildren(); cursor = undefined;
 			}
 		});
-		button('登录百度网盘', async () => {
+		const login = async (standard: boolean) => {
+			if (standard && !window.confirm('标准授权可能允许访问应用目录以外的网盘文件。SideX 仅使用备份目录。是否继续？')) { return; }
 			const dialog = document.createElement('dialog');
 			dialog.style.cssText = 'max-width:460px;padding:24px;border:1px solid var(--vscode-widget-border);background:var(--vscode-editor-background);color:var(--vscode-editor-foreground)';
 			const heading = document.createElement('h2'); heading.textContent = '登录百度网盘';
@@ -114,13 +115,13 @@ export class BackupSection implements SettingsSection {
 			cancel.onclick = stop; dialog.addEventListener('cancel', event => { event.preventDefault(); stop(); });
 			try {
 				dialog.showModal();
-				const a = await api.beginAuth();
+				const a = await api.beginAuth(standard);
 				if (typeof a.attemptId !== 'string' || !a.attemptId) { throw new Error('无效的授权会话'); }
 				id = a.attemptId;
 				if (cancelled || this.disposed) { return; }
 				await api.openAuth(id);
 				reopen.disabled = false; reopen.onclick = () => { if (id && !cancelled) { void api.openAuth(id).catch(() => { message.textContent = '无法打开登录页，请重试。'; }); } };
-				message.textContent = '等待百度授权，完成后将自动验证网盘访问权限…';
+				message.textContent = standard ? '等待百度标准授权…' : '等待百度目录授权。如果网页提示“操作失败”，请取消登录后选择“使用标准授权登录”。';
 				for (let i = 0; i < 120; i++) {
 					await new Promise<void>(resolve => setTimeout(resolve, 3000));
 					if (cancelled || this.disposed) { return; }
@@ -133,7 +134,12 @@ export class BackupSection implements SettingsSection {
 				if (!completed && id) { await api.cancelAuth(id).catch(() => {}); }
 				if (dialog.open) { dialog.close(); } dialog.remove(); this.cancelLogin = undefined;
 			}
-		}, 'login');
+		};
+		button('登录百度网盘', () => login(false), 'login');
+		button('使用标准授权登录', () => login(true), 'login');
+		const hint = document.createElement('p');
+		hint.textContent = '若目录授权页提示“操作失败”，请取消登录后尝试标准授权。标准授权可能允许访问应用目录之外的文件。';
+		account.appendChild(hint);
 		button('设置备份密码', async () => {
 			if (!window.confirm('请妥善保存备份密码。更换密码后，旧备份仍需使用原密码才能恢复。')) { return; }
 			const value = key.value; key.value = ''; await api.configureKey(value);

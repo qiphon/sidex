@@ -57,3 +57,14 @@ test('application credentials go to a write-only native command', async () => {
   assert.deepEqual(calls, [['backup_configure_app',{appKey:'app',secretKey:'secret'}]]);
   assert.deepEqual(await api.status(), {});
 });
+
+test('standard Baidu authorization requires explicit selection and returns only an attempt ID', async () => {
+  const calls = [];
+  const api = new BackupPlatformClient(async (cmd, args) => {
+    calls.push([cmd, args]);
+    return { attemptId: 'new', url: 'private' };
+  });
+  assert.deepEqual(await api.beginAuth(), { attemptId: 'new' });
+  await api.beginAuth(true);
+  assert.deepEqual(calls, [['backup_begin_auth', { standard: false }], ['backup_begin_auth', { standard: true }]]);
+});
