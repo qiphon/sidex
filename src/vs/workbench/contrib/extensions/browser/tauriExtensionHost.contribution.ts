@@ -300,13 +300,37 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				if (bootstrap.transport.endpoint) {
 					this._connect(bootstrap.transport.endpoint);
 				} else {
-					this.logService.warn('[ExtHost] JS extension host unavailable; no transport returned by native bootstrap');
+					if (bootstrap.runtime.engine === 'bun') {
+						stage = 'retry-js-host';
+						await this._recoverMissingTransport();
+					} else {
+						this.notificationService.status('扩展宿主不可用，请检查 Bun 运行环境。', { hideAfter: 10000 });
+					}
 				}
 			}
 		} catch (error) {
 			this.logService.warn(`[ExtHost] platform bootstrap failed stage=${stage} elapsed_ms=${Date.now() - started}`, error);
 		} finally {
 			clearTimeout(pending);
+		}
+	}
+
+	private async _recoverMissingTransport(): Promise<void> {
+		if (this._store.isDisposed || this._restartedSessionId) { return; }
+		this.logService.warn('[ExtHost] No endpoint from Bun, retrying native bootstrap once');
+		// Bootstrap reuses a live supervisor. A forced restart would disrupt other windows.
+		try {
+			const { transport } = await bootstrapExtensionPlatform();
+			if (this._store.isDisposed || this._restartedSessionId) { return; }
+			if (transport.endpoint) {
+				this._connect(transport.endpoint);
+				return;
+			}
+		} catch (error) {
+			this.logService.warn('[ExtHost] Native bootstrap retry failed', error);
+		}
+		if (!this._store.isDisposed && !this._restartedSessionId) {
+			this.notificationService.status('扩展宿主启动失败，请运行 Developer: Restart Extension Host。', { hideAfter: 10000 });
 		}
 	}
 

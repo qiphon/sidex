@@ -72,6 +72,9 @@ else {
 			licenseName: 'MIT',
 			licenseUrl: 'https://github.com/Sidenai/sidex/blob/main/LICENSE',
 			serverLicenseUrl: 'https://github.com/Sidenai/sidex/blob/main/LICENSE',
+			extensionEnabledApiProposals: {
+				'ms-vscode.js-debug': ['portsAttributes', 'workspaceTrust', 'tunnels', 'browser']
+			},
 			extensionsGallery: {
 				serviceUrl: 'https://marketplace.siden.ai/api/gallery',
 				controlUrl: 'https://az764295.vo.msecnd.net/extensions/marketplace.json',

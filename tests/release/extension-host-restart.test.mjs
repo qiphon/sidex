@@ -101,3 +101,45 @@ test('a restarted process that never responds fails the command and permits anot
   await expect(fixture._restartDesktopHost()).rejects.toThrow('did not respond');
   expect(processCount).toBe(2);
 });
+
+test('SideX allows the four js-debug proposals without enabling unrelated extensions', () => {
+  const source = read('src/vs/platform/product/common/product.ts');
+  const configuration = source.slice(source.indexOf('Object.assign(product, {', source.indexOf('// Running out of sources', source.indexOf('// Web environment'))));
+  const product = {};
+  new Function('product', configuration.slice(0, configuration.indexOf('});') + 3))(product);
+  expect(product.extensionEnabledApiProposals?.['ms-vscode.js-debug']).toEqual(['portsAttributes', 'workspaceTrust', 'tunnels', 'browser']);
+  expect(product.extensionEnabledApiProposals?.['other.extension']).toBeUndefined();
+});
+
+test('a missing Bun endpoint retries once and never replaces a newer session', async () => {
+  const source = read('src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts');
+  const methods = source.slice(source.indexOf('private async _recoverMissingTransport('), source.indexOf('private async _hotLoadInstalledExtension'));
+  let attempts = 0;
+  const connected = [];
+  const Fixture = compile('class Fixture { ' + methods + ' }', {
+    bootstrapExtensionPlatform: async () => {
+      attempts++;
+      return { transport: { endpoint: attempts === 2 ? '' : 'ws://127.0.0.1:2345/' } };
+    },
+  });
+  const host = new Fixture();
+  host._store = { isDisposed: false };
+  host._connect = url => connected.push(url);
+  host.logService = { warn() {}, info() {} };
+  host.notificationService = { status: message => connected.push(message) };
+  await host._recoverMissingTransport();
+  expect(connected).toEqual(['ws://127.0.0.1:2345/']);
+  await host._recoverMissingTransport();
+  expect(connected[1]).toContain('Restart Extension Host');
+  const pending = host._recoverMissingTransport();
+  host._restartedSessionId = 'newer';
+  await pending;
+  expect(attempts).toBe(3);
+  expect(connected).toHaveLength(2);
+});
+
+test('extension server advertises its bound loopback port without releasing it first', () => {
+  const server = read('src-tauri/extension-host/server.cjs');
+  expect(server).toMatch(/server\.listen\(0, '127\.0\.0\.1',[\s\S]*?const port = server\.address\(\)\.port;[\s\S]*?process\.stdout\.write/);
+  expect(server).not.toContain('findFreePort');
+});

@@ -3,7 +3,6 @@
 if (!process.versions.bun) throw new Error('SideX extension server requires Bun');
 
 const http = require('http');
-const net = require('net');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -691,17 +690,6 @@ function scanExtensionsFallback(searchPaths) {
 
 // ── HTTP Server ─────────────────────────────────────────────────────────
 
-function findFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(0, '127.0.0.1', () => {
-      const port = srv.address().port;
-      srv.close(() => resolve(port));
-    });
-    srv.on('error', reject);
-  });
-}
-
 function log(msg) {
   process.stderr.write(`[ext-host] ${msg}\n`);
 }
@@ -709,7 +697,6 @@ function log(msg) {
 async function main() {
   const started = Date.now();
   log('[Startup] service=extension-websocket state=starting elapsed_ms=0');
-  const port = await findFreePort();
 
   const server = http.createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -728,7 +715,8 @@ async function main() {
     handleUpgrade(req, socket);
   });
 
-  server.listen(port, '127.0.0.1', () => {
+  server.listen(0, '127.0.0.1', () => {
+    const port = server.address().port;
     log(`[Startup] service=extension-websocket state=ready elapsed_ms=${Math.max(0, Date.now() - started)}`);
     process.stdout.write(JSON.stringify({ port }) + '\n');
     log(`listening on 127.0.0.1:${port} (session=${process.env.SIDEX_SESSION_ID || 'unknown'})`);
