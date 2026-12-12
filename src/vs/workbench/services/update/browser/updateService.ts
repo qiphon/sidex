@@ -73,8 +73,8 @@ export class SidexUpdateService implements IUpdateService {
 		try {
 			await tauri.event.listen(STATE_EVENT, ({ payload }) => {
 				if (isState(payload)) {
-					this._state = payload;
-					this._onStateChange.fire(payload);
+					this.showStatus(updateMessage(payload));
+					this.setState(payload);
 				}
 			});
 			const current = await tauri.core.invoke<unknown>('update_state');
@@ -100,34 +100,33 @@ export class SidexUpdateService implements IUpdateService {
 		return undefined;
 	}
 
+	private lastStatus = '';
+
+	private showStatus(message: string): void {
+		if (this.lastStatus === message) { return; }
+		this.lastStatus = message;
+		this.notificationService.status(message, { hideAfter: 7000 });
+	}
+
 	async checkForUpdates(explicit: boolean): Promise<void> {
+		this.lastStatus = '';
+		this.showStatus('正在检查 SideX 更新…');
 		const tauri = await this._tauriReady;
 		if (!tauri) {
+			this.showStatus('SideX 更新服务不可用，请在桌面版中检查更新。');
 			return;
 		}
 		try {
 			const result = await tauri.core.invoke<unknown>('update_check', { explicit });
-			// A from-source build with no update feed configured (no env var,
-			// no `endpoints` in tauri.conf.json — see updater.rs) resolves
-			// here with `Disabled` instead of throwing, so this is the normal
-			// success path, not an error handler. A silent background poll
-			// finding nothing configured isn't news; only tell the user when
-			// they asked for the check themselves via the menu.
-			if (isState(result)) {
-				this.setState(result);
-				if (explicit && result.type === StateType.Disabled) {
-					this.notificationService.info('SideX updates are not configured for this build.');
-				}
+			if (!isState(result)) {
+				this.showStatus('SideX 更新服务返回异常，请稍后重试。');
+				return;
 			}
+			this.showStatus(updateMessage(result));
+			this.setState(result);
 		} catch (err) {
-			// A background check failing is routine — offline, or a release
-			// feed that's temporarily unreachable. Only surface it as an
-			// error when the user asked for the check themselves.
-			if (explicit) {
-				console.error('[sidex-update] check failed:', err);
-			} else {
-				console.info('[sidex-update] background check skipped:', err);
-			}
+			console.info('[sidex-update] check failed:', err);
+			this.showStatus('SideX 更新检查失败，请稍后重试。');
 		}
 	}
 
@@ -174,6 +173,29 @@ export class SidexUpdateService implements IUpdateService {
 
 	async setInternalOrg(_internalOrg: string | undefined): Promise<void> {
 		// Internal telemetry orgs are unused; keep the method for interface parity.
+	}
+}
+
+function updateMessage(state: State): string {
+	switch (state.type) {
+		case StateType.Uninitialized: return 'SideX 更新服务尚未初始化。';
+		case StateType.Disabled: return 'SideX 更新已禁用或未配置。';
+		case StateType.CheckingForUpdates: return '正在检查 SideX 更新…';
+		case StateType.Idle:
+			if (state.error) { return 'SideX 更新检查失败，请稍后重试。'; }
+			return state.notAvailable ? 'SideX 当前没有可用更新。' : 'SideX 更新服务空闲。';
+		case StateType.AvailableForDownload: return '发现 SideX 新版本。';
+		case StateType.Downloading:
+			if (state.totalBytes && state.downloadedBytes !== undefined) {
+				return `正在下载 SideX 更新 ${Math.floor(100 * state.downloadedBytes / state.totalBytes)}%`;
+			}
+			return '正在下载 SideX 更新…';
+		case StateType.Downloaded: return 'SideX 更新已下载。';
+		case StateType.Updating: return '正在安装 SideX 更新…';
+		case StateType.Ready: return 'SideX 更新已就绪，重启后生效。';
+		case StateType.Overwriting: return '正在替换待安装的 SideX 更新…';
+		case StateType.Restarting: return '正在重启 SideX…';
+		default: return 'SideX 更新状态异常。';
 	}
 }
 

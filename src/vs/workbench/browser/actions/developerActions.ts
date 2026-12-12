@@ -817,10 +817,12 @@ class RestartExtensionHostAction extends Action2 {
 
 	async run(accessor: ServicesAccessor): Promise<void> {
 		const extensionService = accessor.get(IExtensionService);
+		const desktop = (globalThis as { __SIDEX_TAURI__?: boolean }).__SIDEX_TAURI__;
+		// ServicesAccessor expires as soon as run returns its promise.
+		const commandService = desktop ? accessor.get(ICommandService) : undefined;
 		if (await extensionService.stopExtensionHosts(localize('restartExtensionHostReason', 'Restart Extension Host'))) {
-			const desktop = (globalThis as { __SIDEX_TAURI__?: boolean }).__SIDEX_TAURI__;
 			await Promise.all([
-				desktop ? accessor.get(ICommandService).executeCommand('_sidex.extHost.restart') : undefined,
+				commandService?.executeCommand('_sidex.extHost.restart'),
 				extensionService.startExtensionHosts(),
 			]);
 		}

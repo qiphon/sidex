@@ -34,7 +34,17 @@ test('Restart Extension Host respects cancellation and awaits the desktop restar
       executeCommand(id) { calls.push([id]); return new Promise(resolve => { finishNative = resolve; }); },
     },
   };
-  const run = () => new Fixture().run({ get: id => services[id] });
+  const run = () => {
+    let valid = true;
+    try {
+      return new Fixture().run({ get(id) {
+        if (!valid) { throw new Error('Service accessor expired after invocation'); }
+        return services[id];
+      } });
+    } finally {
+      valid = false;
+    }
+  };
   await run();
   expect(calls).toEqual([['stop', 'Restart Extension Host']]);
   calls.length = 0;
