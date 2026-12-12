@@ -173,19 +173,7 @@ class ExtensionHost extends EventEmitter {
   }
 
   async shutdown() {
-    const pending = [];
-    for (const [id, ext] of this._extensions) {
-      try {
-        if (ext.exports && typeof ext.exports.deactivate === 'function') {
-          const result = ext.exports.deactivate();
-          if (result && typeof result.then === 'function') {
-            pending.push(Promise.resolve(result).catch((e) => log(`deactivate error (${id}): ${e.message}`)));
-          }
-        }
-      } catch (e) {
-        log(`deactivate error (${id}): ${e.message}`);
-      }
-    }
+    const pending = Array.from(this._extensions, ([id, ext]) => this._deactivateExtension(id, ext));
     // A misbehaving extension must not keep the editor or orphan host alive.
     let timer;
     try {
@@ -473,19 +461,34 @@ class ExtensionHost extends EventEmitter {
     }
   }
 
-  _handleDeactivateExtension(id, params) {
-    try {
-      const { extensionId } = params;
-      const ext = this._extensions.get(extensionId);
-      if (!ext) throw new Error(`extension not found: ${extensionId}`);
-      if (ext.exports && typeof ext.exports.deactivate === 'function') {
-        ext.exports.deactivate();
+  async _handleDeactivateExtension(id, { extensionId }) {
+    const ext = this._extensions.get(extensionId);
+    if (!ext) return { id, error: `extension not found: ${extensionId}` };
+    await this._deactivateExtension(extensionId, ext);
+    return { id, result: { deactivated: true } };
+  }
+
+  _deactivateExtension(id, ext) {
+    if (ext.deactivation) return ext.deactivation;
+    const activation = this._activationPromises.get(id);
+    ext.deactivation = Promise.resolve(activation).catch(() => {}).then(async () => {
+      if (!ext.activated) return;
+      try {
+        const completion = ext.module?.deactivate?.();
+        await completion;
+      } catch (error) {
+        log(`deactivate error (${id}): ${error.message}`);
+      } finally {
+        for (const subscription of ext.context?.subscriptions ?? []) {
+          try { subscription.dispose(); }
+          catch (error) { log(`dispose error (${id}): ${error.message}`); }
+        }
+        ext.activated = false;
+        ext.context = null;
+        ext.exports = undefined;
       }
-      ext.activated = false;
-      return { id, result: { deactivated: true } };
-    } catch (e) {
-      return { id, error: e.message };
-    }
+    }).finally(() => { ext.deactivation = undefined; });
+    return ext.deactivation;
   }
 
   async _handleExecuteCommand(id, params) {
@@ -1647,9 +1650,13 @@ class ExtensionHost extends EventEmitter {
   async _activateExtension(extensionId) {
     const ext = this._extensions.get(extensionId);
     if (!ext) return null;
+    if (ext.deactivation) {
+      await ext.deactivation;
+      return this._activateExtension(extensionId);
+    }
     if (ext.activated) return ext.exports;
     if (this._activationPromises.has(extensionId)) return this._activationPromises.get(extensionId);
-    if (this._failedExtensions.has(extensionId)) return null;
+    if (this._failedExtensions.has(extensionId)) throw this._failedExtensions.get(extensionId);
     if (!ext.manifest.main) {
       ext.activated = true;
       return;
@@ -1740,10 +1747,12 @@ class ExtensionHost extends EventEmitter {
     const secrets = new Map();
     const workspaceState = createMemento();
     const globalState = createMemento();
-    globalState.update('PYTHON_GLOBAL_STORAGE_KEYS', []);
-    globalState.update('PYTHON_EXTENSION_GLOBAL_STORAGE_KEYS', []);
-    workspaceState.update('PYTHON_WORKSPACE_STORAGE_KEYS', []);
-    workspaceState.update('PYTHON_EXTENSION_WORKSPACE_STORAGE_KEYS', []);
+    if (extensionId.toLowerCase() === 'ms-python.python') {
+      globalState.update('PYTHON_GLOBAL_STORAGE_KEYS', []);
+      globalState.update('PYTHON_EXTENSION_GLOBAL_STORAGE_KEYS', []);
+      workspaceState.update('PYTHON_WORKSPACE_STORAGE_KEYS', []);
+      workspaceState.update('PYTHON_EXTENSION_WORKSPACE_STORAGE_KEYS', []);
+    }
     return {
       extensionPath,
       extensionUri: VscUri.file(extensionPath),
@@ -1796,15 +1805,7 @@ class ExtensionHost extends EventEmitter {
           };
         },
       },
-      extension: {
-        id: extensionId,
-        extensionUri: VscUri.file(extensionPath),
-        extensionPath,
-        isActive: true,
-        packageJSON: ext.manifest.packageJSON || ext.manifest,
-        extensionKind: 1,
-        exports: undefined,
-      },
+      extension: extensionApi(this, extensionId, ext),
       languageModelAccessInformation: { onDidChange: noopEvent, canSendRequest: () => undefined },
     };
   }
@@ -1879,16 +1880,33 @@ function createMemento() {
   const store = new Map();
   return {
     keys: () => [...store.keys()],
-    get: (key, defaultValue) => {
-      if (!store.has(key)) return defaultValue;
-      const v = store.get(key);
-      return v === undefined || v === null ? defaultValue : v;
-    },
+    get: (key, defaultValue) => store.has(key) ? store.get(key) : defaultValue,
     update: (key, value) => {
-      store.set(key, value);
+      if (value === undefined) store.delete(key);
+      else store.set(key, value !== null && typeof value === 'object' ? JSON.parse(JSON.stringify(value)) : value);
       return Promise.resolve();
     },
     setKeysForSync: () => {},
+  };
+}
+
+const ExtensionKind = { UI: 1, Workspace: 2 };
+
+function extensionApi(host, id, ext) {
+  return {
+    id,
+    extensionPath: ext.extensionPath,
+    extensionUri: VscUri.file(ext.extensionPath),
+    get exports() {
+      return ext.activated && ext.manifest.packageJSON?.api !== 'none' ? ext.exports : undefined;
+    },
+    get isActive() { return ext.activated; },
+    packageJSON: ext.manifest.packageJSON || ext.manifest,
+    extensionKind: ExtensionKind.Workspace,
+    async activate() {
+      await host._activateExtension(id);
+      return this.exports;
+    },
   };
 }
 
@@ -2251,7 +2269,6 @@ function createVscodeShim() {
   const DecorationRangeBehavior = { OpenOpen: 0, ClosedClosed: 1, OpenClosed: 2, ClosedOpen: 3 };
   const ProgressLocation = { SourceControl: 1, Window: 10, Notification: 15 };
   const TreeItemCollapsibleState = { None: 0, Collapsed: 1, Expanded: 2 };
-  const ExtensionKind = { UI: 1, Workspace: 2 };
   const DiagnosticTag = { Unnecessary: 1, Deprecated: 2 };
   const CompletionItemTag = { Deprecated: 1 };
 
@@ -2938,11 +2955,16 @@ function createVscodeShim() {
 
   const commands = {
     registerCommand(id, handler, thisArg) {
-      host._commands.set(id, thisArg ? handler.bind(thisArg) : handler);
+      if (typeof id !== 'string' || !id.trim()) throw new Error('invalid id');
+      if (host._commands.has(id)) throw new Error(`command '${id}' already exists`);
+      const callback = (...args) => handler.apply(thisArg, args);
+      host._commands.set(id, callback);
       host.emit('event', { type: 'commandRegistered', commandId: id });
       return {
         dispose() {
+          if (host._commands.get(id) !== callback) return;
           host._commands.delete(id);
+          host.emit('event', { type: 'commandUnregistered', commandId: id });
         },
       };
     },
@@ -2973,7 +2995,8 @@ function createVscodeShim() {
       });
     },
     getCommands(filterInternal) {
-      return Promise.resolve([...host._commands.keys()]);
+      const ids = [...host._commands.keys()];
+      return Promise.resolve(filterInternal ? ids.filter(id => !id.startsWith('_')) : ids);
     },
   };
 
@@ -3980,32 +4003,14 @@ function createVscodeShim() {
 
   const extensions = {
     getExtension(id) {
-      const ext = host._extensions.get(id);
-      if (!ext) return undefined;
-      return {
-        id,
-        extensionPath: ext.extensionPath,
-        extensionUri: VscUri.file(ext.extensionPath),
-        exports: ext.exports,
-        isActive: ext.activated,
-        packageJSON: ext.manifest.packageJSON || ext.manifest,
-        extensionKind: ExtensionKind.Workspace,
-        activate: () => Promise.resolve(ext.exports),
-      };
+      const normalizedId = id.toLowerCase();
+      for (const [key, ext] of host._extensions) {
+        if (key.toLowerCase() === normalizedId) return extensionApi(host, key, ext);
+      }
+      return undefined;
     },
     get all() {
-      const arr = [];
-      for (const [id, ext] of host._extensions)
-        arr.push({
-          id,
-          extensionPath: ext.extensionPath,
-          extensionUri: VscUri.file(ext.extensionPath),
-          exports: ext.exports,
-          isActive: ext.activated,
-          packageJSON: ext.manifest.packageJSON || ext.manifest,
-          extensionKind: ExtensionKind.Workspace,
-        });
-      return arr;
+      return Array.from(host._extensions, ([id, ext]) => extensionApi(host, id, ext));
     },
     onDidChange: noopEvent,
   };

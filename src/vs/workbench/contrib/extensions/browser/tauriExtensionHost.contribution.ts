@@ -1207,6 +1207,13 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			case 'commandRegistered':
 				this._onCommandRegistered(msg.commandId);
 				break;
+			case 'commandUnregistered':
+				this._registeredCommands.get(msg.commandId)?.dispose();
+				this._registeredCommands.delete(msg.commandId);
+				if (msg.commandId === 'type') {
+					this._typeOverrideInstalled = false;
+				}
+				break;
 			case 'executeWorkbenchCommand':
 				this._onExecuteWorkbenchCommand(msg.reqId, msg.command, msg.args);
 				break;
