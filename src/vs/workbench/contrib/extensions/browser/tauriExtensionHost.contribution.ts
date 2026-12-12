@@ -1,6 +1,6 @@
 import { localize } from '../../../../nls.js';
 import { modulePathAtPosition } from '../../../../editor/common/core/modulePathAt.js';
-import { dirname, joinPath } from '../../../../base/common/resources.js';
+import { importedBinding, offlineModule } from './offlineDefinition.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { startupSpan } from '../../../../../startup-log.js';
 import { DeferredPromise, raceTimeout, Sequencer } from '../../../../base/common/async.js';
@@ -816,6 +816,32 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				_sideXNativeDefinition: true,
 				provideDefinition: (model, position, _token) => {
 					const version = model.getVersionId();
+					const active = () => !_token.isCancellationRequested && !model.isDisposed() && model.getVersionId() === version;
+					const read = async (uri: URI) => this.modelService.getModel(uri)?.getValue() ??
+						this.fileService.readFile(uri, { limits: { size: 2 * 1024 * 1024 } }).then(data => data.value.toString(), () => undefined);
+					const resolve = (name: string) => offlineModule(model.uri, this.workspaceContextService.getWorkspaceFolder(model.uri)?.uri, name, read,
+						uri => this.fileService.stat(uri).then(stat => stat.isFile, () => false), active);
+					const fallback = async () => {
+						if (!active() || !isTypeScriptModel(model) || !isSyncedModelScheme(model.uri.scheme) || model.getValueLength() > 2000000) { return null; }
+						const word = model.getWordAtPosition(position);
+						if (!word || modulePathAtPosition(model, position)) { return null; }
+						const binding = importedBinding(model.getValue(), word.word);
+						if (!binding) { return this._fallbackDefinition(model, position); }
+						const uri = await resolve(binding.specifier);
+						if (!uri || !active()) { return null; }
+						const source = await read(uri);
+						if (!active()) { return null; }
+						const symbol = this._escapeForRegExp(binding.symbol);
+						const declaration = new RegExp('^\\s*export\\s+(?:(?:declare|async|const|let|var|function|class|interface|type|enum)\\s+)*(' + symbol + ')(?![\\w$])', 'm');
+						const match = source && declaration.exec(source);
+						if (match && source) {
+							const offset = match.index + match[0].length - match[1].length;
+							const line = source.slice(0, offset).split('\n').length;
+							const column = offset - source.lastIndexOf('\n', offset - 1);
+							return [{ uri, range: new Range(line, column, line, column + match[1].length) }];
+						}
+						return [{ uri, range: new Range(1, 1, 1, 1) }];
+					};
 					const provideDefinition = async () => {
 						if (_token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId()) {
 							return null;
@@ -836,38 +862,31 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 							);
 							if (_token.isCancellationRequested || model.isDisposed() || version !== model.getVersionId() || !Array.isArray(result) || !result.length) {
 								this.logService.info(`[SideX-TS] definition discarded or empty cancelled=${_token.isCancellationRequested} count=${Array.isArray(result) ? result.length : 0} elapsed_ms=${Date.now() - started}`);
-								return null;
+								return fallback();
 							}
 							const locations = this._convertLocations(result);
 							this.logService.info(`[SideX-TS] definition ${locations.length ? 'success' : 'invalid result'} count=${locations.length} elapsed_ms=${Date.now() - started}`);
 							return locations;
 						} catch (error) {
 							this.logService.warn('[SideX-TS] WASM definition request failed', error);
-							return null;
+							return fallback();
 						}
 					};
 					if (isSyncedModelScheme(model.uri.scheme)) {
 						const module = modulePathAtPosition(model, position);
 						if (module) {
 							return (async () => {
-								const active = () => !_token.isCancellationRequested && !model.isDisposed() && model.getVersionId() === version;
 								if (!active()) { return null; }
 								const originSelectionRange = new Range(position.lineNumber, module.startColumn, position.lineNumber, module.endColumn);
 								const target = (uri: URI) => [{ uri, range: new Range(1, 1, 1, 1), originSelectionRange }];
-								const file = await this._request<string | null>('resolveModuleSource', {
+								const file = this._workerReady ? await this._request<string | null>('resolveModuleSource', {
 									file: model.uri.fsPath, specifier: module.word,
-								}).catch(() => null);
+								}).catch(() => null) : null;
 								if (!active()) { return null; }
 								if (file) { return target(URI.file(file)); }
-								// Relative imports also work while the extension host starts.
-								if (/^\.{1,2}\//.test(module.word)) {
-									for (const suffix of ['', '.ts', '.tsx', '.js', '.jsx', '/index.ts', '/index.tsx', '/index.js', '/index.jsx']) {
-										const uri = joinPath(dirname(model.uri), module.word + suffix);
-										const stat = await this.fileService.stat(uri).catch(() => undefined);
-										if (!active()) { return null; }
-										if (stat?.isFile) { return target(uri); }
-									}
-								}
+								const uri = await resolve(module.word);
+								if (!active()) { return null; }
+								if (uri) { return target(uri); }
 								return this._tsDefinitionRequests.queue(provideDefinition);
 							})();
 						}
