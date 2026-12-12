@@ -1,0 +1,75 @@
+import { test, expect } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { releaseVersion } from '../../scripts/release-version.mjs';
+
+test('AutoBackup previews and verified stable tags', () => {
+  expect(releaseVersion('0.1.5', 'branch', 'fix-vue', '235')).toBe('0.1.5-preview.235');
+  expect(releaseVersion('0.1.5', 'tag', 'v0.1.5')).toBe('0.1.5');
+  expect(() => releaseVersion('0.1.5', 'tag', 'v0.1.4')).toThrow();
+  expect(() => releaseVersion('0.1.5', 'branch', 'fix-vue', '')).toThrow();
+});
+test('frontend and native packaging both stamp before compiling', () => {
+  const {jobs} = Bun.YAML.parse(readFileSync('.github/workflows/release.yml','utf8'));
+  for (const job of [jobs['prepare-wasm'], jobs.build]) {
+    const stamp = job.steps.findIndex(s => s.id === 'version');
+    expect(stamp).toBeGreaterThan(0);
+    expect(stamp).toBeLessThan(job.steps.findIndex(s => /bun run (tauri )?build/.test(s.run)));
+  }
+  const release = jobs.build.steps.find(s => s.uses?.includes('action-gh-release'));
+  expect(release.with.tag_name).toContain('steps.version.outputs.tag');
+  expect(release.with.target_commitish).toContain('github.sha');
+});
+
+test('native build embeds the signing key’s public half before Tauri compiles', () => {
+  const steps = Bun.YAML.parse(readFileSync('.github/workflows/release.yml','utf8')).jobs.build.steps;
+  const key = steps.findIndex(s => s.name === 'Embed updater public key');
+  expect(key).toBeGreaterThan(0);
+  expect(key).toBeLessThan(steps.findIndex(s => s.name === 'Build Tauri app'));
+  expect(steps[key].env.TAURI_SIGNING_PRIVATE_KEY).toContain('secrets.TAURI_SIGNING_PRIVATE_KEY');
+});
+
+test('preview stamp keeps MSI numeric and all app metadata identical', async () => {
+  const fs = await import('node:fs');
+  const root = fs.mkdtempSync((await import('node:os')).tmpdir() + '/sidex-stamp-');
+  try {
+    fs.mkdirSync(root + '/src-tauri');
+    const files = ['package.json','src-tauri/tauri.conf.json','src-tauri/tauri.sidex-ui.conf.json',
+      'src-tauri/Cargo.toml','Cargo.lock','src-tauri/Cargo.lock'];
+    const actual = JSON.parse(readFileSync('package.json','utf8')).version;
+    for (const path of [...files,'src-tauri/tauri.release.conf.json']) {
+      fs.writeFileSync(root + '/' + path, readFileSync(path,'utf8').replaceAll('"' + actual + '"', '"0.1.5"'));
+    }
+    const result = Bun.spawnSync([process.execPath, process.cwd() + '/scripts/release-version.mjs'],
+      {cwd:root,env:{GITHUB_REF_TYPE:'branch',GITHUB_REF_NAME:'fix-vue',GITHUB_RUN_NUMBER:'236',GITHUB_OUTPUT:'out'}});
+    expect(result.exitCode).toBe(0);
+    for (const file of files) expect(readFileSync(root + '/' + file,'utf8')).toContain('0.1.5-preview.236');
+    const config = JSON.parse(readFileSync(root + '/src-tauri/tauri.release.conf.json','utf8'));
+    expect(config.bundle.windows.wix.version).toBe('0.1.5.236');
+    expect(readFileSync(root + '/out','utf8')).toContain('tag=v0.1.5-preview.236');
+  } finally { fs.rmSync(root, {recursive:true,force:true}); }
+});
+
+test('release collection requires nonempty signature sidecars for NSIS and AppImage', async () => {
+  const fs = await import('node:fs');
+  const { collectInstallers } = await import('../../scripts/collect-installers.mjs');
+  const root = fs.mkdtempSync((await import('node:os')).tmpdir() + '/sidex-assets-');
+  try {
+    for (const [target, paths] of [
+      ['x86_64-pc-windows-msvc',['nsis/test-setup.exe']],
+      ['x86_64-unknown-linux-gnu',['appimage/test.AppImage','deb/test.deb','rpm/test.rpm']],
+    ]) {
+      const dir = root + '/target/' + target + '/release/bundle/';
+      for (const path of paths) {
+        fs.mkdirSync(dir + path.split('/')[0], {recursive:true});
+        fs.writeFileSync(dir + path, 'package');
+      }
+      const run = () => collectInstallers(root, target, {signed:true});
+      expect(run).toThrow();
+      fs.writeFileSync(dir + paths[0] + '.sig', '');
+      expect(run).toThrow();
+      fs.writeFileSync(dir + paths[0] + '.sig', 'signature');
+      run();
+      expect(fs.readFileSync(root + '/dist-artifacts/' + paths[0].split('/')[1] + '.sig','utf8')).toBe('signature');
+    }
+  } finally { fs.rmSync(root, {recursive:true,force:true}); }
+});

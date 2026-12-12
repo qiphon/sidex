@@ -1,4 +1,9 @@
 {
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://api.github.com/repos/qiphon/sidex/releases?per_page=100"]
+    }
+  },
   "bundle": {
     "createUpdaterArtifacts": true
   }

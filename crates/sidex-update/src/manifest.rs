@@ -227,6 +227,80 @@ pub async fn fetch_manifest(
         .unwrap_or_else(|| UpdateError::MalformedManifest("no endpoints configured".into())))
 }
 
+pub(crate) const RELEASES: &str = "https://api.github.com/repos/qiphon/sidex/releases?per_page=100";
+
+#[derive(Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    draft: bool,
+    published_at: Option<String>,
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GithubAsset {
+    name: String,
+    size: u64,
+    browser_download_url: String,
+    digest: Option<String>,
+}
+
+fn github_manifest(bytes: &[u8], platform: Platform) -> UpdateResult<ReleaseManifest> {
+    let mut releases: Vec<GithubRelease> =
+        serde_json::from_slice(bytes).map_err(|e| UpdateError::MalformedManifest(e.to_string()))?;
+    releases.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+    for release in releases {
+        if release.draft || release.published_at.is_none() {
+            continue;
+        }
+        let Some(version) = release.tag_name.strip_prefix('v') else {
+            continue;
+        };
+        if semver::Version::parse(version).is_err() {
+            continue;
+        }
+        let name = match platform {
+            Platform::DarwinX64 | Platform::DarwinArm64 => "SideX.app.tar.gz".to_owned(),
+            Platform::WindowsX64 => format!("SideX_{version}_x64-setup.exe"),
+            Platform::WindowsArm64 => format!("SideX_{version}_arm64-setup.exe"),
+            Platform::LinuxX64 => format!("SideX_{version}_amd64.AppImage"),
+            Platform::LinuxArm64 => continue,
+        };
+        let prefix = format!("https://github.com/qiphon/sidex/releases/download/v{version}/");
+        let find = |file: &str| {
+            release.assets.iter().find(|a| {
+                a.size > 0 && a.name == file && a.browser_download_url == format!("{prefix}{file}")
+            })
+        };
+        let Some(asset) = find(&name) else { continue };
+        if find(&format!("{name}.sig")).is_none() {
+            continue;
+        }
+        let entry = PlatformRelease {
+            url: asset.browser_download_url.clone(),
+            signature: None,
+            sha256: asset
+                .digest
+                .as_deref()
+                .and_then(|s| s.strip_prefix("sha256:"))
+                .map(str::to_owned),
+            size: Some(asset.size),
+        };
+        return Ok(ReleaseManifest {
+            version: version.into(),
+            pub_date: release.published_at,
+            notes: None,
+            platforms: HashMap::from([(platform.as_str().into(), entry)]),
+        });
+    }
+    Ok(ReleaseManifest {
+        version: "0.0.0".into(),
+        pub_date: None,
+        notes: None,
+        platforms: HashMap::new(),
+    })
+}
+
 async fn fetch_one(client: &reqwest::Client, endpoint: &str) -> UpdateResult<ReleaseManifest> {
     let response = client.get(endpoint).send().await?.error_for_status()?;
 
@@ -250,6 +324,11 @@ async fn fetch_one(client: &reqwest::Client, endpoint: &str) -> UpdateResult<Rel
             notes: None,
             platforms: std::collections::HashMap::new(),
         });
+    }
+    if endpoint == RELEASES {
+        if let Some(platform) = Platform::current() {
+            return github_manifest(&bytes, platform);
+        }
     }
     serde_json::from_slice::<ReleaseManifest>(&bytes)
         .map_err(|e| UpdateError::MalformedManifest(e.to_string()))
@@ -277,5 +356,46 @@ mod tests {
         .unwrap();
         let release = manifest.release_for(Platform::DarwinArm64).unwrap();
         assert_eq!(release.sha256.as_deref(), Some("abc"));
+    }
+}
+
+#[cfg(test)]
+mod github_tests {
+    use super::*;
+
+    #[test]
+    fn latest_signed_platform_asset_ignores_drafts_and_incomplete_uploads() {
+        let release = |n, draft, file: &str| {
+            let tag = format!("v0.1.5-preview.{n}");
+            let url = format!("https://github.com/qiphon/sidex/releases/download/{tag}/{file}");
+            serde_json::json!({"tag_name": tag, "draft": draft, "published_at": format!("2026-12-{n:02}T00:00:00Z"),
+                "assets": [{"name":file,"size":20,"browser_download_url":url},
+                {"name":format!("{file}.sig"),"size":5,"browser_download_url":format!("{url}.sig")}]})
+        };
+        let mut partial = release(11, false, "SideX.app.tar.gz");
+        partial["assets"][1]["size"] = 0.into();
+        let data = serde_json::json!([
+            release(12, true, "SideX.app.tar.gz"),
+            partial,
+            release(9, false, "SideX.app.tar.gz"),
+            release(10, false, "SideX.app.tar.gz"),
+            release(13, false, "SideX_0.1.5-preview.13_arm64-setup.exe"),
+            release(14, false, "SideX_0.1.5-preview.14_amd64.AppImage")
+        ]);
+        let bytes = serde_json::to_vec(&data).unwrap();
+        for (platform, expected) in [
+            (Platform::DarwinArm64, 10),
+            (Platform::DarwinX64, 10),
+            (Platform::WindowsArm64, 13),
+            (Platform::LinuxX64, 14),
+        ] {
+            let m = github_manifest(&bytes, platform).unwrap();
+            assert_eq!(m.version, format!("0.1.5-preview.{expected}"));
+            assert!(m.release_for(platform).is_some());
+        }
+        assert!(github_manifest(&bytes, Platform::WindowsX64)
+            .unwrap()
+            .platforms
+            .is_empty());
     }
 }

@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "sidex-release-key"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+minisign = "0.7.9"
+serde_json = "1"

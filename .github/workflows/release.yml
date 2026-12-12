@@ -7,11 +7,6 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Version to release (e.g. 0.1.3)"
-        required: true
-        default: "0.1.3"
 
 # Only branch pushes supersede older runs of this workflow on the same branch.
 # Manual releases and tag releases each get their own independent group.
@@ -114,6 +109,11 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bash scripts/setup-extensions.sh
+
+      - name: Stamp application version
+        id: version
+        if: matrix.component == 'frontend'
+        run: bun scripts/release-version.mjs
 
       - name: Test and build shared frontend
         if: matrix.component == 'frontend'
@@ -272,6 +272,10 @@ jobs:
       - name: Install frontend dependencies
         run: bun install --frozen-lockfile
 
+      - name: Stamp application version
+        id: version
+        run: bun scripts/release-version.mjs
+
       # - name: Import Apple signing certificate
       #   if: runner.os == 'macOS' && !contains(matrix.platform, 'self-hosted')
       #   env:
@@ -369,6 +373,16 @@ jobs:
       - name: Stage and test platform runtimes
         run: bun scripts/stage-typescript-runtime.js
 
+      - name: Compile public key helper
+        run: cargo build --locked --release --manifest-path scripts/release-key/Cargo.toml --target-dir target/release-key
+
+      - name: Embed updater public key
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: ./target/release-key/release/sidex-release-key
+
       - name: Build Tauri app
         timeout-minutes: 60
         run: bun run tauri build --no-bundle --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.prebuilt.conf.json -- --timings
@@ -442,12 +456,13 @@ jobs:
         if: github.job != 'intel-arm-dmg'
         uses: softprops/action-gh-release@v1
         with:
-          tag_name: ${{ github.event.inputs.tag || github.ref_name }}  # 优先用手动输入的 tag
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           fail_on_unmatched_files: true
           files: dist-artifacts/*
-          name: Release ${{ github.event.inputs.tag || github.ref_name }}
+          name: SideX ${{ steps.version.outputs.tag }}
           draft: false
-          prerelease: false
+          prerelease: ${{ steps.version.outputs.preview == 'true' }}
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

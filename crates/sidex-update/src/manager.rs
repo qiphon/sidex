@@ -100,7 +100,10 @@ impl UpdateManager {
     /// Performs an update check and transitions into
     /// [`State::AvailableForDownload`] or back to [`State::Idle`].
     pub async fn check_for_updates(&self, explicit: bool) -> UpdateResult<()> {
-        let _guard = self.inner.busy.lock().await;
+        let guard = self.inner.busy.lock().await;
+        if matches!(self.state(), State::Ready { .. } | State::Updating { .. }) {
+            return Ok(());
+        }
         self.transition(State::CheckingForUpdates { explicit });
 
         let Some(platform) = Platform::current() else {
@@ -128,30 +131,50 @@ impl UpdateManager {
         };
 
         let update = UpdateInfo::from_manifest(&manifest, release);
+        let automatic = self
+            .inner
+            .config
+            .endpoints
+            .iter()
+            .any(|e| e == manifest::RELEASES);
+        if automatic && self.inner.pubkey.is_none() {
+            let err = UpdateError::SignatureInvalid("Missing GitHub release public key".into());
+            self.transition(State::idle_with_error(
+                self.inner.config.update_type,
+                err.to_string(),
+            ));
+            return Err(err);
+        }
         self.transition(State::AvailableForDownload {
             update,
-            can_install: Some(true),
+            can_install: Some(!automatic),
         });
+        if automatic {
+            return self.download_known(guard, explicit).await;
+        }
         Ok(())
     }
 
     /// Downloads the already-known-available update and transitions into
     /// [`State::Ready`] (desktop) or [`State::Downloaded`] (background).
     pub async fn download_update(&self, explicit: bool) -> UpdateResult<()> {
-        let busy_guard = self.inner.busy.lock().await;
+        if explicit && matches!(self.state(), State::Idle { .. }) {
+            self.check_for_updates(true).await?;
+            if !matches!(self.state(), State::AvailableForDownload { .. }) {
+                return Ok(());
+            }
+        }
+        self.download_known(self.inner.busy.lock().await, explicit)
+            .await
+    }
+
+    async fn download_known(
+        &self,
+        _guard: tokio::sync::MutexGuard<'_, ()>,
+        explicit: bool,
+    ) -> UpdateResult<()> {
         let update = match self.state() {
             State::AvailableForDownload { update, .. } => update,
-            State::Idle { .. } if explicit => {
-                // Allow "download" to double as a check+download in one call,
-                // matching VS Code's explicit UX.
-                drop(busy_guard);
-                self.check_for_updates(true).await?;
-                let _busy_guard = self.inner.busy.lock().await;
-                match self.state() {
-                    State::AvailableForDownload { update, .. } => update,
-                    _ => return Ok(()),
-                }
-            }
             other => return Err(UpdateError::InvalidState(other.kind())),
         };
 
@@ -194,7 +217,14 @@ impl UpdateManager {
 
         match result {
             Ok(path) => {
-                self.verify_signature(&path, &url).await?;
+                if let Err(err) = self.verify_signature(&path, &url).await {
+                    let _ = tokio::fs::remove_file(&path).await;
+                    self.transition(State::idle_with_error(
+                        self.inner.config.update_type,
+                        err.to_string(),
+                    ));
+                    return Err(err);
+                }
                 *self.inner.last_artifact.lock() = Some(path);
                 self.transition(State::Ready {
                     update,

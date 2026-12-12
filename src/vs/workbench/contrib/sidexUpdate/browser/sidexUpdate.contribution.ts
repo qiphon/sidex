@@ -47,7 +47,8 @@ export class SidexUpdateContribution extends Disposable {
 	private _onState(state: State): void {
 		switch (state.type) {
 			case StateType.AvailableForDownload:
-				// An update is available: prompt the user to download/install now or later.
+				// GitHub releases are downloaded by the native manager.
+				if (state.canInstall === false) { break; }
 				this._showAvailableNotification(state.update.productVersion ?? state.update.version);
 				break;
 
