@@ -219,6 +219,15 @@ pub async fn fetch_manifest(
             Ok(manifest) => return Ok(manifest),
             Err(err) => {
                 log::debug!("update endpoint {endpoint} failed: {err}");
+                if endpoint == RELEASES {
+                    if let Some(platform) = Platform::current() {
+                        return fallback(client, platform).await.map_err(|fallback| {
+                            UpdateError::MalformedManifest(format!(
+                                "GitHub API: {err}, Atom: {fallback}"
+                            ))
+                        });
+                    }
+                }
                 last_err = Some(err);
             }
         }
@@ -245,6 +254,93 @@ struct GithubAsset {
     digest: Option<String>,
 }
 
+fn asset_name(platform: Platform, version: &str) -> Option<String> {
+    Some(match platform {
+        Platform::DarwinX64 | Platform::DarwinArm64 => "SideX.app.tar.gz".to_owned(),
+        Platform::WindowsX64 => format!("SideX_{version}_x64-setup.exe"),
+        Platform::WindowsArm64 => format!("SideX_{version}_arm64-setup.exe"),
+        Platform::LinuxX64 => format!("SideX_{version}_amd64.AppImage"),
+        Platform::LinuxArm64 => return None,
+    })
+}
+
+pub(crate) fn newer_build(candidate: &str, current: &str, installed: Option<u64>) -> bool {
+    let (Ok(c), Ok(cur)) = (
+        semver::Version::parse(candidate),
+        semver::Version::parse(current),
+    ) else {
+        return false;
+    };
+    if (c.major, c.minor, c.patch) == (cur.major, cur.minor, cur.patch) {
+        if let Some(next) = c
+            .pre
+            .as_str()
+            .strip_prefix("preview.")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            if let Some(run) = installed {
+                return next > run;
+            }
+        }
+    }
+    c > cur
+}
+
+fn feed_versions(xml: &str) -> impl Iterator<Item = &str> {
+    xml.split("<entry>").skip(1).filter_map(|entry| {
+        let (entry, _) = entry.split_once("</entry>")?;
+        let (_, tag) =
+            entry.split_once(r#"href="https://github.com/qiphon/sidex/releases/tag/v"#)?;
+        let (version, _) = tag.split_once('"')?;
+        semver::Version::parse(version).ok()?;
+        Some(version)
+    })
+}
+
+async fn fallback(client: &reqwest::Client, platform: Platform) -> UpdateResult<ReleaseManifest> {
+    let timeout = std::time::Duration::from_secs(12);
+    let xml = client
+        .get("https://github.com/qiphon/sidex/releases.atom")
+        .timeout(timeout)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    for version in feed_versions(&xml).take(5) {
+        let Some(name) = asset_name(platform, version) else {
+            break;
+        };
+        let url = format!("https://github.com/qiphon/sidex/releases/download/v{version}/{name}");
+        let mut complete = true;
+        for file in [url.clone(), format!("{url}.sig")] {
+            let response = client.head(file).timeout(timeout).send().await?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                complete = false;
+                break;
+            }
+            response.error_for_status()?;
+        }
+        if complete {
+            let release = PlatformRelease {
+                url,
+                signature: None,
+                sha256: None,
+                size: None,
+            };
+            return Ok(ReleaseManifest {
+                version: version.into(),
+                pub_date: None,
+                notes: None,
+                platforms: HashMap::from([(platform.as_str().into(), release)]),
+            });
+        }
+    }
+    Err(UpdateError::MalformedManifest(
+        "备用源未找到完整的签名更新包".into(),
+    ))
+}
+
 fn github_manifest(bytes: &[u8], platform: Platform) -> UpdateResult<ReleaseManifest> {
     let mut releases: Vec<GithubRelease> =
         serde_json::from_slice(bytes).map_err(|e| UpdateError::MalformedManifest(e.to_string()))?;
@@ -259,12 +355,8 @@ fn github_manifest(bytes: &[u8], platform: Platform) -> UpdateResult<ReleaseMani
         if semver::Version::parse(version).is_err() {
             continue;
         }
-        let name = match platform {
-            Platform::DarwinX64 | Platform::DarwinArm64 => "SideX.app.tar.gz".to_owned(),
-            Platform::WindowsX64 => format!("SideX_{version}_x64-setup.exe"),
-            Platform::WindowsArm64 => format!("SideX_{version}_arm64-setup.exe"),
-            Platform::LinuxX64 => format!("SideX_{version}_amd64.AppImage"),
-            Platform::LinuxArm64 => continue,
+        let Some(name) = asset_name(platform, version) else {
+            continue;
         };
         let prefix = format!("https://github.com/qiphon/sidex/releases/download/v{version}/");
         let find = |file: &str| {
@@ -302,7 +394,12 @@ fn github_manifest(bytes: &[u8], platform: Platform) -> UpdateResult<ReleaseMani
 }
 
 async fn fetch_one(client: &reqwest::Client, endpoint: &str) -> UpdateResult<ReleaseManifest> {
-    let response = client.get(endpoint).send().await?.error_for_status()?;
+    let response = client
+        .get(endpoint)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await?
+        .error_for_status()?;
 
     // 204 No Content (or an empty body) is the server's way of saying "no
     // release published yet" — that's a normal no-update condition, not a
@@ -397,5 +494,30 @@ mod github_tests {
             .unwrap()
             .platforms
             .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn github_preview_uses_build_without_downgrading() {
+        assert!(newer_build("0.1.5-preview.241", "0.1.5", Some(240)));
+        assert!(!newer_build("0.1.5-preview.239", "0.1.5", Some(240)));
+        assert!(!newer_build("0.1.4-preview.242", "0.1.5", Some(240)));
+        assert!(!newer_build("0.1.5-preview.241", "0.1.5-preview.242", None));
+    }
+
+    #[test]
+    fn fallback_only_uses_this_repository() {
+        let xml = r#"<entry><link href="https://github.com/qiphon/sidex/releases/tag/v1.2.3-preview.5"/></entry>"#;
+        assert_eq!(feed_versions(xml).next(), Some("1.2.3-preview.5"));
+        assert!(feed_versions(&xml.replace("qiphon", "other"))
+            .next()
+            .is_none());
+        assert!(feed_versions(&xml.replace("1.2.3", "../other"))
+            .next()
+            .is_none());
     }
 }

@@ -38,6 +38,8 @@ async function loadTauri(): Promise<{ core: TauriCore; event: TauriEvent } | und
 	}
 }
 
+const pendingVersionKey = 'sidex.update.pendingVersion';
+
 export class SidexUpdateService implements IUpdateService {
 	declare readonly _serviceBrand: undefined;
 
@@ -71,6 +73,16 @@ export class SidexUpdateService implements IUpdateService {
 		}
 
 		try {
+			try {
+				const expected = globalThis.localStorage?.getItem(pendingVersionKey);
+				if (expected) {
+					const actual = await (await import('@tauri-apps/api/app')).getVersion();
+					globalThis.localStorage.removeItem(pendingVersionKey);
+					this.showStatus(actual === expected ? `SideX 已升级到 ${actual}` : `SideX 当前版本为 ${actual}，预期版本为 ${expected}，请重新检查更新。`);
+				}
+			} catch (err) {
+				console.warn('[sidex-update] version verification failed:', err);
+			}
 			await tauri.event.listen(STATE_EVENT, ({ payload }) => {
 				if (isState(payload)) {
 					this.showStatus(updateMessage(payload));
@@ -78,6 +90,8 @@ export class SidexUpdateService implements IUpdateService {
 				}
 			});
 			const current = await tauri.core.invoke<unknown>('update_state');
+			// A live event or explicit check can finish before the initial snapshot.
+			if (this._state.type !== StateType.Uninitialized) { return; }
 			if (isState(current)) {
 				this.setState(current);
 			} else {
@@ -160,8 +174,15 @@ export class SidexUpdateService implements IUpdateService {
 			return;
 		}
 		try {
+			if (this._state.type === StateType.Ready) {
+				try {
+					globalThis.localStorage?.setItem(pendingVersionKey, this._state.update.version);
+				} catch { /* Storage may be disabled. */ }
+			}
 			await tauri.core.invoke('update_quit_and_install');
 		} catch (err) {
+			try { globalThis.localStorage?.removeItem(pendingVersionKey); } catch { /* Storage may be disabled. */ }
+			this.showStatus(`SideX 安装更新失败，应用仍在运行。${String(err)}`);
 			console.error('[sidex-update] quit-and-install failed:', err);
 		}
 	}

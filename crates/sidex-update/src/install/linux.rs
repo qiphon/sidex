@@ -1,11 +1,9 @@
-//! Linux installer: atomically swap the running `AppImage` or the binary
-//! shipped inside a `.deb` / `.tar.gz`.
-
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-
+//! Replace the outer `AppImage`, never a mounted executable or a package-managed binary.
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 use tokio::task;
 
 use crate::{UpdateError, UpdateResult};
@@ -18,63 +16,55 @@ pub(super) async fn install(artifact: &Path) -> UpdateResult<()> {
 }
 
 fn install_blocking(artifact: &Path) -> UpdateResult<()> {
+    replace_appimage(&image_path()?, artifact)
+}
+
+fn image_path() -> UpdateResult<PathBuf> {
     let current = std::env::current_exe()?;
-    if is_appimage(&current) {
-        replace_appimage(&current, artifact)
-    } else {
-        replace_binary(&current, artifact)
+    let path = std::env::var_os("APPIMAGE").map_or(current, PathBuf::from);
+    if !path.is_absolute()
+        || !path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("AppImage"))
+    {
+        return Err(UpdateError::InstallFailed(
+            "请使用系统包管理器升级 deb/rpm 安装，自动替换仅支持 AppImage".into(),
+        ));
     }
+    Ok(fs::canonicalize(path)?)
 }
 
-pub(super) fn relaunch(install_root: &Path) -> UpdateResult<()> {
-    let target = if install_root.is_file() {
-        install_root.to_path_buf()
-    } else {
-        std::env::current_exe().unwrap_or_else(|_| install_root.to_path_buf())
-    };
-    Command::new(target)
-        .spawn()
-        .map_err(|e| UpdateError::InstallFailed(format!("relaunch spawn: {e}")))?;
+pub(super) fn relaunch(_: &Path) -> UpdateResult<()> {
+    Command::new(image_path()?)
+        .env_remove("APPIMAGE")
+        .env_remove("APPDIR")
+        .spawn()?;
     Ok(())
-}
-
-fn is_appimage(path: &Path) -> bool {
-    std::env::var_os("APPIMAGE").is_some()
-        || path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".appimage"))
 }
 
 fn replace_appimage(current: &Path, artifact: &Path) -> UpdateResult<()> {
-    let meta = fs::metadata(current)?;
-    fs::copy(artifact, current)
-        .map_err(|e| UpdateError::InstallFailed(format!("copy AppImage: {e}")))?;
-    fs::set_permissions(current, meta.permissions())?;
+    let parent = current
+        .parent()
+        .ok_or_else(|| UpdateError::InstallFailed("Invalid AppImage path".into()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::copy(&mut fs::File::open(artifact)?, tmp.as_file_mut())?;
+    tmp.as_file()
+        .set_permissions(fs::metadata(current)?.permissions())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(current).map_err(|e| e.error)?;
     Ok(())
 }
 
-fn replace_binary(current: &Path, artifact: &Path) -> UpdateResult<()> {
-    // Delegate to `install` (GNU coreutils) so SELinux contexts are preserved.
-    let target = current.to_path_buf();
-    let mode = fs::metadata(current)
-        .ok()
-        .map_or(0o755, |m| m.permissions().mode() & 0o7777);
-
-    let scratch_parent = current
-        .parent()
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
-    let scratch = scratch_parent.join(".sidex-update.tmp");
-
-    if scratch.exists() {
-        let _ = fs::remove_file(&scratch);
-    }
-
-    fs::copy(artifact, &scratch)
-        .map_err(|e| UpdateError::InstallFailed(format!("copy staging: {e}")))?;
-    fs::set_permissions(&scratch, fs::Permissions::from_mode(mode))?;
-
-    fs::rename(&scratch, &target)
-        .map_err(|e| UpdateError::InstallFailed(format!("rename: {e}")))?;
-    Ok(())
+#[test]
+fn replaces_image_atomically_without_touching_running_inode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let current = tmp.path().join("SideX.AppImage");
+    let staged = tmp.path().join("next");
+    let running = tmp.path().join("running");
+    fs::write(&current, b"old").unwrap();
+    fs::hard_link(&current, &running).unwrap();
+    fs::write(&staged, b"new").unwrap();
+    replace_appimage(&current, &staged).unwrap();
+    assert_eq!(fs::read(current).unwrap(), b"new");
+    assert_eq!(fs::read(running).unwrap(), b"old");
 }

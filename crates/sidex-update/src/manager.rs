@@ -51,7 +51,7 @@ struct Inner {
     pubkey: Option<VerifyingKey>,
     client: reqwest::Client,
     state: Mutex<State>,
-    last_artifact: Mutex<Option<PathBuf>>,
+    last_artifact: Mutex<Option<(PathBuf, String)>>,
     cancel: Mutex<Option<Arc<AtomicBool>>>,
     observer: Mutex<Option<Arc<dyn UpdateObserver>>>,
     busy: AsyncMutex<()>,
@@ -120,7 +120,23 @@ impl UpdateManager {
                 ));
             })?;
 
-        if !manifest::is_newer(&manifest.version, &self.inner.config.current_version) {
+        let automatic = self
+            .inner
+            .config
+            .endpoints
+            .iter()
+            .any(|e| e == manifest::RELEASES);
+        let current = &self.inner.config.current_version;
+        let newer = if automatic {
+            manifest::newer_build(
+                &manifest.version,
+                current,
+                option_env!("GITHUB_RUN_NUMBER").and_then(|s| s.parse().ok()),
+            )
+        } else {
+            manifest::is_newer(&manifest.version, current)
+        };
+        if !newer {
             self.transition(State::idle_not_available(self.inner.config.update_type));
             return Ok(());
         }
@@ -131,12 +147,6 @@ impl UpdateManager {
         };
 
         let update = UpdateInfo::from_manifest(&manifest, release);
-        let automatic = self
-            .inner
-            .config
-            .endpoints
-            .iter()
-            .any(|e| e == manifest::RELEASES);
         if automatic && self.inner.pubkey.is_none() {
             let err = UpdateError::SignatureInvalid("Missing GitHub release public key".into());
             self.transition(State::idle_with_error(
@@ -217,15 +227,18 @@ impl UpdateManager {
 
         match result {
             Ok(path) => {
-                if let Err(err) = self.verify_signature(&path, &url).await {
-                    let _ = tokio::fs::remove_file(&path).await;
-                    self.transition(State::idle_with_error(
-                        self.inner.config.update_type,
-                        err.to_string(),
-                    ));
-                    return Err(err);
-                }
-                *self.inner.last_artifact.lock() = Some(path);
+                let sig = match self.verify_signature(&path, &url).await {
+                    Ok(sig) => sig,
+                    Err(err) => {
+                        let _ = tokio::fs::remove_file(&path).await;
+                        self.transition(State::idle_with_error(
+                            self.inner.config.update_type,
+                            err.to_string(),
+                        ));
+                        return Err(err);
+                    }
+                };
+                *self.inner.last_artifact.lock() = Some((path, sig));
                 self.transition(State::Ready {
                     update,
                     explicit,
@@ -249,6 +262,11 @@ impl UpdateManager {
     /// application quits itself. On macOS / Linux, [`Self::quit_and_install`]
     /// is the preferred entry point.
     pub async fn apply_update(&self) -> UpdateResult<()> {
+        let _guard = self
+            .inner
+            .busy
+            .try_lock()
+            .map_err(|_| UpdateError::InvalidState(self.state().kind()))?;
         let (update, explicit) = match self.state() {
             State::Ready {
                 update, explicit, ..
@@ -266,14 +284,26 @@ impl UpdateManager {
             explicit,
         });
 
-        let artifact = self
+        let (artifact, sig) = self
             .inner
             .last_artifact
             .lock()
             .clone()
             .ok_or_else(|| UpdateError::InstallFailed("no staged artifact".into()))?;
 
-        install::install(&artifact).await.inspect_err(|e| {
+        async {
+            let key = self
+                .inner
+                .pubkey
+                .as_ref()
+                .ok_or_else(|| UpdateError::SignatureInvalid("missing updater key".into()))?;
+            let bytes = tokio::fs::read(&artifact).await?;
+            signature::verify(key, &sig, &bytes)?;
+            drop(bytes);
+            install::install(&artifact).await
+        }
+        .await
+        .inspect_err(|e| {
             self.transition(State::idle_with_error(
                 self.inner.config.update_type,
                 e.to_string(),
@@ -303,7 +333,12 @@ impl UpdateManager {
         let mut dir = tokio::fs::read_dir(&cache).await?;
         while let Some(entry) = dir.next_entry().await? {
             let path = entry.path();
-            let current = self.inner.last_artifact.lock().clone();
+            let current = self
+                .inner
+                .last_artifact
+                .lock()
+                .as_ref()
+                .map(|(path, _)| path.clone());
             if current.as_deref() == Some(&path) {
                 continue;
             }
@@ -312,14 +347,12 @@ impl UpdateManager {
         Ok(())
     }
 
-    async fn verify_signature(&self, artifact: &Path, url: &str) -> UpdateResult<()> {
-        let Some(pubkey) = &self.inner.pubkey else {
-            log::warn!("no pubkey configured; skipping signature verification");
-            return Ok(());
-        };
-
-        // Our release pipeline publishes `<url>.sig`; fall back gracefully
-        // if the sidecar is absent so dev/self-hosted builds still install.
+    async fn verify_signature(&self, artifact: &Path, url: &str) -> UpdateResult<String> {
+        let pubkey = self
+            .inner
+            .pubkey
+            .as_ref()
+            .ok_or_else(|| UpdateError::SignatureInvalid("missing updater key".into()))?;
         let sig_url = format!("{url}.sig");
         let sig = match self.inner.client.get(&sig_url).send().await {
             Ok(r) if r.status().is_success() => r.text().await?,
@@ -337,7 +370,8 @@ impl UpdateManager {
         };
 
         let payload = tokio::fs::read(artifact).await?;
-        signature::verify(pubkey, &sig, &payload)
+        signature::verify(pubkey, &sig, &payload)?;
+        Ok(sig)
     }
 
     fn artifact_path(&self, update: &UpdateInfo) -> PathBuf {

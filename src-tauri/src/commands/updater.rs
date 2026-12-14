@@ -254,8 +254,16 @@ pub async fn update_cleanup(state: tauri::State<'_, UpdateManagerState>) -> Resu
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
-pub fn update_quit_and_install(app: AppHandle) -> Result<(), String> {
+pub async fn update_quit_and_install(
+    app: AppHandle,
+    state: tauri::State<'_, UpdateManagerState>,
+) -> Result<(), String> {
+    let manager = require_manager(&state)?.clone();
+    #[cfg(not(target_os = "windows"))]
     let install_root = std::env::current_exe().map_err(|e| e.to_string())?;
+    manager.apply_update().await.map_err(|e| e.to_string())?;
+    // NSIS relaunches the new executable after replacing the running one.
+    #[cfg(not(target_os = "windows"))]
     sidex_update::install::relaunch(&install_root).map_err(|e| e.to_string())?;
     app.exit(0);
     Ok(())

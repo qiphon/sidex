@@ -61,7 +61,7 @@ fn run_msi(artifact: &Path) -> UpdateResult<()> {
 fn run_exe(artifact: &Path) -> UpdateResult<()> {
     // NSIS silent flags; also pass `/UPDATE` so custom NSIS scripts can branch.
     Command::new(artifact)
-        .args(["/S", "/UPDATE", "/NCRC"])
+        .args(["/P", "/UPDATE", "/R"])
         .spawn()
         .map_err(|e| UpdateError::InstallFailed(format!("installer spawn: {e}")))?;
     Ok(())

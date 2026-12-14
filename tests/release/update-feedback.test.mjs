@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
@@ -9,18 +10,19 @@ const { outputText } = ts.transpileModule(source, { compilerOptions: {
 const types = ['uninitialized', 'idle', 'disabled', 'checking for updates', 'available for download',
   'downloading', 'downloaded', 'updating', 'ready', 'overwriting', 'restarting'];
 const StateType = Object.fromEntries(types.map(t => [t.replace(/(^| )\w/g, s => s.trim().toUpperCase()), t]));
-function harness(check, missing = false) {
+function harness(check, missing = false, storage) {
   const messages = [];
   let emit;
   const record = message => { messages.push(message); return { close() {} }; };
   const fake = {
+    getVersion: async () => '2.0.0',
     Emitter: class { fire() {} }, INotificationService() {}, registerSingleton() {}, InstantiationType: {},
     StateType, State: { Uninitialized: { type: 'uninitialized' }, Idle: () => ({ type: 'idle' }) }, UpdateType: {},
     listen: async (_, handler) => { emit = state => handler({ payload: state }); },
     invoke: async cmd => cmd === 'update_state' ? { type: 'idle' } : check(emit)
   };
   const exports = {};
-  new Function('exports', 'require', outputText)(exports, id => {
+  new Function('exports', 'globalThis', 'require', outputText)(exports, { localStorage: storage }, id => {
     if (missing && id.startsWith('@tauri-apps')) { throw Error('missing'); }
     return fake;
   });
@@ -56,4 +58,39 @@ test('native progress and repeated checks remain visible without duplicate resul
   await service.checkForUpdates(true);
   expect(messages.filter(m => m.includes('50%'))).toHaveLength(2);
   expect(messages.filter(m => m.includes('重启'))).toHaveLength(2);
+});
+
+test('restart applies the verified artifact before exiting', async () => {
+  const source = await Bun.file('src-tauri/src/commands/updater.rs').text();
+  const restart = source.slice(source.indexOf('fn update_quit_and_install'));
+  assert.match(restart, /apply_update\(\)[\s\S]*?\?[\s\S]*?relaunch\([\s\S]*?app\.exit/);
+});
+
+test('failed installation leaves a visible reason', async () => {
+  const { service, messages } = harness(() => { throw Error('invalid signature'); });
+  await service.quitAndInstall();
+  expect(messages.at(-1)).toContain('invalid signature');
+});
+
+test('next startup reports installed or unexpected version once', async () => {
+  for (const expected of ['2.0.0', '2.0.1']) {
+    const data = new Map();
+    const storage = {
+      setItem: (key, value) => data.set(key, value),
+      getItem: key => data.get(key),
+      removeItem: key => data.delete(key),
+    };
+    const first = harness(emit => {
+      const ready = { type: 'ready', update: { version: expected } };
+      emit(ready);
+      return ready;
+    }, false, storage);
+    await first.service.checkForUpdates(true);
+    await first.service.quitAndInstall();
+    expect(data.size).toBe(1);
+    const next = harness(() => {}, false, storage);
+    await Bun.sleep(0);
+    expect(next.messages.at(-1)).toContain(expected === '2.0.0' ? '已升级到' : '预期版本');
+    expect(data.size).toBe(0);
+  }
 });
