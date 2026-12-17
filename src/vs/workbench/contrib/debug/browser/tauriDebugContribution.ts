@@ -123,7 +123,9 @@ export class TauriDebugContribution extends Disposable {
 
 		if (items.length === 0) {
 			// Fallback to extensions search if marketplace discovery returns nothing
-			const extensionsWorkbenchService = this.instantiationService.get(IExtensionsWorkbenchService);
+			const extensionsWorkbenchService = this.instantiationService.invokeFunction(accessor =>
+				accessor.get(IExtensionsWorkbenchService)
+			);
 			let searchFor = `@category:debuggers`;
 			if (typeof languageLabel === 'string') {
 				searchFor += ` ${languageLabel}`;

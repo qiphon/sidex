@@ -1820,6 +1820,8 @@ export abstract class AbstractExtensionGalleryService implements IExtensionGalle
 					)
 				: null;
 			if (
+				// The latest version may be unavailable or incompatible. Try older versions once.
+				!extension ||
 				/** Need all versions if the extension is a pre-release version but
 				 * 		- the query is to look for a release version or
 				 * 		- the extension has no release version
