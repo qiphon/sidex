@@ -35,6 +35,14 @@ fn main() {
     }
 
     let ext_host_src = Path::new("extension-host");
+    let ext_host_scripts = [
+        "server.cjs",
+        "host.cjs",
+        "extension-entry.cjs",
+        "bun-vscode-shim.cjs",
+        "supervisor-watch.cjs",
+        "module-source.cjs",
+    ];
     let ext_host_targets = [
         Path::new("target/debug/extension-host"),
         Path::new("target/release/extension-host"),
@@ -42,7 +50,7 @@ fn main() {
     if ext_host_src.exists() {
         for ext_host_dst in &ext_host_targets {
             fs::create_dir_all(ext_host_dst).ok();
-            for file in &["server.cjs", "host.cjs"] {
+            for file in &ext_host_scripts {
                 let src = ext_host_src.join(file);
                 let dst = ext_host_dst.join(file);
                 if src.exists() {
@@ -55,7 +63,7 @@ fn main() {
                 }
             }
         }
-        for file in &["server.cjs", "host.cjs"] {
+        for file in &ext_host_scripts {
             let src = ext_host_src.join(file);
             if src.exists() {
                 println!("cargo:rerun-if-changed={}", src.display());

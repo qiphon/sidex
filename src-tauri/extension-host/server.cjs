@@ -5,6 +5,7 @@ if (!process.versions.bun) throw new Error('SideX extension server requires Bun'
 const http = require('http');
 const path = require('path');
 const fs = require('fs');
+const { resolveExtensionEntry } = require('./extension-entry.cjs');
 const os = require('os');
 const crypto = require('crypto');
 const cp = require('child_process');
@@ -655,8 +656,7 @@ function scanExtensionsFallback(searchPaths) {
           if (!entryPoint || typeof entryPoint !== 'string') {
             continue;
           }
-          const entryPath = path.resolve(extDir, entryPoint);
-          if (!fs.existsSync(entryPath) && !fs.existsSync(entryPath + '.js')) {
+          if (!resolveExtensionEntry(extDir, entryPoint)) {
             continue;
           }
           const publisher = raw.publisher || 'unknown';

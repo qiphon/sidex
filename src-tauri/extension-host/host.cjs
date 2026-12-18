@@ -3,6 +3,7 @@
 if (!process.versions.bun) throw new Error('SideX extension host requires Bun');
 
 const fs = require('fs');
+const { resolveExtensionEntry } = require('./extension-entry.cjs');
 const path = require('path');
 const { fileURLToPath, pathToFileURL } = require('url');
 const { EventEmitter } = require('events');
@@ -1662,11 +1663,11 @@ class ExtensionHost extends EventEmitter {
       return;
     }
 
-    const mainPath = path.resolve(ext.extensionPath, ext.manifest.main);
-    if (!fs.existsSync(mainPath) && !fs.existsSync(mainPath + '.js')) {
-      log(`main not found: ${mainPath}`);
-      ext.activated = true;
-      return;
+    const mainPath = resolveExtensionEntry(ext.extensionPath, ext.manifest.main);
+    if (!mainPath) {
+      const error = new Error(`Invalid or missing entry '${ext.manifest.main}' for extension ${extensionId}`);
+      this._failedExtensions.set(extensionId, error);
+      throw error;
     }
 
     const context = this._createExtensionContext(extensionId, ext);

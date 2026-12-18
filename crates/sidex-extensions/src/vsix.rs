@@ -187,13 +187,12 @@ pub fn validate_vsix(pkg: &VsixPackage) -> ValidationResult {
         errors.push("VSIX contains no extension files".to_string());
     }
 
-    if let Some(ref main) = pkg.manifest.main {
-        let main_normalized = main.strip_prefix("./").unwrap_or(main);
-        if !pkg.contents.contains_key(main_normalized) {
-            let with_js = format!("{main_normalized}.js");
-            if !pkg.contents.contains_key(&with_js) {
-                warnings.push(format!("entry point '{main}' not found in archive"));
-            }
+    if let Some(entry) = pkg.manifest.main.as_ref().or(pkg.manifest.browser.as_ref()) {
+        let found = crate::manifest::package_entry(entry).is_some_and(|relative| {
+            pkg.contents.contains_key(&relative) || pkg.contents.contains_key(&format!("{relative}.js"))
+        });
+        if !found {
+            warnings.push(format!("entry point '{entry}' not found in archive"));
         }
     }
 
@@ -334,6 +333,24 @@ mod tests {
         let r = validate_vsix(&pkg);
         assert!(r.valid);
         assert!(r.warnings.iter().any(|w| w.contains("README")));
+    }
+
+    #[test]
+    fn vsix_entry_is_relative_to_package_even_with_leading_slash() {
+        let mut pkg = VsixPackage {
+            manifest: default_test_manifest(),
+            readme: None,
+            changelog: None,
+            license_text: None,
+            icon: None,
+            contents: HashMap::from([("dist/rn-extension.js".into(), vec![])]),
+            modes: HashMap::new(),
+            vsix_manifest_xml: None,
+        };
+        pkg.manifest.main = Some("/dist/rn-extension".into());
+        assert!(!validate_vsix(&pkg).warnings.iter().any(|w| w.contains("entry point")));
+        pkg.manifest.main = Some("/dist/missing".into());
+        assert!(validate_vsix(&pkg).warnings.iter().any(|w| w.contains("entry point")));
     }
 
     #[test]

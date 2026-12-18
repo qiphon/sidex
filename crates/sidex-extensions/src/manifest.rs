@@ -384,6 +384,30 @@ pub fn read_wasm_manifest(ext_dir: &Path) -> Result<ExtensionManifest> {
     })
 }
 
+/// VS Code joins main/browser to the package URI, including entries like
+/// "/dist/rn-extension". Never let a drive prefix or parent escape the package.
+pub(crate) fn package_entry(entry: &str) -> Option<String> {
+    let entry = entry.replace('\\', "/");
+    let mut parts = Vec::new();
+    for part in entry.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => return None,
+            _ if part.contains(':') => return None,
+            _ => parts.push(part),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Shared by the desktop scanner and the standalone extension registry.
+pub fn manifest_entry_exists(ext_dir: &Path, entry: &str) -> bool {
+    let Some(relative) = package_entry(entry) else {
+        return false;
+    };
+    ext_dir.join(&relative).exists() || ext_dir.join(format!("{relative}.js")).is_file()
+}
+
 /// Reads a Node extension manifest from `package.json` in `ext_dir`,
 /// populating the full `ExtensionManifest` with `contributes_keys` and path.
 pub fn read_node_manifest(ext_dir: &Path) -> Result<ExtensionManifest> {
@@ -421,8 +445,7 @@ pub fn read_node_manifest(ext_dir: &Path) -> Result<ExtensionManifest> {
 
     let entry = main.as_ref().or(browser.as_ref());
     if let Some(entry) = entry {
-        let entry_path = ext_dir.join(entry);
-        if !entry_path.exists() && !entry_path.with_extension("js").exists() {
+        if !manifest_entry_exists(ext_dir, entry) {
             anyhow::bail!("entry '{entry}' missing for extension {publisher}.{name}");
         }
     }
@@ -636,6 +659,27 @@ pub fn build_init_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_vsix_entries_relative_to_extension_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("extension");
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::write(root.join("dist/rn-extension.js"), "").unwrap();
+        std::fs::write(root.join("dist/worker.bundle.js"), "").unwrap();
+        std::fs::write(dir.path().join("outside.js"), "").unwrap();
+        let scan = |field: &str, entry: &str| {
+            let manifest = serde_json::json!({"name": "test", (field): entry});
+            std::fs::write(root.join("package.json"), manifest.to_string()).unwrap();
+            read_node_manifest(&root)
+        };
+        assert!(scan("main", "/dist/rn-extension").is_ok());
+        assert!(scan("main", "./dist/rn-extension.js").is_ok());
+        assert!(scan("browser", "/dist/worker.bundle").is_ok());
+        assert!(scan("main", "dist/worker.invalid").is_err());
+        assert!(scan("main", "../outside.js").is_err());
+        assert!(scan("main", "/missing.js").is_err());
+    }
 
     fn sample_manifest_json() -> &'static str {
         r#"{

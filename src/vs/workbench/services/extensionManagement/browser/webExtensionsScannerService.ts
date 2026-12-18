@@ -43,6 +43,7 @@ import { localize, localize2 } from '../../../../nls.js';
 import * as semver from '../../../../base/common/semver/semver.js';
 import { isString, isUndefined } from '../../../../base/common/types.js';
 import { getErrorMessage } from '../../../../base/common/errors.js';
+import { deepClone } from '../../../../base/common/objects.js';
 import { ResourceMap } from '../../../../base/common/map.js';
 import { IExtensionManifestPropertiesService } from '../../extensions/common/extensionManifestPropertiesService.js';
 import {
@@ -1112,13 +1113,16 @@ export class WebExtensionsScannerService extends Disposable implements IWebExten
 			};
 		}
 
-		const packageNLSUri = webExtension.packageNLSUris?.get(Language.value().toLowerCase());
-		const fallbackPackageNLS = webExtension.defaultManifestTranslations ?? webExtension.fallbackPackageNLSUri;
-
-		if (packageNLSUri) {
-			manifest = await this.translateManifest(manifest, packageNLSUri, fallbackPackageNLS);
-		} else if (fallbackPackageNLS) {
-			manifest = await this.translateManifest(manifest, fallbackPackageNLS);
+		if ((globalThis as any).__SIDEX_TAURI__ && webExtension.location.scheme === 'file') {
+			manifest = await this.localizeDesktopManifest(manifest, webExtension);
+		} else {
+			const packageNLSUri = webExtension.packageNLSUris?.get(Language.value().toLowerCase());
+			const fallbackPackageNLS = webExtension.defaultManifestTranslations ?? webExtension.fallbackPackageNLSUri;
+			if (packageNLSUri) {
+				manifest = await this.translateManifest(manifest, packageNLSUri, fallbackPackageNLS);
+			} else if (fallbackPackageNLS) {
+				manifest = await this.translateManifest(manifest, fallbackPackageNLS);
+			}
 		}
 
 		const uuid = (<IGalleryMetadata | undefined>webExtension.metadata)?.id;
@@ -1172,6 +1176,29 @@ export class WebExtensionsScannerService extends Disposable implements IWebExten
 			this.logService.warn('Error while fetching extension resources list', getErrorMessage(error));
 		}
 		return [];
+	}
+
+	private async localizeDesktopManifest(manifest: IExtensionManifest, extension: IWebExtension): Promise<IExtensionManifest> {
+		// Older profiles can cache a null translation table even when the VSIX contains one.
+		const read = async (name: string) => {
+			const uri = joinPath(extension.location, name);
+			return await this.fileService.exists(uri) ? this.getTranslations(uri) : undefined;
+		};
+		const fallback = extension.defaultManifestTranslations ?? await read('package.nls.json');
+		let locale = Language.value().toLowerCase();
+		while (locale) {
+			const translations = await read(`package.nls.${locale}.json`);
+			if (translations) {
+				// localizeManifest mutates its argument. Keep the profile reusable across language changes.
+				return localizeManifest(this.logService, deepClone(manifest), translations, fallback);
+			}
+			const separator = locale.lastIndexOf('-');
+			if (separator < 0) {
+				break;
+			}
+			locale = locale.slice(0, separator);
+		}
+		return fallback ? localizeManifest(this.logService, deepClone(manifest), fallback) : manifest;
 	}
 
 	private async translateManifest(

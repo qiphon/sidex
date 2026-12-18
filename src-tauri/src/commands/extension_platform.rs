@@ -379,11 +379,6 @@ fn is_version_greater(a: &str, b: &str) -> bool {
     sidex_extensions::manifest::is_version_greater(a, b)
 }
 
-fn manifest_entry_exists(ext_dir: &Path, entry: &str) -> bool {
-    let entry_path = ext_dir.join(entry);
-    entry_path.exists() || entry_path.with_extension("js").exists()
-}
-
 pub fn read_extension_manifest(
     app: &AppHandle,
     ext_dir: &Path,
@@ -419,7 +414,7 @@ pub fn read_extension_manifest(
 
     let entry = main.as_ref().or(browser.as_ref());
     if let Some(entry) = entry {
-        if !manifest_entry_exists(ext_dir, entry) {
+        if !sidex_extensions::manifest::manifest_entry_exists(ext_dir, entry) {
             return Err(format!(
                 "entry '{entry}' missing for extension {publisher}.{name}"
             ));
