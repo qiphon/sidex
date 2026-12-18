@@ -26,7 +26,7 @@ export class ExtensionsProposedApi {
 	constructor(
 		@ILogService private readonly _logService: ILogService,
 		@IWorkbenchEnvironmentService private readonly _environmentService: IWorkbenchEnvironmentService,
-		@IProductService productService: IProductService
+		@IProductService private readonly productService: IProductService
 	) {
 
 		this._envEnabledExtensions = new Set((_environmentService.extensionEnabledProposedApi ?? []).map(id => ExtensionIdentifier.toKey(id)));
@@ -64,6 +64,23 @@ export class ExtensionsProposedApi {
 	private doUpdateEnabledApiProposals(extension: Mutable<IExtensionDescription>): void {
 
 		const key = ExtensionIdentifier.toKey(extension.identifier);
+
+		// C/C++ also declares optional chat and terminal integrations. The Bun host
+		// has no chat participant additions or terminal data stream. Preserve the
+		// declaration for inspection without granting a proposed API to the extension.
+		if (this.productService.applicationName === 'sidex' && key === 'ms-vscode.cpptools'
+			&& !this._envEnablesProposedApiForAll && !this._envEnabledExtensions.has(key)
+			&& !this._productEnabledExtensions.has(key) && !extension.isBuiltin
+			&& isNonEmptyArray(extension.enabledApiProposals)) {
+			const unsupported = extension.enabledApiProposals.filter(name =>
+				name === 'terminalDataWriteEvent' || (name === 'chatParticipantAdditions' && !(name in allApiProposals))
+			);
+			if (unsupported.length) {
+				extension.originalEnabledApiProposals ??= extension.enabledApiProposals;
+				extension.enabledApiProposals = extension.enabledApiProposals.filter(name => !unsupported.includes(name));
+				this._logService.warn(`[SideX] ${key} optional integrations unavailable: ${unsupported.join(', ')}`);
+			}
+		}
 
 		// warn about invalid proposal and remove them from the list
 		if (isNonEmptyArray(extension.enabledApiProposals)) {

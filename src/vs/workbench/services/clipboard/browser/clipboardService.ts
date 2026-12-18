@@ -61,7 +61,7 @@ export class BrowserClipboardService extends BaseBrowserClipboardService {
 			type = 'vscode-tests'; // force in-memory clipboard for tests to avoid permission issues
 		}
 
-		if (type) {
+		if (type || this.isTauriDesktop) {
 			this.logService.trace('BrowserClipboardService#super.readText');
 			return super.readText(type);
 		}
@@ -71,11 +71,6 @@ export class BrowserClipboardService extends BaseBrowserClipboardService {
 			this.logService.trace('BrowserClipboardService#readText with readText.length:', readText.length);
 			return readText;
 		} catch (_error) {
-			if (this.isTauriDesktop) {
-				this.logService.debug('BrowserClipboardService#readText falling back for tauri protocol');
-				return super.readText(type);
-			}
-
 			return new Promise<string>(resolve => {
 				// Inform user about permissions problem (https://github.com/microsoft/vscode/issues/112089)
 				const listener = new DisposableStore();

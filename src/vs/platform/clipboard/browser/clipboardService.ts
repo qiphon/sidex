@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { invoke } from '@tauri-apps/api/core';
 import { isSafari, isWebkitWebView } from '../../../base/browser/browser.js';
 import {
 	$,
@@ -38,7 +39,8 @@ export class BrowserClipboardService extends Disposable implements IClipboardSer
 	) {
 		super();
 
-		if (isSafari || isWebkitWebView) {
+		// WKWebView rejects speculative writes. Desktop copies use the native clipboard.
+		if ((isSafari || isWebkitWebView) && !this.isTauriProtocol) {
 			this.installWebKitWriteTextWorkaround();
 		}
 
@@ -170,16 +172,21 @@ export class BrowserClipboardService extends Disposable implements IClipboardSer
 			return;
 		}
 
+		if (this.isTauriProtocol) {
+			try {
+				await invoke('clipboard_write_text', { text });
+			} catch {
+				this.logService.debug('Native clipboard unavailable, using document copy');
+				this.fallbackWriteText(text);
+			}
+			return;
+		}
+
 		if (this.webKitPendingClipboardWritePromise) {
 			// For Safari, we complete this Promise which allows the call to `navigator.clipboard.write()`
 			// above to resolve and successfully copy to the clipboard. If we let this continue, Safari
 			// would throw an error because this call stack doesn't appear to originate from a user gesture.
 			return this.webKitPendingClipboardWritePromise.complete(text);
-		}
-
-		if (this.isTauriProtocol) {
-			this.fallbackWriteText(text);
-			return;
 		}
 
 		// Guard access to navigator.clipboard with try/catch
@@ -229,7 +236,12 @@ export class BrowserClipboardService extends Disposable implements IClipboardSer
 		}
 
 		if (this.isTauriProtocol) {
-			return '';
+			try {
+				return await invoke<string>('clipboard_read_text');
+			} catch {
+				this.logService.debug('Native clipboard text unavailable');
+				return '';
+			}
 		}
 		// Guard access to navigator.clipboard with try/catch
 		// as we have seen DOMExceptions in certain browsers

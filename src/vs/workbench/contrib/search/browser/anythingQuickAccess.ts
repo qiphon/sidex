@@ -1113,7 +1113,7 @@ export class AnythingQuickAccessProvider extends PickerQuickAccessProvider<IAnyt
 		}
 
 		// Ask provider for editor symbols
-		const editorSymbolPicks = await (this.editorSymbolsQuickAccess as any).getSymbolPicks(
+		const editorSymbolPicks = await this.editorSymbolsQuickAccess.getSymbolPicks(
 			model,
 			filter,
 			{ extraContainerLabel: stripIcons(activeGlobalPick.label) },

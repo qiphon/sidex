@@ -1,7 +1,6 @@
 use crate::commands::extension_platform::{
-    build_extension_descriptions, build_init_data, extension_search_paths, global_storage_dir,
-    resolve_builtin_extensions_dir, resolve_extension_runtime, resolve_server_script, scan_extensions,
-    user_extensions_dir, ExtensionHostInitData, ExtensionKind, ExtensionManifest, NodeRuntimeInfo,
+    global_storage_dir, resolve_builtin_extensions_dir, resolve_server_script, user_extensions_dir,
+    ExtensionKind, ExtensionManifest, NodeRuntimeInfo, ResolvedNode,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
@@ -32,10 +31,6 @@ struct ExtHostSession {
     port: u16,
     session_id: String,
     started_at: Instant,
-    #[allow(dead_code)]
-    init_data: ExtensionHostInitData,
-    #[allow(dead_code)]
-    manifests: Vec<ExtensionManifest>,
     restart_count: u32,
 }
 
@@ -76,8 +71,9 @@ impl ExtensionPlatformSupervisor {
     pub fn ensure_started(
         &self,
         app: &AppHandle,
-        _init_data_json: &str,
-        _extension_search_paths: &[String],
+        runtime: &ResolvedNode,
+        init_data_json: &str,
+        extension_search_paths: &[String],
     ) -> Result<u16, String> {
         let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
         if let Some(ref mut session) = guard.session {
@@ -87,15 +83,13 @@ impl ExtensionPlatformSupervisor {
             guard.total_crashes += 1;
             guard.session = None;
         }
-        let started = spawn_host_process(app, &[])?;
+        let started = spawn_host_process(app, runtime, init_data_json, extension_search_paths)?;
         let port = started.port;
         guard.session = Some(ExtHostSession {
             child: started.child,
             port: started.port,
             session_id: started.session_id,
             started_at: Instant::now(),
-            init_data: started.init_data,
-            manifests: started.manifests,
             restart_count: 1,
         });
         Ok(port)
@@ -113,11 +107,12 @@ impl ExtensionPlatformSupervisor {
     pub fn restart(
         &self,
         app: &AppHandle,
+        runtime: &ResolvedNode,
         init_data_json: &str,
         extension_search_paths: &[String],
     ) -> Result<u16, String> {
         self.stop()?;
-        self.ensure_started(app, init_data_json, extension_search_paths)
+        self.ensure_started(app, runtime, init_data_json, extension_search_paths)
     }
 
     pub fn snapshot(&self) -> Result<ExtensionPlatformRuntimeState, String> {
@@ -210,18 +205,17 @@ struct PortMessage {
 struct StartedSession {
     port: u16,
     session_id: String,
-    init_data: ExtensionHostInitData,
-    manifests: Vec<ExtensionManifest>,
     child: Child,
 }
 
 #[allow(clippy::too_many_lines)]
 fn spawn_host_process(
     app: &AppHandle,
-    workspace_folders: &[String],
+    runtime: &ResolvedNode,
+    init_data_json: &str,
+    search_paths: &[String],
 ) -> Result<StartedSession, String> {
     let started = Instant::now();
-    let runtime = resolve_extension_runtime(app)?;
     let server_js = normalize_for_node(resolve_server_script(app));
 
     if !server_js.exists() {
@@ -235,11 +229,6 @@ fn spawn_host_process(
     let user_ext_dir = user_extensions_dir();
     let builtin_ext_dir = resolve_builtin_extensions_dir(app);
     let global_store_dir = global_storage_dir();
-    let search_paths = extension_search_paths(app);
-
-    let manifests = scan_extensions(app, &search_paths);
-    let descriptions = build_extension_descriptions(app, &manifests);
-    let init_data = build_init_data(&descriptions, workspace_folders);
     let session_id = uuid::Uuid::new_v4().to_string();
 
     log::info!("extensions directory: {}", user_ext_dir.display());
@@ -248,25 +237,11 @@ fn spawn_host_process(
         builtin_ext_dir.display()
     );
     log::info!("extension runtime: {} ({})", runtime.path, runtime.source);
-    log::info!(
-        "discovered {} extensions across {} search paths",
-        manifests.len(),
-        search_paths.len()
-    );
-
-    let init_data_json = serde_json::to_string(&init_data)
-        .map_err(|e| format!("failed to serialize init data: {e}"))?;
-
-    let search_paths_json = serde_json::to_string(
-        &search_paths
-            .iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect::<Vec<_>>(),
-    )
-    .map_err(|e| format!("failed to encode search paths: {e}"))?;
+    let search_paths_json = serde_json::to_string(search_paths)
+        .map_err(|e| format!("failed to encode search paths: {e}"))?;
 
     let init_data_file = std::env::temp_dir().join(format!("sidex-init-{}.json", &session_id));
-    std::fs::write(&init_data_file, &init_data_json)
+    std::fs::write(&init_data_file, init_data_json)
         .map_err(|e| format!("failed to write init data file: {e}"))?;
 
     let mut child_cmd = Command::new(&runtime.path);
@@ -362,8 +337,6 @@ fn spawn_host_process(
     Ok(StartedSession {
         port,
         session_id,
-        init_data,
-        manifests,
         child,
     })
 }
@@ -388,24 +361,6 @@ fn build_manifest_summaries(manifests: &[ExtensionManifest]) -> Vec<ExtensionMan
             location: m.path.clone(),
         })
         .collect()
-}
-
-#[allow(dead_code)]
-fn ensure_session(guard: &mut SupervisorState, app: &AppHandle) -> Result<(), String> {
-    if guard.session.is_some() {
-        return Ok(());
-    }
-    let started = spawn_host_process(app, &[])?;
-    guard.session = Some(ExtHostSession {
-        child: started.child,
-        port: started.port,
-        session_id: started.session_id,
-        started_at: Instant::now(),
-        init_data: started.init_data,
-        manifests: started.manifests,
-        restart_count: 0,
-    });
-    Ok(())
 }
 
 #[allow(dead_code)]

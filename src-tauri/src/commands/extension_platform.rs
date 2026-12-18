@@ -357,10 +357,6 @@ pub fn resolve_extension_runtime(app: &AppHandle) -> Result<ResolvedNode, String
     resolve_preferred_runtime(app, "SIDEX_EXTENSION_RUNTIME")
 }
 
-fn resolve_ts_runtime(app: &AppHandle) -> Result<ResolvedNode, String> {
-    resolve_preferred_runtime(app, "SIDEX_TS_RUNTIME")
-}
-
 fn extension_source(app: &AppHandle, path: &Path) -> (String, bool) {
     let builtin_dir = resolve_builtin_extensions_dir(app);
     let user_dir = user_extensions_dir();
@@ -763,10 +759,8 @@ pub async fn extension_platform_bootstrap(
         Ok(node) => Some(node),
         Err(error) => { log::warn!("[SideX-JS] Extension runtime unavailable: {error}"); None }
     };
-    let ts_runtime = match resolve_ts_runtime(&app) {
-        Ok(runtime) => Some(runtime),
-        Err(error) => { log::warn!("[SideX-TS] JS runtime unavailable: {error}"); None }
-    };
+    // Both services use the same Bun executable. Probe once per bootstrap.
+    let ts_runtime = node.as_ref();
     log::info!(target: "sidex_navigation", "[ExtPlatform] Bun probe complete host_available={} typescript_available={} elapsed_ms={}", node.is_some(), ts_runtime.is_some(), started.elapsed().as_millis());
     let bundled_tsserver = app.path().resolve(
         "extension-host/typescript/lib/tsserver.js", tauri::path::BaseDirectory::Resource,
@@ -778,9 +772,9 @@ pub async fn extension_platform_bootstrap(
             root.join("../node_modules/typescript/lib/tsserver.js"),
         ].into_iter().find(|p| p.is_file())
     });
-    let node_path = ts_runtime.as_ref().map(|n|PathBuf::from(&n.path));
-    let ts_kind = ts_runtime.as_ref().map(|n|n.kind).unwrap_or_default();
-    let typescript_runtime = ts_runtime.as_ref().map_or("unavailable", |runtime| runtime.kind.as_str());
+    let node_path = ts_runtime.map(|n|PathBuf::from(&n.path));
+    let ts_kind = ts_runtime.map(|n|n.kind).unwrap_or_default();
+    let typescript_runtime = ts_runtime.map_or("unavailable", |runtime| runtime.kind.as_str());
     let tsserver_ready = node_path.is_some() && bundled_tsserver.is_some();
     log::info!(target: "sidex_navigation", "[SideX-TS] bootstrap runtime={typescript_runtime} tsserver_script_present={} component_manifest_present={} backend={backend}", bundled_tsserver.is_some(), manifests.iter().any(|m| m.id == "sidex.typescript-language"));
     wasm_runtime.configure_typescript(node_path, bundled_tsserver, backend, native_binary, ts_kind);
@@ -807,9 +801,9 @@ pub async fn extension_platform_bootstrap(
     let search_paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
     // WASM and native language services can still run without the JS host.
     let port = match node.as_ref() {
-        Some(_) => {
+        Some(runtime) => {
             log::info!(target: "sidex_navigation", "[ExtPlatform] JS host startup started");
-            match supervisor.ensure_started(&app, &init_data_json, &search_paths) {
+            match supervisor.ensure_started(&app, runtime, &init_data_json, &search_paths) {
                 Ok(port) => Some(port),
                 Err(error) => {
                     log::warn!(target: "sidex_navigation", "[ExtPlatform] JS host startup failed; continuing with WASM");
@@ -937,7 +931,8 @@ pub async fn extension_platform_restart(
         .iter()
         .map(|p| p.to_string_lossy().to_string())
         .collect();
-    let _ = supervisor.restart(&app, &init_data_json, &search_paths)?;
+    let runtime = resolve_extension_runtime(&app)?;
+    let _ = supervisor.restart(&app, &runtime, &init_data_json, &search_paths)?;
     drop(bootstrap_result);
 
     let status = extension_platform_status(app.clone(), supervisor).await?;
