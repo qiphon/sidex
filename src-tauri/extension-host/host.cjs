@@ -308,6 +308,9 @@ class ExtensionHost extends EventEmitter {
           try { this._uriHandler.handleUri(params?.uri); } catch {}
         }
         return { id, result: true };
+      case 'debugFocus':
+        this.emit('debugFocus', params);
+        return { id, result: true };
       case 'debugStarted':
         this._checkActivationEvents('onDebug');
         if (params?.type) this._checkActivationEvents(`onDebugResolve:${params.type}`);
@@ -1588,7 +1591,7 @@ class ExtensionHost extends EventEmitter {
       isUntitled: false,
       get isClosed() { return !!stored?.isClosed; },
       eol: 1,
-      save: () => Promise.resolve(true),
+      save: async () => !!(await _vscodeShim.workspace.save(parsedUri)),
     };
     if (stored) stored.apiDocument = document;
     return document;
@@ -2170,6 +2173,8 @@ function createVscodeShim() {
     Event: 22,
     Operator: 23,
     TypeParameter: 24,
+    User: 25,
+    Issue: 26,
   };
   const CompletionTriggerKind = { Invoke: 0, TriggerCharacter: 1, TriggerForIncompleteCompletions: 2 };
   const SymbolKind = {
@@ -2229,6 +2234,8 @@ function createVscodeShim() {
     Refactor: new VscCodeActionKind('refactor'),
     RefactorExtract: new VscCodeActionKind('refactor.extract'),
     RefactorInline: new VscCodeActionKind('refactor.inline'),
+    RefactorMove: new VscCodeActionKind('refactor.move'),
+    Notebook: new VscCodeActionKind('notebook'),
     RefactorRewrite: new VscCodeActionKind('refactor.rewrite'),
     Source: new VscCodeActionKind('source'),
     SourceOrganizeImports: new VscCodeActionKind('source.organizeImports'),
@@ -2246,7 +2253,7 @@ function createVscodeShim() {
       .replace(/fix\.all/g, 'fixAll')
       .replace(/organize\.imports/g, 'organizeImports');
   }
-  const CodeActionKind = new Proxy(codeActionKinds, {
+  const CodeActionKind = new Proxy(Object.assign(VscCodeActionKind, codeActionKinds), {
     get(target, prop, receiver) {
       if (Reflect.has(target, prop)) {
         return Reflect.get(target, prop, receiver);
@@ -2266,7 +2273,7 @@ function createVscodeShim() {
   const TextDocumentSaveReason = { Manual: 1, AfterDelay: 2, FocusOut: 3 };
   const FileType = { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 };
   const TextEditorCursorStyle = { Line: 1, Block: 2, Underline: 3, LineThin: 4, BlockOutline: 5, UnderlineThin: 6 };
-  const TextEditorLineNumbersStyle = { Off: 0, On: 1, Relative: 2 };
+  const TextEditorLineNumbersStyle = { Off: 0, On: 1, Relative: 2, Interval: 3 };
   const DecorationRangeBehavior = { OpenOpen: 0, ClosedClosed: 1, OpenClosed: 2, ClosedOpen: 3 };
   const ProgressLocation = { SourceControl: 1, Window: 10, Notification: 15 };
   const TreeItemCollapsibleState = { None: 0, Collapsed: 1, Expanded: 2 };
@@ -2313,14 +2320,18 @@ function createVscodeShim() {
       edits.forEach((e) => this._edits.push({ uri, ...e }));
     }
     get size() {
-      return this._edits.length;
+      return this.entries().length;
+    }
+    get(uri) {
+      return this.entries().find(([key]) => key.toString() === uri.toString())?.[1] || [];
     }
     entries() {
       const map = new Map();
       for (const e of this._edits) {
-        const key = e.uri?.toString() || '';
+        if (!e.uri || !e.range || e.newCells) continue;
+        const key = e.uri.toString();
         if (!map.has(key)) map.set(key, []);
-        map.get(key).push(new TextEdit(e.range, e.newText));
+        map.get(key).push(new TextEdit(e.range, e.snippet?.value ?? e.newText));
       }
       return [...map.entries()].map(([k, v]) => [VscUri.parse(k), v]);
     }
@@ -2389,32 +2400,32 @@ function createVscodeShim() {
     }
     static FileNotFound(message) {
       const e = new FileSystemError(message || 'File not found');
-      e.name = 'FileNotFound';
+      e.code = e.name = 'FileNotFound';
       return e;
     }
     static FileExists(message) {
       const e = new FileSystemError(message || 'File exists');
-      e.name = 'FileExists';
+      e.code = e.name = 'FileExists';
       return e;
     }
     static FileNotADirectory(message) {
       const e = new FileSystemError(message || 'File not a directory');
-      e.name = 'FileNotADirectory';
+      e.code = e.name = 'FileNotADirectory';
       return e;
     }
     static FileIsADirectory(message) {
       const e = new FileSystemError(message || 'File is a directory');
-      e.name = 'FileIsADirectory';
+      e.code = e.name = 'FileIsADirectory';
       return e;
     }
     static NoPermissions(message) {
       const e = new FileSystemError(message || 'No permissions');
-      e.name = 'NoPermissions';
+      e.code = e.name = 'NoPermissions';
       return e;
     }
     static Unavailable(message) {
       const e = new FileSystemError(message || 'Unavailable');
-      e.name = 'Unavailable';
+      e.code = e.name = 'Unavailable';
       return e;
     }
   }
@@ -2515,20 +2526,40 @@ function createVscodeShim() {
       this.kind = kind;
     }
   }
+  // Keep tabstop numbering and escaping in sync with extHostTypes/snippetString.ts.
   class SnippetString {
-    constructor(value) {
-      this.value = value || '';
+    constructor(value = '') {
+      this.value = value;
+      this._tabstop = 1;
     }
-    appendText(s) {
-      this.value += s;
+    _render(value, escape) {
+      if (typeof value !== 'function') return value.replace(escape, '\\$&');
+      const child = new SnippetString();
+      child._tabstop = this._tabstop;
+      value(child);
+      this._tabstop = child._tabstop;
+      return child.value;
+    }
+    appendText(text) {
+      this.value += text.replace(/[$}\\]/g, '\\$&');
       return this;
     }
-    appendPlaceholder(fn, num) {
-      this.value += `\${${num || 1}:}`;
+    appendPlaceholder(value, number = this._tabstop++) {
+      this.value += '${' + number + ':' + this._render(value, /[$}\\]/g) + '}';
       return this;
     }
-    appendTabstop(num) {
-      this.value += `\$${num || 0}`;
+    appendTabstop(number = this._tabstop++) {
+      this.value += '$' + number;
+      return this;
+    }
+    appendChoice(values, number = this._tabstop++) {
+      const choices = values.map(value => value.replace(/[|,\\]/g, '\\$&'));
+      this.value += '${' + number + '|' + choices.join(',') + '|}';
+      return this;
+    }
+    appendVariable(name, fallback = '') {
+      const value = this._render(fallback, /[$}]/g);
+      this.value += '${' + name + (value ? ':' + value : '') + '}';
       return this;
     }
   }
@@ -3209,6 +3240,14 @@ function createVscodeShim() {
       }
       const provider = host._textContentProviders?.get(uriOrPath?.scheme);
       if (provider) return host._readVirtualDocument(uriOrPath, provider);
+      if (uriOrPath?.scheme && uriOrPath.scheme !== 'file' && uriOrPath.scheme !== 'untitled') {
+        const key = uriOrPath.toString();
+        if (host._textDocuments.has(key)) return Promise.resolve(host._makeDocumentProxy(key));
+        return workspace.fs.readFile(uriOrPath).then(bytes => workspace.decode(bytes,{uri:uriOrPath})).then(text => {
+          host._storeDocument(key,{languageId:'plaintext',version:1,text});
+          return host._makeDocumentProxy(key);
+        });
+      }
       if (uriOrPath && uriOrPath.fsPath) {
         if (host._textDocuments.has(uriOrPath.toString())) return Promise.resolve(host._makeDocumentProxy(uriOrPath.toString()));
         return fs.promises
@@ -3304,11 +3343,6 @@ function createVscodeShim() {
     registerTaskProvider: (type, provider) => {
       return tasks.registerTaskProvider(type, provider);
     },
-    registerFileSystemProvider: (scheme, provider, options) => {
-      if (!host._fsProviders) host._fsProviders = new Map();
-      host._fsProviders.set(scheme, provider);
-      return { dispose() { host._fsProviders?.delete(scheme); } };
-    },
     isTrusted: true,
     onDidGrantWorkspaceTrust: noopEvent,
     registerRemoteAuthorityResolver: (authorityPrefix, resolver) => noopDisposable,
@@ -3342,7 +3376,17 @@ function createVscodeShim() {
     });
   }
 
+  const terminalOpen = new VscEventEmitter();
+  const terminalClose = new VscEventEmitter();
+  const terminalFocus = new VscEventEmitter();
+  let activeTerminal;
+  function focusTerminal(next) {
+    if (activeTerminal === next) return;
+    activeTerminal = next;
+    terminalFocus.fire(next);
+  }
   const window = {
+    get activeTerminal() { return activeTerminal; },
     showInformationMessage: (message, ...args) => showExtensionMessage('info', message, args),
     showWarningMessage: (message, ...args) => showExtensionMessage('warning', message, args),
     showErrorMessage: (message, ...args) => showExtensionMessage('error', message, args),
@@ -3624,12 +3668,17 @@ function createVscodeShim() {
           });
         },
         show(preserveFocus) {
+          if (!host._terminals.has(termId)) return;
+          focusTerminal(terminal);
           host.emit('event', { type: 'terminalShow', terminalId: termId, preserveFocus });
         },
         hide() {
           host.emit('event', { type: 'terminalHide', id: termId });
         },
         dispose() {
+          if (!host._terminals.delete(termId)) return;
+          if (activeTerminal === terminal) focusTerminal(undefined);
+          terminalClose.fire(terminal);
           host.emit('event', { type: 'terminalDispose', terminalId: termId });
           onDidCloseEmitter.fire(undefined);
           onDidCloseEmitter.dispose();
@@ -3637,15 +3686,16 @@ function createVscodeShim() {
       };
       if (!host._terminals) host._terminals = new Map();
       host._terminals.set(termId, terminal);
+      terminalOpen.fire(terminal);
       return terminal;
     },
     get terminals() {
       if (!host._terminals) return [];
       return [...host._terminals.values()];
     },
-    onDidOpenTerminal: noopEvent,
-    onDidCloseTerminal: noopEvent,
-    onDidChangeActiveTerminal: noopEvent,
+    onDidOpenTerminal: terminalOpen.event,
+    onDidCloseTerminal: terminalClose.event,
+    onDidChangeActiveTerminal: terminalFocus.event,
     onDidChangeTerminalState: noopEvent,
     registerTreeDataProvider: (viewId, provider) => {
       const registration = host._registerTreeProvider(viewId, provider);
@@ -4380,6 +4430,10 @@ function createVscodeShim() {
     const _sessions = new Map();
     const sessionsEmitter = new VscEventEmitter();
     return {
+      async getAccounts(providerId) {
+        const sessions = await _providers.get(providerId)?.getSessions(undefined) || [];
+        return [...new Map(sessions.map(({ account }) => [account.id, account])).values()];
+      },
       getSession: (providerId, scopes, options) => {
         const key = `${providerId}:${(scopes || []).join(',')}`;
         const existing = _sessions.get(key);
@@ -4624,7 +4678,6 @@ function createVscodeShim() {
       }
     },
     TaskScope: { Global: 1, Workspace: 2 },
-    TaskGroup: { Build: { id: 'build' }, Test: { id: 'test' }, Clean: { id: 'clean' }, Rebuild: { id: 'rebuild' } },
     TaskPanelKind: { Shared: 1, Dedicated: 2, New: 3 },
     TaskRevealKind: { Always: 1, Silent: 2, Never: 3 },
     DebugConfigurationProviderTriggerKind: { Initial: 1, Dynamic: 2 },
@@ -5134,41 +5187,10 @@ function createVscodeShim() {
     },
   };
 
-  const unknownApiCache = new Map();
-  function createUnknownApi(name) {
-    if (unknownApiCache.has(name)) return unknownApiCache.get(name);
-    const unknown = new Proxy(function () {}, {
-      get(target, prop) {
-        if (prop === 'prototype') return target.prototype;
-        if (prop === Symbol.toPrimitive) return () => name;
-        if (prop === 'toString') return () => name;
-        return createUnknownApi(`${name}.${String(prop)}`);
-      },
-      apply() {
-        return undefined;
-      },
-      construct() {
-        return {};
-      },
-    });
-    unknownApiCache.set(name, unknown);
-    return unknown;
-  }
-
-  return new Proxy(api, {
-    get(target, prop, receiver) {
-      if (Reflect.has(target, prop)) {
-        return Reflect.get(target, prop, receiver);
-      }
-      if (typeof prop === 'string') {
-        const fallback = createUnknownApi(`vscode.${prop}`);
-        target[prop] = fallback;
-        log(`shim fallback for vscode.${prop}`);
-        return fallback;
-      }
-      return undefined;
-    },
-  });
+  require('./vscode-compat.cjs').install(api, host);
+  // Missing capabilities must be observable. In particular a synthetic
+  // "then" stalls Promise resolution and "__esModule" changes Bun imports.
+  return api;
 }
 
 hostInstance = new ExtensionHost();

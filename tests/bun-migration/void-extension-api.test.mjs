@@ -164,3 +164,156 @@ test('deactivation awaits the module hook and disposes subscriptions once', asyn
     f.dispose();
   }
 });
+
+test('Bun exposes declared VS Code runtime symbols without relying on fallback proxies', async () => {
+  const ts = (await import('typescript')).default;
+  const file = 'src/vscode-dts/vscode.d.ts';
+  const source = ts.createSourceFile(file, await Bun.file(file).text(), ts.ScriptTarget.Latest);
+  const root = source.statements.find(s => s.name?.text === 'vscode');
+  const missing = [];
+  function inspect(body, target, prefix) {
+    for (const s of body.statements) {
+      const names = ts.isVariableStatement(s) ? s.declarationList.declarations.map(d => d.name.text)
+        : ts.isClassDeclaration(s) || ts.isEnumDeclaration(s) || ts.isModuleDeclaration(s) || ts.isFunctionDeclaration(s) ? [s.name.text] : [];
+      for (const key of names) {
+        if (!Object.hasOwn(target, key) || ((ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s)) && typeof target[key] !== 'function')) missing.push(prefix + key);
+        else if (ts.isModuleDeclaration(s)) inspect(s.body, target[key], key + '.');
+        else if (ts.isClassDeclaration(s) || ts.isEnumDeclaration(s)) {
+          for (const member of s.members) {
+            const name = member.name?.text;
+            if (!name) continue;
+            const isStatic = ts.isEnumDeclaration(s) || member.modifiers?.some(m => m.kind === ts.SyntaxKind.StaticKeyword);
+            if (!isStatic && !ts.isMethodDeclaration(member)) continue;
+            const owner = isStatic ? target[key] : target[key].prototype;
+            if (!(name in owner) || (ts.isMethodDeclaration(member) && typeof owner[name] !== 'function')) missing.push(key + '.' + name);
+          }
+        }
+      }
+    }
+  }
+  inspect(root.body, api, '');
+  assert.deepEqual([...new Set(missing)], []);
+});
+
+test('extension value types preserve ranges, payloads and kind hierarchy', () => {
+  const p = new api.Position(1, 2);
+  const edit = api.SnippetTextEdit.insert(p, new api.SnippetString('hello'));
+  assert.ok(edit.range.isEmpty);
+  assert.equal(edit.snippet.value, 'hello');
+  const kind = api.DocumentDropOrPasteEditKind.Text;
+  assert.ok(kind.contains(kind.append('html')));
+  assert.ok(!kind.contains(api.DocumentDropOrPasteEditKind.Empty.append('textual')));
+  assert.equal(api.QuickPickItemKind.Separator, -1);
+  const data = new Uint32Array([1,2]);
+  assert.equal(new api.SemanticTokensEdits([new api.SemanticTokensEdit(0,1,data)]).edits[0].data, data);
+});
+
+test('Bun workspace encoding round trips Unicode and authentication deduplicates accounts', async () => {
+  for (const encoding of ['utf8','utf8bom','utf16le','utf16be']) {
+    const bytes = await api.workspace.encode('测试🚀', {encoding});
+    assert.equal(await api.workspace.decode(bytes), '测试🚀');
+  }
+  const account = { id:'a', label:'A' };
+  const reg = api.authentication.registerAuthenticationProvider('fixture.accounts','Test',{
+    async getSessions() { return [{account,accessToken:'secret'}, {account}]; }
+  });
+  try { assert.deepEqual(await api.authentication.getAccounts('fixture.accounts'), [account]); }
+  finally { reg.dispose(); }
+});
+
+test('notebook serializer opens, edits and saves a file with lifecycle events', async () => {
+  const f = fixture('sidex-notebook-');
+  const uri = api.Uri.file(f.write('sample.demo','first'));
+  const events = [];
+  const w = api.workspace;
+  const regs = [
+    w.registerNotebookSerializer('demo', {
+      deserializeNotebook: bytes => new api.NotebookData([new api.NotebookCellData(2,new TextDecoder().decode(bytes),'python')]),
+      serializeNotebook: data => new TextEncoder().encode(data.cells.map(c=>c.value).join(','))
+    }),
+    w.onDidOpenNotebookDocument(()=>events.push('open')),
+    w.onDidChangeNotebookDocument(()=>events.push('change')),
+    w.onWillSaveNotebookDocument(()=>events.push('will')),
+    w.onDidSaveNotebookDocument(()=>events.push('saved'))
+  ];
+  try {
+    const doc = await w.openNotebookDocument(uri);
+    assert.equal(await w.openNotebookDocument(uri), doc);
+    assert.equal(doc.cellAt(0).document.getText(), 'first');
+    assert.equal((await api.window.showNotebookDocument(doc)).document, doc);
+    const edit = new api.WorkspaceEdit();
+    edit.set(uri,[api.NotebookEdit.insertCells(1,[new api.NotebookCellData(2,'second','python')])]);
+    assert.ok(await w.applyEdit(edit));
+    assert.ok(doc.isDirty);
+    assert.ok(await doc.save());
+    assert.equal(await Bun.file(uri.fsPath).text(),'first,second');
+    assert.deepEqual(events,['open','change','will','saved']);
+  } finally { regs.forEach(r=>r.dispose()); f.dispose(); }
+});
+
+test('terminal focus, stack changes and save responses are observable', async () => {
+  const terminal = api.window.createTerminal('demo');
+  terminal.show();
+  assert.equal(api.window.activeTerminal, terminal);
+  terminal.dispose();
+  assert.ok(!api.window.terminals.includes(terminal));
+  const frames = [];
+  const reg = api.debug.onDidChangeActiveStackItem(item => frames.push(item));
+  await host.handleMessage({id:101,type:'debugFocus',params:{session:{id:'s'},threadId:2,frameId:0}});
+  assert.ok(frames[0] instanceof api.DebugStackFrame);
+  reg.dispose();
+  const uri = api.Uri.file('/test.txt');
+  host.once('event', e => host.handleMessage({id:102,type:'messageResponse',params:{requestId:e.requestId,value:{uri:uri.toString()}}}));
+  assert.equal((await api.workspace.save(uri)).toString(),uri.toString());
+});
+
+test('registered virtual files stay in the owning provider', async () => {
+  const w = api.workspace;
+  const uri = api.Uri.parse('demo-fs:/sidex-test-nonexistent-dir/file.txt');
+  let data;
+  const reg = w.registerFileSystemProvider(uri.scheme,{
+    writeFile(resource, bytes, options) { assert.equal(resource,uri); assert.ok(options.create && options.overwrite); data = bytes; },
+    readFile() { return data; }
+  });
+  try {
+    await w.fs.writeFile(uri,await w.encode('virtual'));
+    assert.equal(await w.decode(await w.fs.readFile(uri)),'virtual');
+    assert.equal((await w.openTextDocument(uri)).getText(),'virtual');
+  } finally { reg.dispose(); }
+  assert.equal(w.fs.isWritableFileSystem(uri.scheme),undefined);
+  await assert.rejects(w.fs.readFile(uri), {code:'Unavailable'});
+});
+
+test('snippet nesting, escaping and per-resource edits', () => {
+  const snippet = new api.SnippetString().appendText('$').appendPlaceholder(s => s.appendChoice(['a,b','c'])).appendVariable('NAME',s=>s.appendTabstop()).appendTabstop(0);
+  assert.equal(snippet.value, '\\$${1:${2|a\\,b,c|}}${NAME:$3}$0');
+  const edit = new api.WorkspaceEdit();
+  const uri = api.Uri.file('/src/file.ts');
+  edit.insert(uri,new api.Position(0,0),'one');
+  edit.insert(uri,new api.Position(0,1),'two');
+  assert.equal(edit.size,1);
+  assert.deepEqual(edit.get(uri).map(e=>e.newText),['one','two']);
+});
+
+test('notebook validation rejects a bad batch without changing cells and disposal closes documents', async () => {
+  const w = api.workspace;
+  const reg = w.registerNotebookSerializer('scratch', {});
+  const doc = await w.openNotebookDocument('scratch', new api.NotebookData([new api.NotebookCellData(2,'one','javascript')]));
+  await api.window.showNotebookDocument(doc);
+  const edit = new api.WorkspaceEdit();
+  edit.set(doc.uri,[api.NotebookEdit.deleteCells(new api.NotebookRange(0,1)),api.NotebookEdit.updateCellMetadata(9,{})]);
+  assert.equal(await w.applyEdit(edit),false);
+  assert.equal(doc.cellCount,1);
+  assert.equal(doc.version,1);
+  reg.dispose();
+  assert.ok(doc.isClosed);
+  assert.ok(!w.notebookDocuments.includes(doc));
+  assert.ok(!api.window.visibleNotebookEditors.some(e=>e.document===doc));
+});
+
+test('Bun interop does not mistake the VS Code API for an ES module or thenable', async () => {
+  assert.equal(api.__esModule, undefined);
+  assert.equal(api.then, undefined);
+  assert.equal(await Promise.resolve(api), api);
+  assert.equal(api.nonexistentExtensionFeature, undefined);
+});

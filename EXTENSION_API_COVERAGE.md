@@ -4,7 +4,28 @@
 > Extension host: `src-tauri/extension-host/host.cjs`
 > Rust API handler: `crates/sidex-extension-api/src/api.rs`
 
-## Summary
+## Bun compatibility checks
+
+Run `bun run test:bun` from the repository root. The declaration test reads
+`src/vscode-dts/vscode.d.ts` and checks namespace members, class methods,
+static members and enum keys against the loaded host. A passing surface test
+does not verify signatures, instance properties, proposed APIs or UI behavior.
+
+The behavioral tests cover command activation, CommonJS and ESM imports,
+snippet construction, Unicode encoding, authentication account discovery,
+virtual file access, terminal lifecycle, debug focus, save responses, and
+notebook serialization and edits. The workbench handles text saves through
+its text file service. Virtual file providers are scoped to the Bun host.
+Cross-provider moves and copies are unsupported.
+
+For manual smoke tests, load the Microsoft vscode-extension-samples examples
+(checked at `ea85cf9019d7d777b666445e6988a712096e0cd9`) with the host.
+Execute `extension.helloWorld`, write and read a `memfs:/hello.txt` resource,
+activate the code actions sample, and execute
+`notebook-serializer-sample.createJsonNotebook`. Check the initial JSON cell
+in the host. Desktop rendering and kernel execution require separate checks.
+
+## Historical estimates (2026-05-07)
 
 | Category | Implemented | Partial | Stubs | Total | Coverage |
 |----------|------------|---------|-------|-------|----------|
@@ -31,13 +52,13 @@
 ### File Events
 - `onDidCreateFiles`, `onDidDeleteFiles`, `onDidRenameFiles` — all `noopEvent`
 - `onWillSaveTextDocument` — `noopEvent`
-- `onDidChangeWorkspaceFolders` — `noopEvent`
+- Workspace folder changes are delivered when the host receives a folder delta.
 
 ### Terminal Events
-- `onDidOpenTerminal`, `onDidCloseTerminal`, `onDidChangeActiveTerminal` — all `noopEvent`
+- Host-created terminals emit open, show/focus and dispose events. UI-originated changes still need synchronization.
 
 ### Notebook APIs
-- All notebook document events are `noopEvent`
+- Host documents support open, change, save and close events. The editor state is local to the host. Desktop rendering, mixed text/notebook edits and untitled notebook saves remain incomplete.
 - Notebook controller execution is a stub
 
 ### Language Model & Chat
@@ -52,6 +73,5 @@
 ## Recommended Next Steps
 
 1. **File events** — Connect the Rust file watcher to the extension host events
-2. **Terminal events** — Wire terminal lifecycle to `onDidOpenTerminal`/`onDidCloseTerminal`
-3. **Workspace folder events** — Trigger on workspace changes
-4. **Notebook basics** — Implement notebook document events
+2. **Terminal events** — Synchronize focus and exit events from the desktop terminal.
+3. **Notebook editors** — Bind host state to workbench editors and kernel execution.

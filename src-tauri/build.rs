@@ -40,6 +40,7 @@ fn main() {
         "host.cjs",
         "extension-entry.cjs",
         "bun-vscode-shim.cjs",
+        "vscode-compat.cjs",
         "supervisor-watch.cjs",
         "module-source.cjs",
     ];

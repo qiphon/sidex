@@ -247,6 +247,17 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		if ((globalThis as any).__SIDEX_TAURI__ !== true) {
 			return;
 		}
+		const viewModel = this.debugService.getViewModel();
+		const sendFocus = () => {
+			const thread = viewModel.focusedThread;
+			const session = thread?.session;
+			this._send({ id: this._nextId(), type: 'debugFocus', params: {
+				session: session && { id: session.getId(), name: session.name, type: session.configuration.type },
+				threadId: thread?.threadId, frameId: viewModel.focusedStackFrame?.frameId
+			} });
+		};
+		this._register(viewModel.onDidFocusThread(sendFocus));
+		this._register(viewModel.onDidFocusStackFrame(sendFocus));
 		this._register(CommandsRegistry.registerCommand('_sidex.extHost.restart', () =>
 			this.progressService.withProgress({
 				location: ProgressLocation.Window,
@@ -1328,6 +1339,15 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			case 'showOpenDialog':
 				this._onShowOpenDialog(msg.id, msg.options);
 				break;
+			case 'saveResource': {
+				const resource = URI.parse(msg.uri);
+				const save = msg.saveAs ? this.textFileService.saveAs(resource) : this.textFileService.save(resource);
+				save.then(
+					uri => this._send({ id: this._nextId(), type: 'messageResponse', params: { requestId: msg.requestId, value: { uri: uri?.toString() } } }),
+					error => this._send({ id: this._nextId(), type: 'messageResponse', params: { requestId: msg.requestId, value: { error: String(error) } } })
+				);
+				break;
+			}
 			case 'showSaveDialog':
 				this._onShowSaveDialog(msg.id, msg.options);
 				break;
