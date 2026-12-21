@@ -7,6 +7,14 @@ use std::time::{Duration, Instant};
 
 const URI: &str = "file:///p0-benchmark.ts";
 
+#[test]
+fn p0_oxc_reports_parser_and_semantic_errors_at_their_source_lines() {
+    for source in ["// 😀\nconst x = ;", "// 😀\nbreak;"] {
+        let (errors, _) = syntax::analyze(source, "typescript", URI);
+        assert!(errors.iter().any(|error| error.range.start.line == 1), "{source}");
+    }
+}
+
 fn declarations(n: usize) -> String {
     (0..n)
         .map(|i| format!("export const value{i}: number = {i};\n"))

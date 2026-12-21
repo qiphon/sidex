@@ -76,7 +76,7 @@ SIDEX_TEST_PACKAGED_RUNTIME=1 cargo test -p sidex-lsp --test packaged_tsserver -
   diagnostics and additional provider types. Unsupported protocol operations
   are not disguised as successful edits.
 - `extensions-rust/typescript-language-extension/src/syntax.rs`: version-pinned
-  Oxc parser and semantic analysis (0.100.0), local outline and syntax diagnostics,
+  Oxc parser and semantic analysis (0.163.0), local outline and syntax diagnostics,
   UTF-8 byte span to UTF-16 editor position conversion. Arena memory is used
   only within an analysis invocation.
 - Rust platform and Workbench: native provider routing, document synchronization

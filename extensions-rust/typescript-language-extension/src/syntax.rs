@@ -51,15 +51,14 @@ fn byte_position(text: &str, offset: usize) -> Position { Positions::new(text).a
 fn diagnostic(positions: &Positions, error: &OxcDiagnostic) -> Diagnostic {
     let (start, end) = error
         .labels
-        .as_ref()
-        .and_then(|labels| labels.first())
+        .first()
         .map_or((0, 0), |label| {
             (label.offset(), label.offset().saturating_add(label.len()))
         });
     Diagnostic {
         range: Range {
-            start: positions.at(start),
-            end: positions.at(end),
+            start: positions.at(start as usize),
+            end: positions.at(end as usize),
         },
         message: error.message.to_string(),
         severity: DiagnosticSeverity::Error,
@@ -77,17 +76,17 @@ pub(super) fn analyze(
     let positions = Positions::new(text);
     let parsed = Parser::new(&allocator, text, source_type(language, uri)).parse();
     let mut diagnostics: Vec<_> = parsed
-        .errors
+        .diagnostics
         .iter()
         .map(|error| diagnostic(&positions, error))
         .collect();
-    if parsed.panicked {
+    if parsed.fatal_error {
         return (diagnostics, Vec::new());
     }
     let analysis = SemanticBuilder::new()
         .with_check_syntax_error(true)
         .build(&parsed.program);
-    diagnostics.extend(analysis.errors.iter().map(|error| diagnostic(&positions, error)));
+    diagnostics.extend(analysis.diagnostics.iter().map(|error| diagnostic(&positions, error)));
     let scopes = analysis.semantic.scoping();
     let symbols = scopes
         .symbol_ids()
