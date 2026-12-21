@@ -8,7 +8,13 @@ import { verifyReleaseWasm } from '../../scripts/verify-release-wasm.mjs';
 
 const source = file => readFileSync(new URL('../../' + file, import.meta.url), 'utf8');
 
-test('release verification rejects a component importing newer WASI than the native linker', () => {
+test('desktop runtime locks the Wasmtime pair tested with WASI 0.2.9', () => {
+  const lock = source('Cargo.lock');
+  const versions = [...lock.matchAll(/^name = "wasmtime(?:-wasi)?"\nversion = "([^"]+)"/gm)];
+  assert.deepEqual(versions.map(match => match[1]), ['48.0.12', '48.0.12']);
+});
+
+test('release verification accepts Rust 1.98 WASI imports and rejects versions beyond the tested baseline', () => {
   const root = mkdtempSync(join(tmpdir(), 'sidex-wasi-regression-'));
   try {
     const dir = join(root, 'extensions-rust', 'target', 'wasm32-wasip2', 'release');
@@ -18,8 +24,10 @@ test('release verification rejects a component importing newer WASI than the nat
       writeFileSync(join(dir, `${language}_language_extension.wasm`), Buffer.concat([magic, Buffer.from('wasi:cli/exit@0.2.6')]));
     }
     assert.equal(verifyReleaseWasm(root).length, 5);
+    writeFileSync(join(dir, 'typescript_language_extension.wasm'), Buffer.concat([magic, Buffer.from('wasi:io/poll@0.2.9')]));
+    assert.equal(verifyReleaseWasm(root).length, 5);
     writeFileSync(join(dir, 'cpp_language_extension.wasm'), Buffer.concat([magic, Buffer.from('wasi:cli/exit@0.2.12')]));
-    assert.throws(() => verifyReleaseWasm(root), /cpp.*WASI.*0\.2\.12.*0\.2\.6/i);
+    assert.throws(() => verifyReleaseWasm(root), /cpp.*WASI.*0\.2\.12.*0\.2\.9/i);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

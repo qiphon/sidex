@@ -3,8 +3,8 @@ import { join, resolve } from 'node:path';
 
 const languages = ['typescript', 'rust', 'go', 'python', 'cpp'];
 const componentMagic = Buffer.from([0, 97, 115, 109, 13, 0, 1, 0]);
-/** Wasmtime 43 exposes WASI Preview 2.0.6; newer guest imports cannot be linked. */
-const maxWasiPatch = 6;
+/** Rust 1.98 guests are tested through WASI 0.2.9 on Wasmtime 48.0.12. */
+const maxWasiPatch = 9;
 
 export function verifyReleaseWasm(root = resolve(import.meta.dir, '..')) {
   const release = join(root, 'extensions-rust', 'target', 'wasm32-wasip2', 'release');
@@ -17,7 +17,7 @@ export function verifyReleaseWasm(root = resolve(import.meta.dir, '..')) {
       }
       for (const match of binary.toString('latin1').matchAll(/wasi:[a-z0-9-]+\/[a-z0-9-]+@0\.2\.(\d+)/g)) {
         if (Number(match[1]) > maxWasiPatch) {
-          throw new Error(`WASI import ${match[0]} exceeds host WASI 0.2.${maxWasiPatch}`);
+          throw new Error(`WASI import ${match[0]} exceeds tested host WASI 0.2.${maxWasiPatch}`);
         }
       }
       return file;

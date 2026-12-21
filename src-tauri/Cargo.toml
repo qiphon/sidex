@@ -6,7 +6,7 @@ authors = ["Siden Technologies Inc"]
 license = "MIT"
 repository = "https://github.com/sidenai/sidex"
 edition = "2021"
-rust-version = "1.91.0"
+rust-version = "1.95.0"
 
 [[bin]]
 name = "SideX"
@@ -96,13 +96,13 @@ open = "5"
 url = "2"
 
 # WASM runtime
-wasmtime = { version = "43", default-features = false, features = [
+wasmtime = { version = "48.0.12", default-features = false, features = [
   "runtime",
   "component-model",
   "cranelift",
   "async",
 ] }
-wasmtime-wasi = "43"
+wasmtime-wasi = { version = "48.0.12", default-features = false, features = ["p2"] }
 
 # Config
 toml = "0.8"
