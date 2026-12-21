@@ -273,22 +273,36 @@ pub fn user_data_dir() -> PathBuf {
     sidex_extensions::paths::user_data_dir()
 }
 
-pub fn resolve_server_script(app: &AppHandle) -> PathBuf {
-    let resource_path = app
-        .path()
-        .resolve(
-            "extension-host/server.cjs",
-            tauri::path::BaseDirectory::Resource,
-        )
-        .ok();
-
-    if let Some(ref p) = resource_path {
-        if p.exists() {
-            return p.clone();
+pub fn resolve_server_script(app: &AppHandle) -> Result<PathBuf, String> {
+    const SCRIPT: &str = "extension-host/server.cjs";
+    let resource = app.path().resource_dir().map(|dir| dir.join(SCRIPT));
+    if let Ok(path) = &resource {
+        if path.is_file() {
+            return Ok(path.clone());
         }
     }
 
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("extension-host/server.cjs")
+    #[cfg(target_os = "macos")]
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(contents) = exe.parent().and_then(Path::parent) {
+            if contents.ends_with("Contents") {
+                let script = contents.join("Resources").join(SCRIPT);
+                if script.is_file() {
+                    return Ok(script);
+                }
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(SCRIPT);
+        if dev.is_file() {
+            return Ok(dev);
+        }
+    }
+
+    resource.map_err(|err| format!("cannot resolve extension host resources: {err}"))
 }
 
 pub fn resolve_builtin_extensions_dir(app: &AppHandle) -> PathBuf {
@@ -879,7 +893,7 @@ pub async fn extension_platform_bootstrap(
         "typescriptComponentLoaded": typescript_loaded,
         "typescriptDefinitionFallback": tsserver_ready && backend != "tsrs",
         "paths": {
-            "serverScript": dunce::simplified(&resolve_server_script(&app)).to_string_lossy(),
+            "serverScript": resolve_server_script(&app).ok().map(|path| dunce::simplified(&path).to_string_lossy().into_owned()),
             "builtinExtensionsDir": dunce::simplified(&resolve_builtin_extensions_dir(&app)).to_string_lossy(),
             "userExtensionsDir": dunce::simplified(&user_extensions_dir()).to_string_lossy(),
             "globalStorageDir": dunce::simplified(&global_storage_dir()).to_string_lossy(),

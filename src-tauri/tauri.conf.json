@@ -58,7 +58,12 @@
     "shortDescription": "A fast, open-source code editor.",
     "longDescription": "SideX is a fast, lightweight, open-source code editor built for developers.",
     "resources": [
-      "extension-host/*",
+      "extension-host/bun-vscode-shim.cjs",
+      "extension-host/extension-entry.cjs",
+      "extension-host/host.cjs",
+      "extension-host/module-source.cjs",
+      "extension-host/server.cjs",
+      "extension-host/supervisor-watch.cjs",
       "extension-host/node-polyfills/*",
       "extension-host/css-language-server/*",
       "extension-host/typescript/**/*",

@@ -54,3 +54,16 @@ test(`desktop packaging stages a self-contained TS component and both ${platform
   }
 });
 }
+
+test('desktop bundles keep all host scripts together and release lookup avoids build paths', () => {
+  const { bundle } = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8'));
+  const scripts = fs.readdirSync('src-tauri/extension-host').filter(name => name.endsWith('.cjs'));
+  assert.ok(scripts.includes('server.cjs'));
+  for (const name of scripts) {
+    assert.ok(bundle.resources.includes('extension-host/' + name), name);
+  }
+  const source = fs.readFileSync('src-tauri/src/commands/extension_platform.rs', 'utf8');
+  const resolver = source.slice(source.indexOf('pub fn resolve_server_script'), source.indexOf('pub fn resolve_builtin_extensions_dir'));
+  assert.match(resolver, /#\[cfg\(debug_assertions\)\]\s*\{[^}]*CARGO_MANIFEST_DIR/);
+  assert.match(resolver, /Resources/);
+});

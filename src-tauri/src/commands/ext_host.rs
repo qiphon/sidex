@@ -216,9 +216,9 @@ fn spawn_host_process(
     search_paths: &[String],
 ) -> Result<StartedSession, String> {
     let started = Instant::now();
-    let server_js = normalize_for_node(resolve_server_script(app));
+    let server_js = normalize_for_node(resolve_server_script(app)?);
 
-    if !server_js.exists() {
+    if !server_js.is_file() {
         log::warn!(target: "sidex_navigation", "[ExtPlatform] JS host script missing");
         return Err(format!(
             "extension host script not found at {}",
