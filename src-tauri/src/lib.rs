@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use urlencoding;
 #[cfg(target_os = "macos")]
-use tauri::menu::{Menu, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::menu::{AboutMetadata, Menu, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::Manager;
 use tauri_plugin_deep_link::DeepLinkExt;
 
@@ -342,7 +342,16 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .build()?;
 
     let sidex_menu = SubmenuBuilder::with_id(app, "sidex_menu", "SideX")
-        .item(&PredefinedMenuItem::about(app, Some("About SideX"), None)?)
+        .item(&PredefinedMenuItem::about(
+            app,
+            Some("About SideX"),
+            Some(AboutMetadata {
+                name: Some("SideX".into()),
+                version: Some(app.package_info().version.to_string()),
+                icon: app.default_window_icon().cloned(),
+                ..Default::default()
+            }),
+        )?)
         .separator()
         .item(
             &MenuItemBuilder::with_id("settings", "Settings...")

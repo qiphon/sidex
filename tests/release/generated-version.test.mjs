@@ -73,3 +73,11 @@ test('release collection requires nonempty signature sidecars for NSIS and AppIm
     }
   } finally { fs.rmSync(root, {recursive:true,force:true}); }
 });
+
+test('macOS About SideX uses the running package version including preview suffixes', () => {
+  const source = readFileSync('src-tauri/src/lib.rs', 'utf8');
+  const menu = source.slice(source.indexOf('let sidex_menu ='), source.indexOf('let menu = Menu::with_items'));
+  expect(menu).toMatch(/PredefinedMenuItem::about\(\s*app,\s*Some\("About SideX"\),\s*Some\(AboutMetadata \{/);
+  expect(menu).toContain('version: Some(app.package_info().version.to_string())');
+  expect(menu).toContain('icon: app.default_window_icon().cloned()');
+});
