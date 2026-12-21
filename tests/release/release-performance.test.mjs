@@ -10,6 +10,13 @@ const prepare = workflow.jobs['prepare-wasm'];
 const steps = build.steps;
 const languages = ['typescript', 'rust', 'go', 'python', 'cpp'];
 
+test('WASM toolchain satisfies the Oxc compiler baseline', () => {
+  const channel = read('extensions-rust/rust-toolchain.toml').match(/channel\s*=\s*"(\d+)\.(\d+)\.(\d+)"/);
+  expect(channel).not.toBeNull();
+  const [, major, minor] = channel.map(Number);
+  expect(major * 1000 + minor).toBeGreaterThanOrEqual(1098);
+});
+
 test('native compilation caches are isolated by matrix target and enabled before Tauri', () => {
   const cache = steps.find(s => s.uses?.toLowerCase().startsWith('swatinem/rust-cache@'));
   expect(cache).toBeDefined();
