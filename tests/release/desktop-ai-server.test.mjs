@@ -69,3 +69,28 @@ test('filtering tools by mode preserves the original assistant tool calls for th
   assert.match(filter, /sess\.AddMessage\(assistantMsg\)/);
   assert.doesNotMatch(filter, /allowedToolCalls := pendingToolCalls\[:0\]/, 'filtering must not overwrite the stored call IDs');
 });
+
+test('release restores only the matching server and still asks Go to validate every build', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sidex-ai-cache-'));
+  try {
+    const cacheDir = path.join(root, 'cache');
+    const inputs = [];
+    function stage(value) {
+      stageAiServer({ root, platform: 'darwin', arch: 'arm64', cacheDir, build(args, {env}) {
+        const out = args[args.indexOf('-o') + 1];
+        inputs.push(fs.existsSync(out) ? fs.readFileSync(out, 'utf8') : null);
+        assert.ok(args.includes('-buildvcs=false'));
+        if (!value) throw Error('compile failed');
+        fs.writeFileSync(out, value + env.GOARCH);
+      }});
+    }
+    stage('first-');
+    fs.rmSync(path.join(root, 'src-tauri'), {recursive:true});
+    stage('second-');
+    assert.deepEqual(inputs, [null, null, 'first-amd64', 'first-arm64']);
+    assert.throws(() => stage(null), /compile failed/);
+    const dir = path.join(root, 'src-tauri/ai-server/darwin-x64');
+    assert.equal(fs.readFileSync(path.join(dir, 'sidex-server'), 'utf8'), 'second-amd64');
+    assert.equal(fs.existsSync(path.join(dir, 'sidex-server.building')), false);
+  } finally { fs.rmSync(root, {recursive:true, force:true}); }
+});

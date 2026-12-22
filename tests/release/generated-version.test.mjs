@@ -43,6 +43,9 @@ test('preview stamp keeps MSI numeric and all app metadata identical', async () 
       {cwd:root,env:{GITHUB_REF_TYPE:'branch',GITHUB_REF_NAME:'fix-vue',GITHUB_RUN_NUMBER:'236',GITHUB_OUTPUT:'out'}});
     expect(result.exitCode).toBe(0);
     for (const file of files) expect(readFileSync(root + '/' + file,'utf8')).toContain('0.1.5-preview.236');
+    const manifest = Bun.TOML.parse(readFileSync(root + '/src-tauri/Cargo.toml', 'utf8'));
+    expect(manifest.lib['crate-type']).toEqual(['rlib']);
+    expect(manifest.bin.find(bin => bin.name === 'SideX')?.path).toBe('src/main.rs');
     const config = JSON.parse(readFileSync(root + '/src-tauri/tauri.release.conf.json','utf8'));
     expect(config.bundle.windows.wix.version).toBe('0.1.5.236');
     expect(readFileSync(root + '/out','utf8')).toContain('tag=v0.1.5-preview.236');

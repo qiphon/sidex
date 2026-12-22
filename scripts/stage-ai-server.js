@@ -8,7 +8,7 @@ import { resolveGoToolchain } from './go-toolchain.js';
 
 // SQLite and Tree-sitter require CGO. macOS clang supports both targets;
 // Windows ARM64 packages use the x64 sidecar on Windows' x64 emulation.
-export function stageAiServer({root = process.cwd(), platform = process.platform, arch = process.arch, goBinary = 'go',
+export function stageAiServer({root = process.cwd(), platform = process.platform, arch = process.arch, goBinary = 'go', cacheDir,
   build = (args, options) => execFileSync(goBinary, args, {...options, stdio: 'inherit'})} = {}) {
   const goos = {darwin:'darwin',win32:'windows',linux:'linux'}[platform];
   if (!goos || !['x64','arm64'].includes(arch)) throw new Error(`Unsupported AI server platform: ${platform}-${arch}`);
@@ -29,10 +29,21 @@ export function stageAiServer({root = process.cwd(), platform = process.platform
       env.CGO_LDFLAGS = `${env.CGO_LDFLAGS || ''} -arch ${clangArch}`.trim();
     }
     try {
-      build(['build','-tags','fts5','-trimpath','-o',pending,'./cmd/server'],{cwd:path.join(root,'sidexai','sidex-server'),env});
+      // Give Go the previous link output. Go checks the build ID against the
+      // current sources, flags and toolchain even on a partial Actions cache hit.
+      const cached = cacheDir && path.join(cacheDir, 'sidex-bin', platform + '-' + goarch, path.basename(binary));
+      if (cached && fs.existsSync(cached)) fs.copyFileSync(cached, pending);
+      const args = ['build', '-tags', 'fts5', '-trimpath'];
+      // An unrelated frontend commit should not change the sidecar's build ID.
+      if (cached) args.push('-buildvcs=false');
+      build([...args, '-o', pending, './cmd/server'], {cwd:path.join(root,'sidexai','sidex-server'), env});
       if (!fs.existsSync(pending) || !fs.statSync(pending).isFile() || !fs.statSync(pending).size) throw new Error(`AI server binary not produced: ${platform}-${goarch}`);
       if (platform !== 'win32') fs.chmodSync(pending,0o755);
       fs.renameSync(pending,binary);
+      if (cached) {
+        fs.mkdirSync(path.dirname(cached), {recursive:true});
+        fs.copyFileSync(binary, cached);
+      }
       console.log(`AI server staged: ${platform}-${goarch}`);
     } finally {
       if (fs.existsSync(pending)) fs.unlinkSync(pending);
@@ -80,7 +91,8 @@ async function smokeNativeServer(root = process.cwd()) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const sdk = resolveGoToolchain();
   try {
-    stageAiServer({goBinary:sdk.binary});
+    const cacheDir = process.env.GITHUB_ACTIONS === 'true' ? process.env.GOCACHE : undefined;
+    stageAiServer({goBinary:sdk.binary, cacheDir});
     await smokeNativeServer();
   } finally { sdk.dispose(); }
 }

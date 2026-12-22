@@ -21,7 +21,13 @@ if (import.meta.main) {
       path.endsWith('.lock') ? /(name = "sidex"\r?\nversion = ")([^"]+)/ : /^(version = ")([^"]+)/m;
     const input = readFileSync(path, 'utf8');
     if (input.match(pattern)?.[2] !== base) throw Error('Version mismatch: ' + path);
-    writeFileSync(path, input.replace(pattern, (_, prefix) => prefix + version));
+    let stamped = input.replace(pattern, (_, prefix) => prefix + version);
+    // Only the desktop executable is shipped here. Avoid linking extra mobile
+    // libraries for each desktop target while preserving the source manifest.
+    if (path === 'src-tauri/Cargo.toml') {
+      stamped = stamped.replace(/^crate-type = \["staticlib", "cdylib", "rlib"\]/m, 'crate-type = ["rlib"]');
+    }
+    writeFileSync(path, stamped);
   }
   // WiX cannot derive its four numeric fields from a preview.N suffix.
   if (version.includes('-')) {
