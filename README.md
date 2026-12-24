@@ -70,7 +70,10 @@ bun run tauri build
 
 桌面构建会暂存 Go 服务并检查其健康状态，打包 Bun、TypeScript 服务和 WASM 扩展。需要 CGO 编译器。脚本优先使用兼容的本地 Go SDK，缺少时会下载并校验固定版本。指定已有 SDK 可设置 `SIDEX_GO_BINARY`。本机默认目标的安装包位于 `target/release/bundle/`。指定目标架构时位于 `target/<target>/release/bundle/`。
 
-GitHub Actions 并行准备共享前端产物和 WASM 扩展。六个平台作业使用同一提交的前端编译结果，分别准备平台资源、构建原生程序、制作安装包。每个平台先校验并归档自己的安装包，再发布到 Release。[发布工作流](.github/workflows/release.yml)
+[发布工作流](.github/workflows/release.yml) 并行准备同一提交的前端和 WASM 产物。Windows 和 Linux 在各自平台构建。macOS 按触发方式选择构建环境。
+
+- 分支推送或手动选择分支时，Ubuntu 使用 LLVM 19 和 macOS SDK 15.5 交叉编译 ARM64、Intel 的主程序和 Go 服务。两个架构的产物复用于 Universal 包。工作流解开三种 DMG 校验架构，并对比 Universal 安装包和更新包中的主程序。
+- 推送 `v*` 标签时，在 macOS 上运行原生测试，由 Tauri 打包。分支预览版使用 ad-hoc 签名，未经 Apple 公证。两种构建都保留 Universal 更新包的 Tauri 签名和校验。
 
 | 要验证的改动 | 从仓库根目录执行 |
 | --- | --- |

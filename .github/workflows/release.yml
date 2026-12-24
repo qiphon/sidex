@@ -7,6 +7,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      intel_arm_dmg:
+        type: boolean
+        default: false
+        description: Also verify the ARM DMG on an Intel Mac (tags only)
 
 # Only branch pushes supersede older runs of this workflow on the same branch.
 # Manual releases and tag releases each get their own independent group.
@@ -136,37 +141,44 @@ jobs:
           retention-days: 1
 
   build:
+    if: github.ref_type == 'tag'
     needs: prepare-wasm
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          - &macos-arm64
+            platform: macos-latest
             target: aarch64-apple-darwin
             rust_targets: aarch64-apple-darwin
             artifact_name: macos-arm64
 
-          - platform: macos-15-intel
+          - &macos-x64
+            platform: macos-15-intel
             target: x86_64-apple-darwin
             rust_targets: x86_64-apple-darwin
             artifact_name: macos-x64
 
-          - platform: macos-latest
+          - &macos-universal
+            platform: macos-latest
             target: universal-apple-darwin
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             artifact_name: macos-universal
 
-          - platform: windows-latest
+          - &windows-x64
+            platform: windows-latest
             target: x86_64-pc-windows-msvc
             rust_targets: x86_64-pc-windows-msvc
             artifact_name: windows-x64
 
-          - platform: windows-latest
+          - &windows-arm64
+            platform: windows-latest
             target: aarch64-pc-windows-msvc
             rust_targets: aarch64-pc-windows-msvc
             artifact_name: windows-arm64
 
-          - platform: ubuntu-22.04
+          - &linux-x64
+            platform: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             rust_targets: x86_64-unknown-linux-gnu
             artifact_name: linux-x64
@@ -178,12 +190,14 @@ jobs:
       BUN_INSTALL_CACHE_DIR: ${{ github.workspace }}/.cache/bun
 
     steps: &native-build-steps
-      - uses: actions/checkout@v4
+      - &source
+        uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
 
-      - name: Verify release checkout
+      - &verify-source
+        name: Verify release checkout
         shell: bash
         run: |
           set -euo pipefail
@@ -195,11 +209,8 @@ jobs:
             exit 1
           fi
 
-      - name: test key
-        if: github.job != 'intel-arm-dmg'
-        run: echo ${{secrets.TEST_KEY}}
-
-      - name: Setup Bun
+      - &bun
+        name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
@@ -231,19 +242,22 @@ jobs:
           restore-keys: |
             release-go-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
 
-      - name: Restore built-in extension catalog
+      - &extensions-cache
+        name: Restore built-in extension catalog
         uses: actions/cache@v4
         with:
           path: extensions
           key: release-extensions-${{ runner.os }}-${{ hashFiles('scripts/setup-extensions.mjs', 'scripts/generate-extension-meta.js', 'resources/builtin-extensions/**') }}
 
-      - name: Download shared WASM extensions
+      - &wasm
+        name: Download shared WASM extensions
         uses: actions/download-artifact@v4
         with:
           name: release-wasm-${{ github.sha }}
           path: extensions-rust/target/wasm32-wasip2/release
 
-      - name: Verify WASM extensions
+      - &verify-wasm
+        name: Verify WASM extensions
         run: bun scripts/verify-release-wasm.mjs
 
       - name: Install Linux system dependencies
@@ -269,10 +283,12 @@ jobs:
             libxcb-xfixes0-dev \
             libxkbcommon-dev
 
-      - name: Install frontend dependencies
+      - &install-bun-deps
+        name: Install frontend dependencies
         run: bun install --frozen-lockfile
 
-      - name: Stamp application version
+      - &version
+        name: Stamp application version
         id: version
         run: bun scripts/release-version.mjs
 
@@ -299,7 +315,8 @@ jobs:
           brew install create-dmg
           sudo ln -sf "$(which create-dmg)" /usr/local/bin/create-dmg
 
-      - name: Setup built-in extensions
+      - &extensions
+        name: Setup built-in extensions
         shell: bash
         run: bash scripts/setup-extensions.sh
 
@@ -350,13 +367,15 @@ jobs:
       #     KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
       #   run: security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
 
-      - name: Download compiled frontend
+      - &frontend
+        name: Download compiled frontend
         uses: actions/download-artifact@v4
         with:
           name: release-frontend-${{ github.sha }}
           path: shared-frontend
 
-      - name: Restore frontend and verify platform resources
+      - &restore-frontend
+        name: Restore frontend and verify platform resources
         shell: bash
         run: |
           set -euo pipefail
@@ -373,10 +392,12 @@ jobs:
       - name: Stage and test platform runtimes
         run: bun scripts/stage-typescript-runtime.js
 
-      - name: Compile public key helper
+      - &build-key
+        name: Compile public key helper
         run: cargo build --locked --release --manifest-path scripts/release-key/Cargo.toml --target-dir target/release-key
 
-      - name: Embed updater public key
+      - &embed-key
+        name: Embed updater public key
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -397,8 +418,9 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: bun run tauri bundle --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
 
-      - name: Collect macOS artifacts
-        if: runner.os == 'macOS'
+      - &collect-macos
+        name: Collect macOS artifacts
+        if: runner.os == 'macOS' || github.job == 'macos-package'
         shell: bash
         env:
           SIDEX_RELEASE_TARGET: ${{ matrix.target }}
@@ -444,7 +466,8 @@ jobs:
         if: runner.os != 'macOS'
         run: bun scripts/collect-installers.mjs ${{ matrix.target }}
 
-      - name: Archive platform installers
+      - &archive
+        name: Archive platform installers
         uses: actions/upload-artifact@v4
         with:
           name: sidex-${{ matrix.artifact_name }}-${{ github.sha }}-${{ github.run_attempt }}
@@ -452,9 +475,10 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      - name: 🚀 Create GitHub Release
+      - &publish
+        name: 🚀 Create GitHub Release
         if: github.job != 'intel-arm-dmg'
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
@@ -477,7 +501,7 @@ jobs:
 
   intel-arm-dmg:
     name: macOS ARM64 DMG on Intel
-    if: github.event_name == 'push' && github.ref == 'refs/heads/fix-vue' && contains(github.event.head_commit.message, '[intel-arm-dmg]')
+    if: github.ref_type == 'tag' && github.event_name == 'workflow_dispatch' && inputs.intel_arm_dmg
     needs: prepare-wasm
     runs-on: macos-15-intel
     strategy:
@@ -488,3 +512,119 @@ jobs:
             artifact_name: macos-arm64-from-intel
     env: *native-build-env
     steps: *native-build-steps
+
+  preview:
+    if: github.ref_type != 'tag'
+    needs: prepare-wasm
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [*windows-x64, *windows-arm64, *linux-x64]
+    runs-on: ${{ matrix.platform }}
+    env: *native-build-env
+    steps: *native-build-steps
+
+  macos-cross:
+    if: github.ref_type != 'tag'
+    needs: prepare-wasm
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *source
+      - *verify-source
+      - *bun
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-sdk15.5-llvm19-${{ matrix.target }}
+          workspaces: . -> target
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.11'
+          cache-dependency-path: sidexai/sidex-server/go.sum
+      - *install-bun-deps
+      - *version
+      - *extensions-cache
+      - *extensions
+      - *wasm
+      - *verify-wasm
+      - *frontend
+      - *restore-frontend
+      - *build-key
+      - *embed-key
+      - name: Install Darwin cross compiler
+        run: sudo apt-get update && sudo apt-get install -y clang-19 lld-19 llvm-19
+      - name: Build SideX and its CGO server
+        run: bash scripts/macos-cross.sh build ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: slice/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  macos-package:
+    needs: macos-cross
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [*macos-arm64, *macos-x64, *macos-universal]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *source
+      - *verify-source
+      - *bun
+      - *install-bun-deps
+      - *version
+      - *wasm
+      - *verify-wasm
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-apple-darwin'
+          path: slices
+      - name: Stage macOS runtimes and language resources
+        run: |
+          mkdir -p dist
+          bun scripts/postbuild.js
+          bun -e '
+            import {stageBunRuntimeResources, stageDesktopLanguageResources} from "./scripts/stage-typescript-runtime.js";
+            await stageDesktopLanguageResources({platform: "darwin"});
+            await stageBunRuntimeResources({platform: "darwin"});
+          '
+      - name: Install macOS packaging tools
+        run: bash scripts/macos-package-tools.sh
+      - name: Package macOS preview
+        run: python3 scripts/package-macos.py ${{ matrix.target }}
+      - name: Check executable in the finished DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=target/${{ matrix.target }}/release/bundle
+          dmg2img -s "$bundle"/dmg/*.dmg "$RUNNER_TEMP/SideX.iso"
+          isoinfo -R -i "$RUNNER_TEMP/SideX.iso" -x /SideX.app/Contents/MacOS/SideX > "$RUNNER_TEMP/SideX"
+          case "${{ matrix.target }}" in
+            aarch64-apple-darwin) llvm-lipo "$RUNNER_TEMP/SideX" -verify_arch arm64 ;;
+            x86_64-apple-darwin) llvm-lipo "$RUNNER_TEMP/SideX" -verify_arch x86_64 ;;
+            universal-apple-darwin)
+              llvm-lipo "$RUNNER_TEMP/SideX" -verify_arch arm64 x86_64
+              tar -xOzf "$bundle/macos/SideX.app.tar.gz" SideX.app/Contents/MacOS/SideX | cmp - "$RUNNER_TEMP/SideX"
+              ;;
+            *) exit 1 ;;
+          esac
+      - name: Sign Universal update
+        if: matrix.target == 'universal-apple-darwin'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: bun run tauri signer sign target/universal-apple-darwin/release/bundle/macos/SideX.app.tar.gz
+      - *collect-macos
+      - *archive
+      - *publish

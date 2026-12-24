@@ -3,8 +3,10 @@ name: Tests
 on:
   push:
     branches: [main]
+    tags: ['v*']
     paths:
       - ".github/workflows/test.yml"
+      - "scripts/macos-cross.sh"
       - "crates/**"
       - "src-tauri/**"
       - "sidex-extension-sdk/**"
@@ -14,6 +16,7 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/test.yml"
+      - "scripts/macos-cross.sh"
       - "crates/**"
       - "src-tauri/**"
       - "sidex-extension-sdk/**"
@@ -30,13 +33,15 @@ concurrency:
 
 jobs:
   rust-test:
-    name: cargo test (${{ matrix.os }})
+    if: github.ref_type != 'tag'
+    name: cargo test (${{ matrix.target || matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-22.04
-          - os: macos-latest
+          - os: ubuntu-24.04
+            target: aarch64-apple-darwin
           - os: windows-latest
 
     runs-on: ${{ matrix.os }}
@@ -44,7 +49,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !endsWith(matrix.target, '-apple-darwin')
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -56,6 +61,8 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -63,5 +70,25 @@ jobs:
           workspaces: "./src-tauri -> target"
           key: test-${{ matrix.os }}
 
+      - name: Cross-compile macOS test binaries
+        if: endsWith(matrix.target, '-apple-darwin')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 llvm-19
+          bash scripts/macos-cross.sh test ${{ matrix.target }}
+
       - name: Run tests
+        if: "${{ !endsWith(matrix.target, '-apple-darwin') }}"
         run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  macos-test:
+    if: github.ref_type == 'tag'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-macos-latest
+          workspaces: . -> target
+      - run: cargo test --manifest-path src-tauri/Cargo.toml

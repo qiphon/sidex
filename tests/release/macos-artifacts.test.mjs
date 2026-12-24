@@ -68,8 +68,8 @@ test.skipIf(process.platform === 'win32')('Universal collection fails without th
 test('the opt-in Intel ARM build keeps the native ARM release and archives a separate DMG', () => {
   const trial = workflow.jobs['intel-arm-dmg'];
   expect(trial).toBeDefined();
-  expect(trial.if).toContain("github.ref == 'refs/heads/fix-vue'");
-  expect(trial.if).toContain("contains(github.event.head_commit.message, '[intel-arm-dmg]')");
+  expect(trial.if).toContain("github.ref_type == 'tag'");
+  expect(trial.if).toContain("github.event_name == 'workflow_dispatch' && inputs.intel_arm_dmg");
   expect(trial.needs).toBe(build.needs);
   expect(trial.steps).toEqual(build.steps);
   expect(trial['runs-on']).toBe('macos-15-intel');
