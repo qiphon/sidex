@@ -6,7 +6,7 @@
 import { Emitter, Event } from '../../../base/common/event.js';
 import { DisposableStore } from '../../../base/common/lifecycle.js';
 import { IChannel, IServerChannel } from '../../../base/parts/ipc/common/ipc.js';
-import { IUpdateService, State } from './update.js';
+import { IUpdateService, State, UpdateDownloadChannel } from './update.js';
 
 export class UpdateChannel implements IServerChannel {
 	constructor(private service: IUpdateService) {}
@@ -23,7 +23,7 @@ export class UpdateChannel implements IServerChannel {
 	call(_: unknown, command: string, arg?: any): Promise<any> {
 		switch (command) {
 			case 'checkForUpdates':
-				return this.service.checkForUpdates(arg);
+				return Array.isArray(arg) ? this.service.checkForUpdates(arg[0], arg[1]) : this.service.checkForUpdates(arg);
 			case 'downloadUpdate':
 				return this.service.downloadUpdate(arg);
 			case 'applyUpdate':
@@ -65,8 +65,8 @@ export class UpdateChannelClient implements IUpdateService {
 		this.channel.call<State>('_getInitialState').then(state => (this.state = state));
 	}
 
-	checkForUpdates(explicit: boolean): Promise<void> {
-		return this.channel.call('checkForUpdates', explicit);
+	checkForUpdates(explicit: boolean, channel?: UpdateDownloadChannel): Promise<void> {
+		return this.channel.call('checkForUpdates', channel ? [explicit, channel] : explicit);
 	}
 
 	downloadUpdate(explicit: boolean): Promise<void> {

@@ -21,6 +21,7 @@ pub struct DownloadJob<'a> {
     pub url: &'a str,
     pub destination: &'a Path,
     pub expected_sha256: Option<&'a str>,
+    pub expected_size: Option<u64>,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -39,7 +40,7 @@ pub async fn download(
     }
 
     let response = client.get(job.url).send().await?.error_for_status()?;
-    let total = response.content_length();
+    let total = job.expected_size.or_else(|| response.content_length());
 
     let mut file = File::create(job.destination).await?;
     let mut hasher = Sha256::new();
@@ -54,12 +55,25 @@ pub async fn download(
         }
 
         let bytes = chunk?;
+        if job
+            .expected_size
+            .is_some_and(|size| downloaded.saturating_add(bytes.len() as u64) > size)
+        {
+            return Err(UpdateError::MalformedManifest(
+                "artifact exceeds GitHub size".into(),
+            ));
+        }
         hasher.update(&bytes);
         file.write_all(&bytes).await?;
         downloaded = downloaded.saturating_add(bytes.len() as u64);
         observer.on_progress(downloaded, total);
     }
 
+    if job.expected_size.is_some_and(|size| downloaded != size) {
+        return Err(UpdateError::MalformedManifest(
+            "incomplete GitHub artifact".into(),
+        ));
+    }
     file.flush().await?;
     file.sync_all().await?;
     drop(file);

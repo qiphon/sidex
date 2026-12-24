@@ -168,13 +168,15 @@ export interface IAutoUpdater extends Event.NodeEventEmitter {
 
 export const IUpdateService = createDecorator<IUpdateService>('updateService');
 
+export type UpdateDownloadChannel = 'release' | 'actions';
+
 export interface IUpdateService {
 	readonly _serviceBrand: undefined;
 
 	readonly onStateChange: Event<State>;
 	readonly state: State;
 
-	checkForUpdates(explicit: boolean): Promise<void>;
+	checkForUpdates(explicit: boolean, channel?: UpdateDownloadChannel): Promise<void>;
 	downloadUpdate(explicit: boolean): Promise<void>;
 	applyUpdate(): Promise<void>;
 	quitAndInstall(): Promise<void>;

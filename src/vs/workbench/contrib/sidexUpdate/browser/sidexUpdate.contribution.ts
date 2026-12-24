@@ -9,11 +9,74 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { Disposable } from '../../../../base/common/lifecycle.js';
+import { localize2 } from '../../../../nls.js';
+import { Action2, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
+import { ConfigurationScope, Extensions as ConfigurationExtensions, IConfigurationRegistry } from '../../../../platform/configuration/common/configurationRegistry.js';
+import { IConfigurationService, ConfigurationTarget } from '../../../../platform/configuration/common/configuration.js';
+import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
+import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { Registry } from '../../../../platform/registry/common/platform.js';
 import { IWorkbenchContributionsRegistry, Extensions as WorkbenchExtensions } from '../../../common/contributions.js';
 import { LifecyclePhase } from '../../../services/lifecycle/common/lifecycle.js';
 import { IUpdateService, StateType, State } from '../../../../platform/update/common/update.js';
 import { INotificationService, Severity, INotificationHandle } from '../../../../platform/notification/common/notification.js';
+
+const channelSetting = 'update.downloadChannel';
+Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).registerConfiguration({
+	id: 'update',
+	title: 'Update',
+	properties: {
+		[channelSetting]: {
+			type: 'string',
+			scope: ConfigurationScope.APPLICATION,
+			enum: ['release', 'actions'],
+			default: 'release',
+			description: 'Download SideX updates from Releases or signed fix-vue Actions builds via nightly.link.',
+		},
+	},
+});
+
+registerAction2(class extends Action2 {
+	constructor() {
+		super({
+			id: 'sidex.update.checkActions',
+			title: localize2('sidex.checkActions', 'Check for Actions Updates...'),
+			f1: true,
+			menu: { id: MenuId.MenubarHelpMenu, group: 'z_updates', order: 1 },
+		});
+	}
+
+	run(accessor: ServicesAccessor): Promise<void> {
+		return accessor.get(IUpdateService).checkForUpdates(true, 'actions');
+	}
+});
+
+registerAction2(class extends Action2 {
+	constructor() {
+		super({
+			id: 'sidex.update.selectChannel',
+			title: localize2('sidex.selectChannel', 'Select Update Channel...'),
+			f1: true,
+			menu: { id: MenuId.MenubarHelpMenu, group: 'z_updates', order: 2 },
+		});
+	}
+
+	async run(accessor: ServicesAccessor): Promise<void> {
+		const config = accessor.get(IConfigurationService);
+		const current = config.getValue(channelSetting) === 'actions' ? 'actions' : 'release';
+		const options = [
+			{ label: 'Release', id: 'release', description: 'GitHub Releases' },
+			{ label: 'Actions', id: 'actions', description: 'fix-vue · nightly.link' },
+		];
+		const pick = await accessor.get(IQuickInputService).pick(options, {
+			placeHolder: 'Select the download channel for automatic and manual update checks',
+			activeItem: options.find(option => option.id === current),
+		});
+		if (pick && pick.id !== current) {
+			await config.updateValue(channelSetting, pick.id, ConfigurationTarget.USER);
+		}
+	}
+});
 
 const INITIAL_CHECK_DELAY = 5 * 1000; // Check 5s after startup (Cursor style)
 const RECHECK_INTERVAL = 4 * 60 * 60 * 1000; // Check every 4 hours

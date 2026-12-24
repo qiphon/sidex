@@ -12,9 +12,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::download::{self, DownloadJob, DownloadObserver};
 use crate::manifest::{self, Platform, UpdateInfo};
 use crate::{
-    install, signature,
+    actions, install, signature,
     state::{State, UpdateType},
-    UpdateError, UpdateResult,
+    UpdateChannel, UpdateError, UpdateResult,
 };
 
 /// Configuration snapshot for the update manager.
@@ -100,6 +100,10 @@ impl UpdateManager {
     /// Performs an update check and transitions into
     /// [`State::AvailableForDownload`] or back to [`State::Idle`].
     pub async fn check_for_updates(&self, explicit: bool) -> UpdateResult<()> {
+        self.check_channel(explicit, UpdateChannel::Release).await
+    }
+
+    pub async fn check_channel(&self, explicit: bool, channel: UpdateChannel) -> UpdateResult<()> {
         let guard = self.inner.busy.lock().await;
         if matches!(self.state(), State::Ready { .. } | State::Updating { .. }) {
             return Ok(());
@@ -111,21 +115,33 @@ impl UpdateManager {
             return Ok(());
         };
 
-        let manifest = manifest::fetch_manifest(&self.inner.client, &self.inner.config.endpoints)
-            .await
-            .inspect_err(|e| {
-                self.transition(State::idle_with_error(
-                    self.inner.config.update_type,
-                    e.to_string(),
-                ));
-            })?;
-
         let automatic = self
             .inner
             .config
             .endpoints
             .iter()
             .any(|e| e == manifest::RELEASES);
+        let result = match channel {
+            UpdateChannel::Release => {
+                manifest::fetch_manifest(&self.inner.client, &self.inner.config.endpoints)
+                    .await
+                    .map(Some)
+            }
+            UpdateChannel::Actions if automatic => {
+                actions::fetch(&self.inner.client, platform).await
+            }
+            UpdateChannel::Actions => Err(UpdateError::NotConfigured),
+        };
+        let Some(manifest) = result.inspect_err(|e| {
+            self.transition(State::idle_with_error(
+                self.inner.config.update_type,
+                e.to_string(),
+            ));
+        })?
+        else {
+            self.transition(State::idle_not_available(self.inner.config.update_type));
+            return Ok(());
+        };
         let current = &self.inner.config.current_version;
         let newer = if automatic {
             manifest::newer_build(
@@ -160,7 +176,17 @@ impl UpdateManager {
             can_install: Some(!automatic),
         });
         if automatic {
-            return self.download_known(guard, explicit).await;
+            let archive = if channel == UpdateChannel::Actions {
+                Some((
+                    platform,
+                    release.size.ok_or_else(|| {
+                        UpdateError::MalformedManifest("missing artifact size".into())
+                    })?,
+                ))
+            } else {
+                None
+            };
+            return self.download_known(guard, explicit, archive).await;
         }
         Ok(())
     }
@@ -174,7 +200,7 @@ impl UpdateManager {
                 return Ok(());
             }
         }
-        self.download_known(self.inner.busy.lock().await, explicit)
+        self.download_known(self.inner.busy.lock().await, explicit, None)
             .await
     }
 
@@ -182,6 +208,7 @@ impl UpdateManager {
         &self,
         _guard: tokio::sync::MutexGuard<'_, ()>,
         explicit: bool,
+        archive: Option<(Platform, u64)>,
     ) -> UpdateResult<()> {
         let update = match self.state() {
             State::AvailableForDownload { update, .. } => update,
@@ -219,25 +246,31 @@ impl UpdateManager {
             url: &url,
             destination: &destination,
             expected_sha256: update.sha256hash.as_deref(),
+            expected_size: archive.map(|(_, size)| size),
             cancel: cancel.clone(),
         };
 
-        let result = download::download(&self.inner.client, &job, &observer).await;
+        let result = async {
+            let path = download::download(&self.inner.client, &job, &observer).await?;
+            if let Some((platform, _)) = archive {
+                let name = manifest::asset_name(platform, &update.version)
+                    .ok_or(UpdateError::NoReleaseForPlatform)?;
+                let key = self.inner.pubkey.ok_or(UpdateError::NotConfigured)?;
+                tokio::task::spawn_blocking(move || actions::unpack(&path, &name, &key))
+                    .await
+                    .map_err(|e| UpdateError::Io(std::io::Error::other(e)))?
+            } else {
+                let sig = self.verify_signature(&path, &url).await?;
+                Ok((path, sig))
+            }
+        }
+        .await;
         *self.inner.cancel.lock() = None;
-
+        if archive.is_some() || result.is_err() {
+            let _ = tokio::fs::remove_file(&destination).await;
+        }
         match result {
-            Ok(path) => {
-                let sig = match self.verify_signature(&path, &url).await {
-                    Ok(sig) => sig,
-                    Err(err) => {
-                        let _ = tokio::fs::remove_file(&path).await;
-                        self.transition(State::idle_with_error(
-                            self.inner.config.update_type,
-                            err.to_string(),
-                        ));
-                        return Err(err);
-                    }
-                };
+            Ok((path, sig)) => {
                 *self.inner.last_artifact.lock() = Some((path, sig));
                 self.transition(State::Ready {
                     update,

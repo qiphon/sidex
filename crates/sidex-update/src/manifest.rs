@@ -254,7 +254,7 @@ struct GithubAsset {
     digest: Option<String>,
 }
 
-fn asset_name(platform: Platform, version: &str) -> Option<String> {
+pub(crate) fn asset_name(platform: Platform, version: &str) -> Option<String> {
     Some(match platform {
         Platform::DarwinX64 | Platform::DarwinArm64 => "SideX.app.tar.gz".to_owned(),
         Platform::WindowsX64 => format!("SideX_{version}_x64-setup.exe"),

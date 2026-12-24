@@ -14,10 +14,11 @@ export interface IUpdateProvider {
 	checkForUpdate(): Promise<boolean>;
 }
 
+import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
-import { IUpdateService, State, StateType, UpdateType } from '../../../../platform/update/common/update.js';
+import { IUpdateService, State, StateType, UpdateDownloadChannel, UpdateType } from '../../../../platform/update/common/update.js';
 
 const STATE_EVENT = 'sidex://update/state-change';
 
@@ -51,6 +52,7 @@ export class SidexUpdateService implements IUpdateService {
 
 	constructor(
 		@INotificationService private readonly notificationService: INotificationService,
+		@IConfigurationService private readonly configurationService: IConfigurationService,
 	) {
 		this._tauriReady = loadTauri();
 		this._bootstrap();
@@ -122,16 +124,20 @@ export class SidexUpdateService implements IUpdateService {
 		this.notificationService.status(message, { hideAfter: 7000 });
 	}
 
-	async checkForUpdates(explicit: boolean): Promise<void> {
+	private get downloadChannel(): UpdateDownloadChannel {
+		return this.configurationService.getValue('update.downloadChannel') === 'actions' ? 'actions' : 'release';
+	}
+
+	async checkForUpdates(explicit: boolean, channel = this.downloadChannel): Promise<void> {
 		this.lastStatus = '';
-		this.showStatus('正在检查 SideX 更新…');
+		this.showStatus(channel === 'actions' ? '正在检查 SideX Actions 更新…' : '正在检查 SideX 更新…');
 		const tauri = await this._tauriReady;
 		if (!tauri) {
 			this.showStatus('SideX 更新服务不可用，请在桌面版中检查更新。');
 			return;
 		}
 		try {
-			const result = await tauri.core.invoke<unknown>('update_check', { explicit });
+			const result = await tauri.core.invoke<unknown>('update_check', { explicit, channel });
 			if (!isState(result)) {
 				this.showStatus('SideX 更新服务返回异常，请稍后重试。');
 				return;
@@ -140,11 +146,15 @@ export class SidexUpdateService implements IUpdateService {
 			this.setState(result);
 		} catch (err) {
 			console.info('[sidex-update] check failed:', err);
-			this.showStatus('SideX 更新检查失败，请稍后重试。');
+			this.showStatus(channel === 'actions' ? 'SideX Actions 更新检查失败，请查看日志。' : 'SideX 更新检查失败，请稍后重试。');
 		}
 	}
 
 	async downloadUpdate(explicit: boolean): Promise<void> {
+		// The native idle download shortcut checks Releases. Actions checks already stage the installer.
+		if (explicit && this.downloadChannel === 'actions' && (this.state.type === StateType.Idle || this.state.type === StateType.Uninitialized)) {
+			return this.checkForUpdates(true, 'actions');
+		}
 		const tauri = await this._tauriReady;
 		if (!tauri) {
 			return;

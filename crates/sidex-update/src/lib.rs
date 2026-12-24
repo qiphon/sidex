@@ -26,6 +26,7 @@
 //!      Downloaded        →     Updating
 //! ```
 
+mod actions;
 pub mod download;
 pub mod install;
 pub mod manager;
@@ -36,6 +37,15 @@ pub mod state;
 pub use manager::{UpdateConfig, UpdateManager, UpdateObserver};
 pub use manifest::{Platform, ReleaseManifest, UpdateInfo};
 pub use state::{DisablementReason, State, StateType, UpdateType};
+
+/// Download source for one check. Older clients use the configured release feed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Release,
+    Actions,
+}
 
 /// Errors produced by the update subsystem.
 #[derive(Debug, thiserror::Error)]

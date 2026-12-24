@@ -817,6 +817,9 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 
 				// Group 3: Help / Info
 				actions.push(toAction({ id: 'sidex.manage.updates', label: 'Check for Updates...', run: () => this.updateService.checkForUpdates(true) }));
+				actions.push(toAction({ id: 'sidex.update.checkActions', label: 'Check for Actions Updates...', run: () => this.commandService.executeCommand('sidex.update.checkActions') }));
+				const channel = this.configurationService.getValue('update.downloadChannel') === 'actions' ? 'Actions' : 'Release';
+				actions.push(toAction({ id: 'sidex.update.selectChannel', label: `Update Channel (${channel})...`, run: () => this.commandService.executeCommand('sidex.update.selectChannel') }));
 				// docs.sidex.dev does not resolve; the README is the actual docs entry point until a docs site exists.
 				actions.push(toAction({ id: 'sidex.manage.docs', label: 'Docs', run: () => this.commandService.executeCommand('vscode.open', URI.parse('https://github.com/Sidenai/sidex#readme')) }));
 				actions.push(toAction({ id: 'sidex.manage.community', label: 'Join the Community', run: () => this.commandService.executeCommand('vscode.open', URI.parse('https://discord.gg/8CUCnEAC4J')) }));

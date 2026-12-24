@@ -352,6 +352,14 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
                 ..Default::default()
             }),
         )?)
+        .item(
+            &MenuItemBuilder::with_id("check_actions_updates", "Check for Actions Updates...")
+                .build(app)?,
+        )
+        .item(
+            &MenuItemBuilder::with_id("select_update_channel", "Select Update Channel...")
+                .build(app)?,
+        )
         .separator()
         .item(
             &MenuItemBuilder::with_id("settings", "Settings...")

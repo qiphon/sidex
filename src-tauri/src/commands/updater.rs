@@ -187,6 +187,7 @@ fn not_configured() -> State {
 pub async fn update_check(
     state: tauri::State<'_, UpdateManagerState>,
     explicit: bool,
+    channel: Option<sidex_update::UpdateChannel>,
 ) -> Result<State, String> {
     if !state.is_configured() {
         // No feed configured (the default for a from-source build): resolve
@@ -199,7 +200,7 @@ pub async fn update_check(
     }
     let manager = require_manager(&state)?.clone();
     manager
-        .check_for_updates(explicit)
+        .check_channel(explicit, channel.unwrap_or_default())
         .await
         .map_err(|e| e.to_string())?;
     Ok(manager.state())

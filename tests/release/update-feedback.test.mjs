@@ -10,23 +10,24 @@ const { outputText } = ts.transpileModule(source, { compilerOptions: {
 const types = ['uninitialized', 'idle', 'disabled', 'checking for updates', 'available for download',
   'downloading', 'downloaded', 'updating', 'ready', 'overwriting', 'restarting'];
 const StateType = Object.fromEntries(types.map(t => [t.replace(/(^| )\w/g, s => s.trim().toUpperCase()), t]));
-function harness(check, missing = false, storage) {
+function harness(check, missing = false, storage, channel) {
   const messages = [];
   let emit;
   const record = message => { messages.push(message); return { close() {} }; };
   const fake = {
     getVersion: async () => '2.0.0',
-    Emitter: class { fire() {} }, INotificationService() {}, registerSingleton() {}, InstantiationType: {},
+    Emitter: class { fire() {} }, INotificationService() {}, IConfigurationService() {}, registerSingleton() {}, InstantiationType: {},
     StateType, State: { Uninitialized: { type: 'uninitialized' }, Idle: () => ({ type: 'idle' }) }, UpdateType: {},
     listen: async (_, handler) => { emit = state => handler({ payload: state }); },
-    invoke: async cmd => cmd === 'update_state' ? { type: 'idle' } : check(emit)
+    invoke: async (cmd, args) => cmd === 'update_state' ? { type: 'idle' } : check(emit, args)
   };
   const exports = {};
   new Function('exports', 'globalThis', 'require', outputText)(exports, { localStorage: storage }, id => {
     if (missing && id.startsWith('@tauri-apps')) { throw Error('missing'); }
     return fake;
   });
-  const service = new exports.SidexUpdateService({ status: record, info: record, error: record, warn: record });
+  const service = new exports.SidexUpdateService({ status: record, info: record, error: record, warn: record },
+    { getValue: key => key === 'update.downloadChannel' ? channel : undefined });
   return { service, messages };
 }
 for (const explicit of [false, true]) {
@@ -93,4 +94,76 @@ test('next startup reports installed or unexpected version once', async () => {
     expect(next.messages.at(-1)).toContain(expected === '2.0.0' ? '已升级到' : '预期版本');
     expect(data.size).toBe(0);
   }
+});
+
+test('Actions menu checks once without changing the default Release channel', async () => {
+  const requests = [];
+  const { service, messages } = harness((_, args) => {
+    requests.push(args);
+    return { type: 'idle', notAvailable: true };
+  });
+  await service.checkForUpdates(true, 'actions');
+  expect(messages[0]).toContain('Actions');
+  await service.checkForUpdates(false);
+  expect(requests).toEqual([{ explicit: true, channel: 'actions' }, { explicit: false, channel: 'release' }]);
+});
+
+test('automatic and manual checks respect the configured download channel', async () => {
+  for (const channel of ['release', 'actions', 'unknown']) {
+    const requests = [];
+    const { service } = harness((_, args) => { requests.push(args.channel); return { type: 'idle' }; }, false, undefined, channel);
+    await service.checkForUpdates(false);
+    await service.checkForUpdates(true);
+    expect(requests).toEqual(Array(2).fill(channel === 'actions' ? 'actions' : 'release'));
+  }
+});
+
+test('native and workbench menus resolve to the same one-off Actions command', async () => {
+  expect(await Bun.file('src-tauri/src/lib.rs').text()).toContain('"check_actions_updates"');
+  expect(await Bun.file('src/main.ts').text()).toContain("check_actions_updates: 'sidex.update.checkActions'");
+  expect(await Bun.file('src/vs/workbench/browser/parts/titlebar/titlebarPart.ts').text()).toContain("'sidex.update.checkActions'");
+  const contribution = await Bun.file('src/vs/workbench/contrib/sidexUpdate/browser/sidexUpdate.contribution.ts').text();
+  expect(contribution).toContain("id: 'sidex.update.checkActions'");
+  expect(contribution).toContain("checkForUpdates(true, 'actions')");
+  expect(contribution).toContain("'update.downloadChannel'");
+});
+
+test('explicit download from idle respects Actions and does not fall back to Release', async () => {
+  const requests = [];
+  const { service } = harness((_, args) => { requests.push(args); throw Error('offline'); }, false, undefined, 'actions');
+  await Bun.sleep(0);
+  await service.downloadUpdate(true);
+  expect(requests).toEqual([{ explicit: true, channel: 'actions' }]);
+});
+
+test('channel picker persists a user choice but neither cancellation nor a one-off check', async () => {
+  const actions = new Map();
+  const changes = [];
+  const checks = [];
+  const fake = {
+    Action2: class { constructor(desc) { this.desc = desc; } },
+    registerAction2: Action => { const item = new Action(); actions.set(item.desc.id, item); },
+    MenuId: {}, localize2: (_, title) => title, Disposable: class {}, LifecyclePhase: {},
+    ConfigurationScope: {}, ConfigurationTarget: { USER: 'user' }, Extensions: {},
+    Registry: { as: () => ({ registerConfiguration() {}, registerWorkbenchContribution() {} }) },
+    INotificationService() {}, IUpdateService() {},
+  };
+  const source = await Bun.file('src/vs/workbench/contrib/sidexUpdate/browser/sidexUpdate.contribution.ts').text();
+  const { outputText } = ts.transpileModule(source, { compilerOptions: {
+    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, experimentalDecorators: true,
+  } });
+  new Function('exports', 'require', outputText)({}, () => fake);
+  let choice;
+  const accessor = { get: () => ({
+    getValue: () => 'release', updateValue: (...args) => changes.push(args),
+    pick: options => options.find(o => o.id === choice),
+    checkForUpdates: (...args) => checks.push(args),
+  }) };
+  await actions.get('sidex.update.selectChannel').run(accessor);
+  await actions.get('sidex.update.checkActions').run(accessor);
+  expect(checks).toEqual([[true, 'actions']]);
+  expect(changes).toEqual([]);
+  choice = 'actions';
+  await actions.get('sidex.update.selectChannel').run(accessor);
+  expect(changes).toEqual([['update.downloadChannel', 'actions', 'user']]);
 });

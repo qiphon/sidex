@@ -585,6 +585,8 @@ function setupMenuActions(executeCommand: (commandId: string) => Promise<unknown
 		run_task: 'workbench.action.tasks.runTask',
 		run_build_task: 'workbench.action.tasks.build',
 		// Help
+		check_actions_updates: 'sidex.update.checkActions',
+		select_update_channel: 'sidex.update.selectChannel',
 		keyboard_shortcuts: 'workbench.action.openGlobalKeybindings',
 		settings: 'workbench.action.openSettings2',
 		keybindings: 'workbench.action.openGlobalKeybindings'
