@@ -112,3 +112,122 @@ test('history webviews resolve relative scripts, chunks and styles from an allow
     assert.equal(panel.webview.asWebviewUri(remote), remote);
   `);
 });
+
+test('a second GitHD activation cannot disconnect the live line history command from its document and files', () => {
+  runHost(`
+    const fs = require('node:fs');
+    const entry = path.join(dir, 'ext.cjs');
+    // GitHD creates its stats view, history provider and tree before registering commands.
+    fs.writeFileSync(entry, '(' + function (exports) {
+      const vs = require('vscode');
+      exports.activate = ({ subscriptions }) => {
+        const uri = vs.Uri.parse('githd-logs://history//Git%20History');
+        const changed = new vs.EventEmitter();
+        let text = '';
+        subscriptions.push(vs.window.registerWebviewViewProvider('githd.stats', {}));
+        subscriptions.push(vs.workspace.registerTextDocumentContentProvider(uri.scheme, {
+          onDidChange: changed.event, provideTextDocumentContent: () => text
+        }));
+        subscriptions.push(vs.window.createTreeView('githd.files', { treeDataProvider: {
+          getChildren: () => text.trim() ? [{ label: 'Line diff' }] : [],
+          getTreeItem: item => item
+        } }));
+        vs.workspace.onDidChangeTextDocument(event => {
+          if (event.document.uri.scheme === uri.scheme && text === ' ') {
+            text = 'history for line ' + (vs.window.activeTextEditor.selection.active.line + 1);
+            changed.fire(uri);
+          }
+        }, null, subscriptions);
+        subscriptions.push(vs.commands.registerCommand('githd.viewLineHistory', () => {
+          text = ' ';
+          changed.fire(uri);
+        }));
+      };
+    }.toString() + ')(exports)');
+    const second = path.join(dir, 'fork');
+    fs.mkdirSync(second);
+    fs.writeFileSync(path.join(second, 'package.json'), JSON.stringify({ publisher: 'fork', name: 'history', main: './ext.cjs' }));
+    fs.copyFileSync(entry, path.join(second, 'ext.cjs'));
+    for (const extensionPath of [dir, second]) await request('loadExtension', { extensionPath });
+    await host._activateExtension('fixture.history');
+    await assert.rejects(host._activateExtension('fork.history'), /already/);
+    const pos = { line: 6, character: 2 };
+    await request('editorsDelta', { addedEditors: [{ id: 'src', documentUri: 'file:///demo.ts',
+      selections: [{ anchor: pos, active: pos }] }], newActiveEditor: 'src' });
+    const uri = 'githd-logs://history//Git%20History';
+    const changes = [];
+    host.on('event', event => { if (event.type === 'virtualDocumentChanged') changes.push(event.uri); });
+    await request('documentOpened', { uri, text: '', languageId: 'githd', version: 1 });
+    const resolve = async () => (await request('resolveVirtualDocument', { uri })).result.text;
+    await execute('githd.viewLineHistory');
+    assert.equal(changes.shift(), uri);
+    assert.equal(await resolve(), ' ');
+    await request('documentChanged', { uri, text: ' ', version: 2 });
+    assert.equal(changes.shift(), uri);
+    assert.equal(await resolve(), 'history for line 7');
+    const files = await request('getTreeChildren', { viewId: 'githd.files' });
+    assert.equal(files.result[0].label, 'Line diff');
+  `);
+});
+
+test('failed activation removes partial subscriptions without destroying an existing document provider', () => {
+  runHost(`
+    const uri = vs.Uri.parse('githd-logs://history//Git%20History');
+    const original = vs.workspace.registerTextDocumentContentProvider(uri.scheme, { provideTextDocumentContent: () => 'history' });
+    require('node:fs').writeFileSync(path.join(dir, 'ext.cjs'), '(' + function (exports) {
+      const vs = require('vscode');
+      exports.activate = ({ subscriptions }) => {
+        subscriptions.push(vs.commands.registerCommand('fixture.temp', () => 1));
+        subscriptions.push(vs.workspace.registerTextDocumentContentProvider('githd-logs', { provideTextDocumentContent: () => '' }));
+        throw new Error('activation interrupted');
+      };
+    }.toString() + ')(exports)');
+    await request('loadExtension', { extensionPath: dir });
+    await assert.rejects(host._activateExtension('fixture.history'), /activation interrupted/);
+    assert.equal((await vs.workspace.openTextDocument(uri)).getText(), 'history');
+    assert.match((await execute('fixture.temp')).error, /unknown command/);
+    original.dispose();
+    assert.equal((await request('resolveVirtualDocument', { uri: uri.toString() })).result, null);
+  `);
+});
+
+test('duplicate views keep the original registration and old disposables cannot remove replacements', () => {
+  runHost(`
+    const register = () => vs.window.registerWebviewViewProvider('githd.stats', {});
+    const first = register();
+    assert.throws(register, /githd.stats/);
+    first.dispose();
+    const replacement = register();
+    first.dispose();
+    assert.throws(register, /githd.stats/);
+    replacement.dispose();
+    const tree = vs.window.registerTreeDataProvider('githd.files', {});
+    assert.throws(() => vs.window.createTreeView('githd.files', { treeDataProvider: {} }), /githd.files/);
+    tree.dispose();
+    vs.window.createTreeView('githd.files', { treeDataProvider: {} }).dispose();
+  `);
+});
+
+test('overlapping activations release only their own trees even when an extension omits the tree disposable', () => {
+  runHost(`
+    const fs = require('node:fs');
+    const other = path.join(dir, 'other');
+    fs.mkdirSync(other);
+    fs.writeFileSync(path.join(other, 'package.json'), JSON.stringify({ publisher: 'other', name: 'history', main: './ext.cjs' }));
+    for (const extensionPath of [dir, other]) {
+      fs.writeFileSync(path.join(extensionPath, 'ext.cjs'), '(' + function (exports) {
+        const vs = require('vscode');
+        exports.activate = async context => {
+          await Bun.sleep(10);
+          vs.window.createTreeView(context.extension.id, { treeDataProvider: {} });
+        };
+      }.toString() + ')(exports)');
+      await request('loadExtension', { extensionPath });
+    }
+    await Promise.all(['fixture.history', 'other.history'].map(id => host._activateExtension(id)));
+    await request('deactivateExtension', { extensionId: 'fixture.history' });
+    const state = (await request('getExtensionState', {})).result;
+    assert.deepEqual(state.treeDataProviders.map(provider => provider.viewId), ['other.history']);
+    await host._activateExtension('fixture.history');
+  `);
+});

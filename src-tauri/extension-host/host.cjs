@@ -7,6 +7,7 @@ const { resolveExtensionEntry } = require('./extension-entry.cjs');
 const path = require('path');
 const { fileURLToPath, pathToFileURL } = require('url');
 const { EventEmitter } = require('events');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const crypto = require('crypto');
 
 process.on('uncaughtException', (err) => {
@@ -184,6 +185,8 @@ class ExtensionHost extends EventEmitter {
     this._decorationTypes = new Map();
     this._workspaceFolders = [];
     this._treeProviders = new Map();
+    this._textContentProviders = new Map();
+    this._activationContext = new AsyncLocalStorage();
     this._configuration = new Map();
     this._languageConfigurations = new Map();
     this._fileWatchers = new Map();
@@ -239,7 +242,7 @@ class ExtensionHost extends EventEmitter {
         return { id, result: require('./module-source.cjs').resolveModuleSource(require('./typescript/lib/typescript.js'), params.file, params.specifier) };
       case 'resolveVirtualDocument': {
         const uri = VscUri.parse(params.uri);
-        const provider = this._textContentProviders?.get(uri.scheme);
+        const provider = this._textContentProviders.get(uri.scheme)?.at(-1)?.provider;
         if (!provider) return { id, result: null };
         const cached = this._textDocuments.get(uri.toString());
         if (params.initial && cached) return { id, result: { text: cached.text, languageId: cached.languageId } };
@@ -496,6 +499,17 @@ class ExtensionHost extends EventEmitter {
     return { id, result: { deactivated: true } };
   }
 
+  _disposeExtensionRegistrations(id, context) {
+    for (const subscription of context?.subscriptions ?? []) {
+      try { subscription.dispose(); }
+      catch (error) { log(`dispose error (${id}): ${error.message}`); }
+    }
+    // Some extensions keep their TreeView outside context.subscriptions.
+    for (const tree of this._treeProviders.values()) {
+      if (tree.owner === id) tree.dispose();
+    }
+  }
+
   _deactivateExtension(id, ext) {
     if (ext.deactivation) return ext.deactivation;
     const activation = this._activationPromises.get(id);
@@ -507,10 +521,7 @@ class ExtensionHost extends EventEmitter {
       } catch (error) {
         log(`deactivate error (${id}): ${error.message}`);
       } finally {
-        for (const subscription of ext.context?.subscriptions ?? []) {
-          try { subscription.dispose(); }
-          catch (error) { log(`dispose error (${id}): ${error.message}`); }
-        }
+        this._disposeExtensionRegistrations(id, ext.context);
         ext.activated = false;
         ext.context = null;
         ext.exports = undefined;
@@ -1091,7 +1102,7 @@ class ExtensionHost extends EventEmitter {
     const commands = [...registered];
     const webviewViewProviders = this._webviewViewProviders ? [...this._webviewViewProviders.keys()] : [];
     const customEditorProviders = this._customEditorProviders ? [...this._customEditorProviders.keys()] : [];
-    const virtualDocumentSchemes = this._textContentProviders ? [...this._textContentProviders.keys()] : [];
+    const virtualDocumentSchemes = [...this._textContentProviders.keys()];
     const treeDataProviders = Array.from(this._treeProviders, ([viewId, { canSelectMany }]) => ({ viewId, canSelectMany }));
     return {
       id,
@@ -1608,7 +1619,7 @@ class ExtensionHost extends EventEmitter {
       validateRange: (r) => r,
       validatePosition: (p) => p,
       get isDirty() { return !!stored?.isDirty; },
-      isUntitled: false,
+      isUntitled: parsedUri.scheme === 'untitled',
       get isClosed() { return !!stored?.isClosed; },
       eol: 1,
       save: async () => !!(await _vscodeShim.workspace.save(parsedUri)),
@@ -1718,13 +1729,9 @@ class ExtensionHost extends EventEmitter {
         ext.module = mod;
         ext.context = context;
         if (typeof mod.activate === 'function') {
-          this._currentActivatingExtension = { id: extensionId, displayName: ext.manifest?.displayName || ext.manifest?.name || extensionId };
-          try {
-            const result = await Promise.resolve(mod.activate(context));
-            ext.exports = result || mod;
-          } finally {
-            this._currentActivatingExtension = null;
-          }
+          const owner = { id: extensionId, displayName: ext.manifest.displayName || ext.manifest.name || extensionId };
+          const result = await this._activationContext.run(owner, () => mod.activate(context));
+          ext.exports = result || mod;
         } else {
           ext.exports = mod;
         }
@@ -1734,6 +1741,8 @@ class ExtensionHost extends EventEmitter {
         this.emit('event', { type: 'extensionActivated', extensionId });
         return ext.exports;
       } catch (e) {
+        this._disposeExtensionRegistrations(extensionId, context);
+        ext.context = null;
         this._failedExtensions.set(extensionId, e);
         log(`activate error (${extensionId}): ${e.stack || e.message}`);
         throw e;
@@ -1862,8 +1871,9 @@ class ExtensionHost extends EventEmitter {
   }
 
   _registerTreeProvider(viewId, provider, canSelectMany = false) {
-    this._treeProviders.get(viewId)?.dispose();
-    const state = { provider, canSelectMany, items: new Map(), handles: new Map(), nextHandle: 0 };
+    if (this._treeProviders.has(viewId)) throw new Error(`Tree view '${viewId}' already registered`);
+    const owner = this._activationContext.getStore()?.id;
+    const state = { owner, provider, canSelectMany, items: new Map(), handles: new Map(), nextHandle: 0 };
     this._treeProviders.set(viewId, state);
     const listener = provider.onDidChangeTreeData?.(() => {
       state.items = new Map();
@@ -2163,7 +2173,9 @@ class VscUri {
     return thing instanceof VscUri || (thing && typeof thing.scheme === 'string' && typeof thing.path === 'string');
   }
   toString() {
-    let result = `${this.scheme}://${this.authority}${this.path}`;
+    let result = this.scheme === 'untitled' && !this.authority
+      ? `untitled:${this.path}`
+      : `${this.scheme}://${this.authority}${this.path}`;
     if (this.query) { result += `?${this.query}`; }
     if (this.fragment) { result += `#${this.fragment}`; }
     return result;
@@ -2820,7 +2832,7 @@ function createVscodeShim() {
   }
 
   function registerProvider(kind, selector, provider) {
-    const activating = host._currentActivatingExtension;
+    const activating = host._activationContext.getStore();
     const entry = {
       selector,
       provider,
@@ -3081,6 +3093,7 @@ function createVscodeShim() {
     },
   };
 
+  let nextUntitled = 0;
   const workspace = {
     get workspaceFolders() {
       return host._workspaceFolders.map((f, i) => ({ uri: VscUri.file(f), name: path.basename(f), index: i }));
@@ -3285,7 +3298,7 @@ function createVscodeShim() {
           })
           .catch(() => host._makeDocumentProxy(uri.toString()));
       }
-      const provider = host._textContentProviders?.get(uriOrPath?.scheme);
+      const provider = host._textContentProviders.get(uriOrPath?.scheme)?.at(-1)?.provider;
       if (provider) return host._readVirtualDocument(uriOrPath, provider);
       if (uriOrPath?.scheme && uriOrPath.scheme !== 'file' && uriOrPath.scheme !== 'untitled') {
         const key = uriOrPath.toString();
@@ -3294,6 +3307,11 @@ function createVscodeShim() {
           host._storeDocument(key,{languageId:'plaintext',version:1,text});
           return host._makeDocumentProxy(key);
         });
+      }
+      if (uriOrPath?.scheme === 'untitled') {
+        const key = uriOrPath.toString();
+        if (!host._textDocuments.has(key)) host._storeDocument(key, { text: '', languageId: 'plaintext', version: 1 });
+        return Promise.resolve(host._makeDocumentProxy(key));
       }
       if (uriOrPath && uriOrPath.fsPath) {
         if (host._textDocuments.has(uriOrPath.toString())) return Promise.resolve(host._makeDocumentProxy(uriOrPath.toString()));
@@ -3309,7 +3327,14 @@ function createVscodeShim() {
           })
           .catch(() => host._makeDocumentProxy(uriOrPath.toString()));
       }
-      return Promise.resolve(host._makeDocumentProxy('file:///untitled'));
+      // The options overload creates a new document, even for identical contents.
+      let key;
+      do { key = `untitled:Untitled-${++nextUntitled}`; } while (host._textDocuments.has(key));
+      const text = uriOrPath?.content ?? '';
+      host._storeDocument(key, {
+        text, languageId: uriOrPath?.language || 'plaintext', version: 1, isDirty: text.length > 0, pendingUntitled: true,
+      });
+      return Promise.resolve(host._makeDocumentProxy(key));
     },
     findFiles: (include, exclude, maxResults, token) => {
       const glob = require('path');
@@ -3376,13 +3401,24 @@ function createVscodeShim() {
     saveAll: () => Promise.resolve(true),
     updateWorkspaceFolders: () => false,
     registerTextDocumentContentProvider: (scheme, provider) => {
-      if (!host._textContentProviders) host._textContentProviders = new Map();
-      host._textContentProviders.set(scheme, provider);
-      host.emit('event', { type: 'registerVirtualDocument', scheme });
-      const listener = provider.onDidChange?.(uri => host.emit('event', { type: 'virtualDocumentChanged', uri: uri.toString() }));
+      // Schemes can be shared. Restore the preceding provider when a later
+      // registration is disposed, including after a failed activation.
+      const registrations = host._textContentProviders.get(scheme) ?? [];
+      const entry = { provider };
+      const listener = provider.onDidChange?.(uri => {
+        if (registrations.at(-1) === entry) host.emit('event', { type: 'virtualDocumentChanged', uri: uri.toString() });
+      });
+      registrations.push(entry);
+      if (registrations.length === 1) {
+        host._textContentProviders.set(scheme, registrations);
+        host.emit('event', { type: 'registerVirtualDocument', scheme });
+      }
       return { dispose() {
+        const index = registrations.indexOf(entry);
+        if (index < 0) return;
+        registrations.splice(index, 1);
         listener?.dispose();
-        if (host._textContentProviders.get(scheme) !== provider) return;
+        if (registrations.length) return;
         host._textContentProviders.delete(scheme);
         host.emit('event', { type: 'unregisterVirtualDocument', scheme });
       } };
@@ -3643,11 +3679,14 @@ function createVscodeShim() {
     showTextDocument: (docOrUri, columnOrOptions, preserveFocus) => {
       const uri = docOrUri && docOrUri.uri ? docOrUri.uri : docOrUri;
       const uriStr = uri?.toString?.() || '';
+      const doc = host._textDocuments.get(uriStr);
       host.emit('event', {
         type: 'showTextDocument',
         uri: uriStr,
+        ...(doc?.pendingUntitled ? { contents: doc.text, languageId: doc.languageId } : {}),
         options: typeof columnOrOptions === 'object' ? columnOrOptions : {},
       });
+      if (doc?.pendingUntitled) delete doc.pendingUntitled;
       for (const [edId, ed] of host._editors) {
         if (ed.uri === uriStr) return Promise.resolve(host._editorValues.get(edId));
       }
@@ -3801,9 +3840,15 @@ function createVscodeShim() {
     },
     registerWebviewViewProvider: (viewId, provider) => {
       if (!host._webviewViewProviders) host._webviewViewProviders = new Map();
+      if (host._webviewViewProviders.has(viewId)) throw new Error(`Webview view '${viewId}' already registered`);
       host._webviewViewProviders.set(viewId, provider);
       host.emit('event', { type: 'registerWebviewViewProvider', viewId });
-      return { dispose() { host._webviewViewProviders?.delete(viewId); } };
+      let disposed = false;
+      return { dispose() {
+        if (disposed) return;
+        disposed = true;
+        host._webviewViewProviders.delete(viewId);
+      } };
     },
     registerCustomEditorProvider: (viewType, provider) => {
       if (!host._customEditorProviders) host._customEditorProviders = new Map();

@@ -1333,7 +1333,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this.modelService.getModel(URI.parse(msg.uri))?.setLanguage(msg.languageId);
 				break;
 			case 'showTextDocument':
-				this._onShowTextDocument(msg.uri, msg.options);
+				this._onShowTextDocument(msg.uri, msg.options, msg.contents, msg.languageId);
 				break;
 			case 'showQuickPick':
 				this._onShowQuickPick(msg.id, msg.items, msg.options);
@@ -2759,7 +2759,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 
 	private _canSyncExtHostDocument(scheme: string): boolean {
-		return isSyncedModelScheme(scheme) || this._virtualDocuments.has(scheme);
+		return scheme === 'untitled' || isSyncedModelScheme(scheme) || this._virtualDocuments.has(scheme);
 	}
 
 	private _syncOpenDocuments(): void {
@@ -3132,11 +3132,19 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				: d.severity === 1 ? MarkerSeverity.Warning
 				: d.severity === 2 ? MarkerSeverity.Info
 				: MarkerSeverity.Hint;
+			const value = d.code?.value ?? d.code;
+			let code: IMarkerData['code'];
+			if (typeof value === 'string' || typeof value === 'number') {
+				const target = d.code?.target;
+				code = typeof target?.scheme === 'string' && target.scheme
+					? { value: String(value), target: URI.revive(target) }
+					: String(value);
+			}
 			return {
 				severity: sev,
 				message: d.message || '',
 				source: d.source || '',
-				code: d.code || undefined,
+				code,
 				startLineNumber: (d.range?.start?.line ?? 0) + 1,
 				startColumn: (d.range?.start?.character ?? 0) + 1,
 				endLineNumber: (d.range?.end?.line ?? 0) + 1,
@@ -3166,13 +3174,18 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 
-	private async _onShowTextDocument(uri: string, options?: { preview?: boolean; preserveFocus?: boolean }): Promise<void> {
+	private async _onShowTextDocument(
+		uri: string, options?: { preview?: boolean; preserveFocus?: boolean }, contents?: string, languageId?: string
+	): Promise<void> {
 		if (!uri) {
 			return;
 		}
 		try {
+			const resource = URI.parse(uri);
+			const initialize = resource.scheme === 'untitled' && typeof contents === 'string' && !this.modelService.getModel(resource);
 			await this.editorService.openEditor({
-				resource: URI.parse(uri),
+				resource,
+				...(initialize ? { contents, languageId } : {}),
 				options: { pinned: options?.preview === undefined ? undefined : !options.preview, preserveFocus: options?.preserveFocus },
 			});
 		} catch {
