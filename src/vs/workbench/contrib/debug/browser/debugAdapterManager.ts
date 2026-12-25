@@ -16,7 +16,7 @@ import { ITextModel } from '../../../../editor/common/model.js';
 import * as nls from '../../../../nls.js';
 import { IMenuService, MenuId, MenuItemAction } from '../../../../platform/actions/common/actions.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
-import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+import { IConfigurationService, isConfigured } from '../../../../platform/configuration/common/configuration.js';
 import { IContextKey, IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
@@ -27,6 +27,9 @@ import {
 import { IQuickInputService, IQuickPickItem } from '../../../../platform/quickinput/common/quickInput.js';
 import { Registry } from '../../../../platform/registry/common/platform.js';
 import { IWorkspaceFolder } from '../../../../platform/workspace/common/workspace.js';
+import { ITerminalService } from '../../terminal/browser/terminal.js';
+import { isTauriPython, pythonConfiguration, pythonContribution, pythonExecutable } from '../tauri/pythonDebug.js';
+import { TauriExecutableDebugAdapter } from '../tauri/tauriDebugAdapter.js';
 import { Breakpoints } from '../common/breakpoints.js';
 import {
 	CONTEXT_DEBUGGERS_AVAILABLE,
@@ -94,11 +97,11 @@ export class AdapterManager extends Disposable implements IAdapterManager {
 		super();
 		this.adapterDescriptorFactories = [];
 		this.debuggers = [];
-		this.registerListeners();
 		this.contextKeyService.bufferChangeEvents(() => {
 			this.debuggersAvailable = CONTEXT_DEBUGGERS_AVAILABLE.bindTo(contextKeyService);
 			this.debugExtensionsAvailable = CONTEXT_DEBUG_EXTENSION_AVAILABLE.bindTo(contextKeyService);
 		});
+		this.registerListeners();
 		this._register(
 			this.contextKeyService.onDidChangeContext(e => {
 				if (e.affectsSome(this.debuggerWhenKeys)) {
@@ -149,6 +152,9 @@ export class AdapterManager extends Disposable implements IAdapterManager {
 					}
 
 					if (rawAdapter.type !== '*') {
+						if (isTauriPython(rawAdapter.type, added.description)) {
+							rawAdapter = pythonContribution(rawAdapter);
+						}
 						const existing = this.getDebugger(rawAdapter.type);
 						if (existing) {
 							existing.merge(rawAdapter, added.description);
@@ -176,12 +182,17 @@ export class AdapterManager extends Disposable implements IAdapterManager {
 			});
 
 			this.updateDebugAdapterSchema();
+			this.debuggersAvailable.set(this.hasEnabledDebuggers());
 			this._onDidDebuggersExtPointRead.fire();
 		});
 
 		breakpointsExtPoint.setHandler(extensions => {
 			this.breakpointContributions = extensions.flatMap(ext =>
-				ext.value.map(breakpoint => this.instantiationService.createInstance(Breakpoints, breakpoint))
+				ext.value.map(breakpoint => this.instantiationService.createInstance(
+					Breakpoints,
+					breakpoint.language === 'python' && (isTauriPython('python', ext.description) || isTauriPython('debugpy', ext.description))
+						? pythonContribution(breakpoint) : breakpoint
+				))
 			);
 		});
 	}
@@ -281,18 +292,23 @@ export class AdapterManager extends Disposable implements IAdapterManager {
 		};
 	}
 
-	hasEnabledDebuggers(): boolean {
-		for (const [type] of this.debugAdapterFactories) {
-			const dbg = this.getDebugger(type);
-			if (dbg && dbg.enabled) {
-				return true;
-			}
-		}
+	private usesTauriPython(type: string): boolean {
+		const debuggerContribution = this.getDebugger(type);
+		return !!debuggerContribution && isTauriPython(type, debuggerContribution.getMainExtensionDescriptor());
+	}
 
-		return false;
+	hasEnabledDebuggers(): boolean {
+		return this.debuggers.some(dbg => dbg.enabled &&
+			(this.debugAdapterFactories.has(dbg.type) || isTauriPython(dbg.type, dbg.getMainExtensionDescriptor())));
 	}
 
 	createDebugAdapter(session: IDebugSession): IDebugAdapter | undefined {
+		if (this.usesTauriPython(session.configuration.type)) {
+			return new TauriExecutableDebugAdapter(
+				pythonExecutable(session.configuration, this.extensionService.extensions),
+				session.configuration.type
+			);
+		}
 		const factory = this.debugAdapterFactories.get(session.configuration.type);
 		if (factory) {
 			return factory.createDebugAdapter(session);
@@ -301,6 +317,10 @@ export class AdapterManager extends Disposable implements IAdapterManager {
 	}
 
 	substituteVariables(debugType: string, folder: IWorkspaceFolder | undefined, config: IConfig): Promise<IConfig> {
+		if (this.usesTauriPython(debugType)) {
+			const setting = this.configurationService.inspect<string>('python.defaultInterpreterPath', { resource: folder?.uri });
+			return Promise.resolve(pythonConfiguration(config, isConfigured(setting) ? setting.value : undefined, folder?.uri));
+		}
 		const factory = this.debugAdapterFactories.get(debugType);
 		if (factory) {
 			return factory.substituteVariables(folder, config);
@@ -313,11 +333,28 @@ export class AdapterManager extends Disposable implements IAdapterManager {
 		args: DebugProtocol.RunInTerminalRequestArguments,
 		sessionId: string
 	): Promise<number | undefined> {
+		if (this.usesTauriPython(debugType)) {
+			return this.runPythonInTerminal(args);
+		}
 		const factory = this.debugAdapterFactories.get(debugType);
 		if (factory) {
 			return factory.runInTerminal(args, sessionId);
 		}
 		return Promise.resolve(void 0);
+	}
+
+	private async runPythonInTerminal(args: DebugProtocol.RunInTerminalRequestArguments): Promise<undefined> {
+		if (args.kind === 'external' || args.argsCanBeInterpretedByShell || !args.args[0]) {
+			throw new Error(nls.localize('pythonTerminal', "Use integratedTerminal and an array of arguments for Python debugging in SideX."));
+		}
+		const terminals = this.instantiationService.invokeFunction(accessor => accessor.get(ITerminalService));
+		const instance = await terminals.createTerminal({
+			config: { name: args.title, executable: args.args[0], args: args.args.slice(1), cwd: args.cwd, env: args.env }
+		});
+		terminals.setActiveInstance(instance);
+		await terminals.revealTerminal(instance);
+		// The Tauri terminal ID is not an OS process ID.
+		return undefined;
 	}
 
 	registerDebugAdapterDescriptorFactory(debugAdapterProvider: IDebugAdapterDescriptorFactory): IDisposable {

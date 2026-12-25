@@ -17,6 +17,19 @@ import { Extensions, IExtensionFeatureMarkdownRenderer, IExtensionFeaturesRegist
 import { IMarkdownString, MarkdownString } from '../../../../base/common/htmlContent.js';
 import { Mutable } from '../../../../base/common/types.js';
 
+// These optional integrations are unavailable on the SideX Bun host. Keep
+// unknown proposals on the normal validation path, including for these IDs.
+const sidexOptionalProposals = new Map<string, readonly string[]>([
+	['ms-python.debugpy', ['portsAttributes', 'debugVisualization', 'contribViewsWelcome']],
+	['ms-python.python', [
+		'contribEditorContentMenu', 'quickPickSortByLabel', 'testObserver', 'quickPickItemTooltip',
+		'terminalDataWriteEvent', 'terminalExecuteCommandEvent', 'codeActionAI', 'notebookReplDocument', 'notebookVariableProvider'
+	]],
+	['ms-python.vscode-pylance', ['portsAttributes', 'codeActionAI']],
+	['ms-python.vscode-python-envs', ['terminalShellEnv', 'terminalDataWriteEvent', 'taskExecutionTerminal']],
+	['ms-vscode.cpptools', ['terminalDataWriteEvent']]
+]);
+
 export class ExtensionsProposedApi {
 
 	private readonly _envEnablesProposedApiForAll: boolean;
@@ -65,15 +78,13 @@ export class ExtensionsProposedApi {
 
 		const key = ExtensionIdentifier.toKey(extension.identifier);
 
-		// C/C++ also declares optional chat and terminal integrations. The Bun host
-		// has no chat participant additions or terminal data stream. Preserve the
-		// declaration for inspection without granting a proposed API to the extension.
-		if (this.productService.applicationName === 'sidex' && key === 'ms-vscode.cpptools'
+		const optional = sidexOptionalProposals.get(key);
+		if (this.productService.applicationName === 'sidex' && optional
 			&& !this._envEnablesProposedApiForAll && !this._envEnabledExtensions.has(key)
 			&& !this._productEnabledExtensions.has(key) && !extension.isBuiltin
 			&& isNonEmptyArray(extension.enabledApiProposals)) {
 			const unsupported = extension.enabledApiProposals.filter(name =>
-				name === 'terminalDataWriteEvent' || (name === 'chatParticipantAdditions' && !(name in allApiProposals))
+				optional.includes(name) || (key === 'ms-vscode.cpptools' && name === 'chatParticipantAdditions' && !(name in allApiProposals))
 			);
 			if (unsupported.length) {
 				extension.originalEnabledApiProposals ??= extension.enabledApiProposals;

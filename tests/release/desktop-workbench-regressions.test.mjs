@@ -141,3 +141,27 @@ test('file@symbol filters document symbols, preserves ranges and respects cancel
     store.dispose();
   `);
 });
+
+test('SideX reports unsupported Python integrations without granting proposals or masking unrelated requests', () => {
+  const errors = [], warnings = [];
+  const policy = new ExtensionsProposedApi({ error: m => errors.push(m), warn: m => warnings.push(m) },
+    { isBuilt: true }, { applicationName: 'sidex', quality: 'stable' });
+  for (const [id, proposals] of Object.entries({
+    'ms-python.debugpy': ['portsAttributes', 'debugVisualization', 'contribViewsWelcome'],
+    'ms-python.python': ['contribEditorContentMenu', 'quickPickSortByLabel', 'testObserver', 'quickPickItemTooltip',
+      'terminalDataWriteEvent', 'terminalExecuteCommandEvent', 'codeActionAI', 'notebookReplDocument', 'notebookVariableProvider'],
+    'ms-python.vscode-pylance': ['portsAttributes', 'codeActionAI'],
+    'ms-python.vscode-python-envs': ['terminalShellEnv', 'terminalDataWriteEvent', 'taskExecutionTerminal']
+  })) {
+    const extension = { identifier: new ExtensionIdentifier(id), enabledApiProposals: [...proposals] };
+    policy.updateEnabledApiProposals([extension]);
+    expect(extension.enabledApiProposals).toEqual([]);
+    expect(extension.originalEnabledApiProposals).toEqual(proposals);
+    for (const name of proposals) expect(warnings.at(-1)).toContain(name);
+  }
+  expect(errors).toEqual([]);
+  const extra = { identifier: new ExtensionIdentifier('ms-python.debugpy'), enabledApiProposals: ['browser', 'portsAttributes'] };
+  policy.updateEnabledApiProposals([extra]);
+  expect(extra.enabledApiProposals).toEqual([]);
+  expect(errors.join(' ')).toContain('browser');
+});
