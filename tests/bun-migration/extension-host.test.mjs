@@ -37,6 +37,13 @@ for (const runtime of runtimes) for (const shutdownMode of ['graceful', 'forced'
           context.subscriptions.push(vscode.commands.registerCommand('fixture.cjs', value => ({value, runtime: process.versions.bun ? 'bun' : 'node', api: vscode===require('vscode')})));
           context.subscriptions.push(vscode.commands.registerCommand('fixture.shimRoot', () => process.env.SIDEX_BUN_SHIM_DIR || ''));
           context.subscriptions.push(vscode.commands.registerCommand('fixture.hostPid', () => process.pid));
+          context.subscriptions.push(vscode.commands.registerCommand('fixture.block', () => {
+            Bun.sleepSync(3800);
+            return process.pid;
+          }));
+          context.subscriptions.push(vscode.commands.registerCommand('office.gitHistory.view', () => ({
+            pid: process.pid, folder: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
+          })));
           // Keep an active handle to ensure an orphan host would not exit by itself.
           const timer=setInterval(()=>{},1000);
           exports.deactivate=async()=>{clearInterval(timer);await new Promise(resolve=>setTimeout(resolve,50));require('fs').writeFileSync(require('path').join(__dirname,'deactivated'),'ok');};
@@ -89,18 +96,22 @@ for (const runtime of runtimes) for (const shutdownMode of ['graceful', 'forced'
       lines = readline.createInterface({input:child.stdout});
       const [line] = await deadline(once(lines,'line'),'server port');
       const {port} = JSON.parse(line);
-      socket = new WebSocket(`ws://127.0.0.1:${port}/`);
+      const endpoint = `ws://127.0.0.1:${port}/`;
       const messages = [];
       const waiters = new Set();
-      socket.addEventListener('message', event => {
-        const msg=JSON.parse(event.data); messages.push(msg);
-        for(const w of [...waiters]) if(w.predicate(msg)){waiters.delete(w);w.resolve(msg);}
-      });
+      const connect = async () => {
+        socket = new WebSocket(endpoint);
+        socket.addEventListener('message', event => {
+          const msg=JSON.parse(event.data); messages.push(msg);
+          for(const w of [...waiters]) if(w.predicate(msg)){waiters.delete(w);w.resolve(msg);}
+        });
+        await deadline(new Promise((resolve,reject)=>{socket.addEventListener('open',resolve,{once:true});socket.addEventListener('error',reject,{once:true});}),'WebSocket connect');
+      };
       const receive = (predicate,label) => {
         const existing=messages.find(predicate);
         return existing ? Promise.resolve(existing) : deadline(new Promise(resolve=>waiters.add({predicate,resolve})),label,7000);
       };
-      await deadline(new Promise((resolve,reject)=>{socket.addEventListener('open',resolve,{once:true});socket.addEventListener('error',reject,{once:true});}),'WebSocket connect');
+      await connect();
       let id=0;
       const rpc = (type,params={}) => {
         const requestId=++id;
@@ -142,6 +153,38 @@ for (const runtime of runtimes) for (const shutdownMode of ['graceful', 'forced'
         });
       }
       assert.equal(messages.filter(m=>m.error).length,0);
+      if (shutdownMode === 'graceful') {
+        await t.test('a synchronous extension stall does not kill the worker before queued heartbeats run', { timeout: 12000 }, async () => {
+          const pid = (await rpc('executeCommand', { command: 'fixture.hostPid' })).result;
+          await Bun.sleep(350);
+          assert.equal((await rpc('executeCommand', { command: 'fixture.block' })).result, pid);
+          await Bun.sleep(700);
+          const reply = await rpc('executeCommand', { command: 'office.gitHistory.view' });
+          assert.equal(reply.result?.pid, pid, JSON.stringify(reply));
+        });
+      } else {
+        await t.test('worker loss disconnects every window and a fresh handshake restores Git History', { timeout: 12000 }, async () => {
+          const pid = (await rpc('executeCommand', { command: 'fixture.hostPid' })).result;
+          assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== child.pid);
+          const other = new WebSocket(endpoint);
+          try {
+            await deadline(once(other, 'message'), 'second window handshake');
+            const closed = Promise.all([once(socket, 'close'), once(other, 'close')]);
+            process.kill(pid, 'SIGKILL');
+            const events = await deadline(closed, 'both windows notified of worker exit', 3000);
+            assert.deepEqual(events.map(([event]) => event.code), [4001, 4001]);
+          } finally { other.close(); }
+          messages.length = 0;
+          await connect();
+          await receive(m => m.type === 'sidex:handshake', 'replacement handshake');
+          await rpc('initialize', { workspaceFolders: [f.root] });
+          await rpc('getExtensionState');
+          await receive(m => m.type === 'extensionActivated' && m.extensionId === 'fixture.cjs', 'reactivation');
+          const history = await rpc('executeCommand', { command: 'office.gitHistory.view' });
+          assert.equal(history.result?.folder, f.root, JSON.stringify(history));
+          assert.notEqual(history.result.pid, pid);
+        });
+      }
       await t.test(`${shutdownMode} supervisor shutdown terminates the actual plugin host`,async()=>{
         const shim=(await rpc('executeCommand',{command:'fixture.shimRoot'})).result;
         if(runtime.name==='bun') assert.ok(shim&&fs.existsSync(shim));

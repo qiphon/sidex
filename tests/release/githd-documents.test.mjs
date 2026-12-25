@@ -32,6 +32,30 @@ test('GitHD history document retains its URI, generated text and language', asyn
   expect(result.stdout.toString()).toContain('history document verified');
 });
 
+test('the workbench creates the first GitHD model using the injected language service', async () => {
+  const source = readFileSync('src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts', 'utf8');
+  const constructor = source.slice(source.indexOf('\tconstructor('), source.indexOf('\tprivate async _init('));
+  const method = source.slice(source.indexOf('\tprivate _handleMessage('), source.indexOf('\tprivate _onExecuteWorkbenchCommand('));
+  const { code } = await transform(`class Host extends Base { ${constructor} _init() {} ${method} }`, {
+    loader: 'ts', tsconfigRaw: { compilerOptions: { experimentalDecorators: true } }
+  });
+  const services = Array.from(constructor.matchAll(/@(I\w+) /g), match => match[1]);
+  const Host = new Function('Base', ...services, `${code}\nreturn Host;`)(class {}, ...services.map(() => () => {}));
+  let provider;
+  const bindings = {
+    ITextModelService: { registerTextModelContentProvider(_scheme, value) { provider = value; } },
+    ILanguageService: { createById: languageId => ({ languageId }) },
+    IModelService: { getModel: () => null, createModel: (text, language, uri) => ({ text, language, uri }) }
+  };
+  const host = new Host(...services.map(name => bindings[name]));
+  host._virtualDocuments = new Map();
+  host._request = async () => ({ text: 'commit 123', languageId: 'githd' });
+  host._refreshVirtualDocument = () => {};
+  const uri = URI.parse('githd-logs://history//Git%20History');
+  host._handleMessage({ type: 'registerVirtualDocument', scheme: uri.scheme });
+  expect(await provider.provideTextContent(uri)).toEqual({ text: 'commit 123', language: { languageId: 'githd' }, uri });
+});
+
 test('the workbench sends content changes for extension-owned history documents', async () => {
   const source = readFileSync('src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts', 'utf8');
   const methods = source.slice(source.indexOf('\tprivate _canSyncExtHostDocument('), source.indexOf('\tprivate _syncActiveEditor('));

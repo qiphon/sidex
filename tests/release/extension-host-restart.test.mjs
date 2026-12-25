@@ -143,3 +143,76 @@ test('extension server advertises its bound loopback port without releasing it f
   expect(server).toMatch(/server\.listen\(0, '127\.0\.0\.1',[\s\S]*?const port = server\.address\(\)\.port;[\s\S]*?process\.stdout\.write/);
   expect(server).not.toContain('findFreePort');
 });
+
+test('worker exit drops stale registrations, reconnects on the same port and bounds crash loops', async () => {
+  const source = read('src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts');
+  const methods = source.slice(source.indexOf('private _replaceHostConnection('), source.indexOf('override dispose(): void'))
+    + source.slice(source.indexOf('private _onHandshake('), source.indexOf('private _queryAndRegisterProviders('));
+  const timers = new Map();
+  const sockets = [];
+  const warnings = [];
+  const Fixture = compile('class Fixture { ' + methods + ' }', {
+    WebSocket: class { constructor(url) { this.url = url; sockets.push(this); } },
+    runtimeErrors: { record() {} },
+    startupSpan: () => ({ ready() {}, failed() {} }),
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+  });
+  const host = new Fixture();
+  for (const key of ['_extensionMessageRequests', '_registeredCommands', '_decorationTypes', '_statusBarItems',
+    '_langConfigDisposables', '_webviewPanels', '_webviewViewDisposables', '_activeProgressResolvers',
+    '_activeWatches', '_hostDocumentVersions', '_modelContentListeners', '_trackedEditors', '_pendingInstalledExtensions']) {
+    host[key] = new Map();
+  }
+  host._virtualDocuments = { clearAndDisposeAll() {} };
+  host._providerRegistrations = [];
+  host._webviewViewsToRestore = new Set();
+  host._store = { isDisposed: false };
+  host._reconnectAttempts = 0;
+  host.logService = { info() {}, warn() {} };
+  host.notificationService = { status: text => warnings.push(text) };
+  const calls = [];
+  host._sendWorkspaceFolders = () => calls.push('workspace');
+  const uri = 'file:///repo/file.ts';
+  host._modelContentListeners.set('wasm-change-' + uri, { dispose() { calls.push('stop-wasm'); } });
+  host._rejectPending = () => calls.push('reject');
+  host._request = async type => { calls.push(type); return { commands: [], webviewViewProviders: [] }; };
+  host._syncOpenDocuments = () => calls.push('documents');
+  host._syncActiveEditor = () => calls.push('editor');
+  host._startEditorTracking = () => {};
+  host._onCommandRegistered = id => host._registeredCommands.set(id, { dispose() { calls.push('dispose'); } });
+  const id = 'office.gitHistory.view';
+  const handshake = { extensionCount: 1, extensions: [{ id: 'fixture.history', commands: [id] }] };
+  host._send = msg => calls.push(msg.type);
+  host._nextId = () => 1;
+  host._connect('ws://127.0.0.1:32100/');
+  for (const delay of [1000, 1000, 2000, 4000, undefined]) {
+    const socket = sockets.at(-1);
+    expect(new URL(socket.url).port).toBe('32100');
+    calls.length = 0;
+    socket.onopen();
+    await host._onHandshake(handshake);
+    expect(host._registeredCommands.has(id)).toBe(true);
+    if (sockets.length > 1) {
+      expect(calls).toEqual(['workspace', 'getExtensionState', 'documents', 'editor', 'activateExtension']);
+    }
+    // The second worker stayed healthy before it exited. It should have
+    // another full retry budget, unlike the rapid crashes that follow.
+    if (sockets.length === 2) host._workerReadySince = Date.now() - 60000;
+    host._hostDocumentVersions.set(uri, 1);
+    host._modelContentListeners.set(uri, { dispose() { calls.push('untrack'); } });
+    socket.onclose({ code: 4001 });
+    expect(host._workerReady).toBe(false);
+    expect(host._registeredCommands.has(id)).toBe(false);
+    expect(calls).toContain('reject');
+    expect(calls).toContain('dispose');
+    expect(calls).toContain('untrack');
+    expect(calls).not.toContain('stop-wasm');
+    expect([...host._modelContentListeners.keys()]).toEqual(['wasm-change-' + uri]);
+    const retry = host._reconnectTimer;
+    expect(timers.get(retry)).toBe(delay);
+    if (retry) { timers.delete(retry); retry(); }
+  }
+  expect(sockets).toHaveLength(5);
+  expect(warnings.at(-1)).toContain('Restart Extension Host');
+});

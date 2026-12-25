@@ -5320,9 +5320,14 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
   });
 
   const supervisorWatch = require('./supervisor-watch.cjs').createSupervisorWatch();
+  let heartbeatOverdue = false;
   process.on('message', (msg) => {
     if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'sidex:supervisor-heartbeat') { supervisorWatch.heartbeat(); return; }
+    if (msg.type === 'sidex:supervisor-heartbeat') {
+      heartbeatOverdue = false;
+      supervisorWatch.heartbeat();
+      return;
+    }
     if (msg.type === 'sidex:supervisor-shutdown') { void shutdown('supervisor requested shutdown'); return; }
     const send = reply => { if (reply && process.connected && process.send) process.send({ type: 'sidex:host-reply', reply }); };
     const fail = () => {
@@ -5354,7 +5359,12 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
   };
   const parentPid = Number(process.env.SIDEX_SUPERVISOR_PID);
   const parentWatch = setInterval(() => {
-    if (supervisorWatch.expired()) { shutdown('supervisor heartbeat expired'); return; }
+    // A synchronous extension can block this event loop for seconds. The
+    // overdue timer may run before IPC drains the queued heartbeats.
+    if (supervisorWatch.expired()) {
+      if (heartbeatOverdue) { shutdown('supervisor heartbeat expired'); return; }
+      heartbeatOverdue = true;
+    }
     if (!Number.isSafeInteger(parentPid) || parentPid <= 0) return;
     try { process.kill(parentPid, 0); }
     catch (error) {

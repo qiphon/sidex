@@ -168,7 +168,6 @@ class ExtensionHostManager {
   constructor() {
     this._sharedEntry = null;
     this._connectionToken = crypto.randomUUID();
-    this._listeners = new Set();
   }
 
   get connectionToken() {
@@ -179,6 +178,7 @@ class ExtensionHostManager {
     if (this._sharedEntry && this._sharedEntry.child.connected) {
       return this._sharedEntry;
     }
+    if (this._sharedEntry) this._retireWorker(this._sharedEntry);
 
     const reconnectionToken = crypto.randomUUID();
     const initDataFile = path.join(os.tmpdir(), `sidex-host-${reconnectionToken}.json`);
@@ -224,28 +224,23 @@ class ExtensionHostManager {
     };
     const heartbeat = setInterval(sendHeartbeat, 250);
     heartbeat.unref?.();
-    const entry = { child, reconnectionToken, initData, cleanup: () => { clearInterval(heartbeat); cleanup(); } };
+    const entry = { child, listeners: new Set(), cleanup: () => { clearInterval(heartbeat); cleanup(); } };
     this._sharedEntry = entry;
 
+    child.once('disconnect', () => this._retireWorker(entry));
     child.on('exit', (code, signal) => {
-      entry.cleanup();
       log(`ext-host process <${child.pid}> exited: code=${code} signal=${signal}`);
-      if (this._sharedEntry === entry) {
-        this._sharedEntry = null;
-      }
+      this._retireWorker(entry);
     });
 
     child.on('error', (err) => {
-      entry.cleanup();
       log(`ext-host process error: ${err.message}`);
-      if (this._sharedEntry === entry) {
-        this._sharedEntry = null;
-      }
+      this._retireWorker(entry);
     });
 
     child.on('message', (msg) => {
       if (msg?.type === 'VSCODE_EXTHOST_IPC_READY') sendHeartbeat();
-      for (const listener of this._listeners) {
+      for (const listener of entry.listeners) {
         try {
           listener(msg);
         } catch {}
@@ -265,27 +260,35 @@ class ExtensionHostManager {
     return entry;
   }
 
-  addMessageListener(listener) {
-    this._listeners.add(listener);
-  }
-
-  removeMessageListener(listener) {
-    this._listeners.delete(listener);
-  }
-
-  sendToHost(msg) {
-    if (this._sharedEntry && this._sharedEntry.child.connected) {
-      this._sharedEntry.child.send(msg);
-      return true;
+  _retireWorker(entry) {
+    if (entry !== this._sharedEntry) return;
+    this._sharedEntry = null;
+    entry.cleanup();
+    // A live WebSocket does not imply a live worker. Each window must
+    // handshake again, including clients with no pending requests.
+    for (const listener of entry.listeners) {
+      listener({ type: 'sidex:worker-disconnected' });
     }
-    return false;
+    entry.listeners.clear();
+  }
+
+  sendToHost(entry, msg) {
+    if (this._sharedEntry !== entry) return;
+    if (!entry.child.connected) return this._retireWorker(entry);
+    try {
+      entry.child.send(msg, error => {
+        if (error) this._retireWorker(entry);
+      });
+    } catch {
+      this._retireWorker(entry);
+    }
   }
 
   async shutdown() {
     const entry = this._sharedEntry;
     this._sharedEntry = null;
-    this._listeners.clear();
     if (!entry) return;
+    entry.listeners.clear();
     const child = entry.child;
     try {
       if (child.exitCode !== null || child.signalCode !== null) return;
@@ -364,7 +367,7 @@ class ClientConnection {
     const reconnectionToken = crypto.randomUUID();
     const connectionToken = hostManager.connectionToken;
 
-    hostManager.getOrCreateSharedProcess(initData);
+    this._worker = hostManager.getOrCreateSharedProcess(initData);
     this._setupIPC();
 
     this._sendJson({
@@ -439,6 +442,15 @@ class ClientConnection {
 
   _setupIPC() {
     this._messageListener = (msg) => {
+      if (msg?.type === 'sidex:worker-disconnected') {
+        this._dispose();
+        // Private close code consumed by the desktop reconnect handler.
+        const code = Buffer.alloc(2);
+        code.writeUInt16BE(4001);
+        try { this._socket.end(encodeFrame(0x08, code)); }
+        catch { this._socket.destroy(); }
+        return;
+      }
       if (msg && msg.type === 'VSCODE_EXTHOST_IPC_READY') {
         return;
       }
@@ -466,12 +478,12 @@ class ClientConnection {
       }
     };
 
-    hostManager.addMessageListener(this._messageListener);
+    this._worker.listeners.add(this._messageListener);
   }
 
   _onData(chunk) {
     this._buffer = Buffer.concat([this._buffer, chunk]);
-    while (true) {
+    while (!this._disposed) {
       const frame = decodeFrame(this._buffer);
       if (!frame) {
         break;
@@ -561,13 +573,7 @@ class ClientConnection {
     if (id !== undefined) {
       this._pendingClientIds.add(id);
     }
-    const sent = hostManager.sendToHost({ ...msg, _clientId: id });
-    if (!sent) {
-      if (id !== undefined) {
-        this._pendingClientIds.delete(id);
-      }
-      this._sendJson({ id, error: 'extension host not connected' });
-    }
+    hostManager.sendToHost(this._worker, { ...msg, _clientId: id });
   }
 
   _sendJson(obj) {
@@ -592,7 +598,7 @@ class ClientConnection {
     }
     this._disposed = true;
     if (this._messageListener) {
-      hostManager.removeMessageListener(this._messageListener);
+      this._worker.listeners.delete(this._messageListener);
       this._messageListener = null;
     }
     this._pendingClientIds.clear();

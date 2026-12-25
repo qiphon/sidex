@@ -10,6 +10,7 @@ import { DisposableMap, Disposable, IDisposable, toDisposable } from '../../../.
 import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import type { IWorkbenchContribution } from '../../../common/contributions.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
+import { ILanguageService } from '../../../../editor/common/languages/language.js';
 import { ILanguageFeaturesService } from '../../../../editor/common/services/languageFeatures.js';
 import { IModelService } from '../../../../editor/common/services/model.js';
 import { IMarkerService, MarkerSeverity } from '../../../../platform/markers/common/markers.js';
@@ -180,6 +181,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _connected = false;
 	private _handshakeSeen = false;
 	private _workerReady = false;
+	private _workerReadySince = 0;
 	private _desktopRestart: Promise<void> | undefined;
 	private _restartedSessionId: string | undefined;
 	private _restartWorkerReady: DeferredPromise<boolean> | undefined;
@@ -213,6 +215,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	constructor(
 		@IFileService private readonly fileService: IFileService,
 		@ILogService private readonly logService: ILogService,
+		@ILanguageService private readonly languageService: ILanguageService,
 		@ILanguageFeaturesService private readonly languageFeatures: ILanguageFeaturesService,
 		@ITextModelService private readonly textModelResolver: ITextModelService,
 		@IModelService private readonly modelService: IModelService,
@@ -1014,8 +1017,6 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		clearTimeout(this._reconnectTimer);
 		this._reconnectTimer = undefined;
 		clearTimeout(this._handshakeTimer);
-		clearTimeout(this._capabilityRetryTimer);
-		this._capabilityRetryTimer = undefined;
 		const oldSocket = this._ws;
 		this._ws = undefined;
 		this._connected = false;
@@ -1025,6 +1026,13 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		oldSocket?.close();
 		this._rejectPending('extension host restarted');
 		this._extensionMessageRequests.clear();
+		this._clearWorkerState();
+		this._connect(`ws://127.0.0.1:${port}/`);
+	}
+
+	private _clearWorkerState(): void {
+		clearTimeout(this._capabilityRetryTimer);
+		this._capabilityRetryTimer = undefined;
 		this._registeredCommands.forEach(registration => registration.dispose());
 		this._registeredCommands.clear();
 		this._typeOverrideInstalled = false;
@@ -1047,12 +1055,16 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		for (const watcherId of this._activeWatches.keys()) {
 			this._onStopFileWatch(watcherId);
 		}
+		// Native and WASM listeners share the map but outlive the JS worker.
+		for (const uri of this._hostDocumentVersions.keys()) {
+			this._modelContentListeners.get(uri)?.dispose();
+			this._modelContentListeners.delete(uri);
+		}
 		this._hostDocumentVersions.clear();
 		this._trackedEditors.forEach(entry => entry.listeners.forEach(listener => listener.dispose()));
 		this._trackedEditors.clear();
 		this._activeTrackedEditorId = null;
 		this._initialEditorsDeltaSent = false;
-		this._connect(`ws://127.0.0.1:${port}/`);
 	}
 
 	private _connect(endpoint: string): void {
@@ -1099,9 +1111,19 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._ws = undefined;
 				this._connected = false;
 				this._handshakeSeen = false;
+				// A worker can acknowledge readiness and then crash during activation.
+				// Only a stable session replenishes the reconnect budget.
+				if (this._workerReady && Date.now() - this._workerReadySince >= 30000) {
+					this._reconnectAttempts = 0;
+				}
+				this._workerReady = false;
 				this._capabilitiesQueried = false;
 				this._extensionMessageRequests.clear();
 				this._rejectPending('connection closed');
+				if (code === 4001) { // server.cjs lost the worker behind this socket
+					this.logService.warn('[ExtHost] Extension worker disconnected; clearing stale registrations');
+					this._clearWorkerState();
+				}
 				this._scheduleReconnect();
 			};
 
@@ -1113,7 +1135,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private _scheduleReconnect(): void {
-		if (this._reconnectTimer || !this._port || this._reconnectAttempts >= 3) {
+		if (this._reconnectTimer || !this._port || this._store.isDisposed) {
+			return;
+		}
+		if (this._reconnectAttempts >= 3) {
+			this.notificationService.status('扩展宿主多次断开，请运行 Developer: Restart Extension Host。', { hideAfter: 10000 });
 			return;
 		}
 		this._reconnectAttempts++;
@@ -1786,7 +1812,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 		// A fresh supervisor has no panels to clear. Resetting it from another
 		// window would close panels that had already reopened after the restart.
-		if (!this._restartedSessionId) {
+		if (!this._restartedSessionId && !this._reconnectAttempts) {
 			void this._request('resetPanels', {}, { timeoutMs: 3000, allowBeforeHandshake: true }).catch(() => {});
 		}
 		for (const extension of msg.extensions) {
@@ -1849,7 +1875,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				}
 				const kiloCmds = state.commands.filter(c => c.startsWith('kilo-code'));
 				this._workerReady = true;
-				this._reconnectAttempts = 0;
+				this._workerReadySince = Date.now();
 				for (const [key, result] of this._pendingInstalledExtensions) {
 					this._pendingInstalledExtensions.delete(key);
 					void this._hotLoadInstalledExtension(result);
