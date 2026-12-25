@@ -18,6 +18,28 @@ pub fn startup_report(service: String, state: String, elapsed_ms: u64) -> Result
     Ok(())
 }
 
+/// The webview may only send known labels, never raw exception text.
+#[tauri::command]
+pub fn runtime_error_report(operation: &str, reason: &str) -> Result<(), String> {
+    const OPERATIONS: &[&str] = &[
+        "window.error", "window.rejection", "window.boot", "window.command",
+        "file.stat", "file.list", "file.read", "file.write", "file.mkdir", "file.delete", "file.rename",
+        "extension.bootstrap", "extension.connect", "extension.handshake", "extension.message", "extension.install",
+        "terminal.spawn", "terminal.write", "debug.spawn", "debug.send",
+        "update.bootstrap", "update.actions", "update.release", "update.download", "update.apply", "update.install",
+        "self-check.ai", "self-check.export",
+    ];
+    const REASONS: &[&str] = &[
+        "permission", "not-found", "disk-full", "timeout", "network", "rate-limit",
+        "unauthorized", "forbidden", "signature", "invalid-data", "type-error", "unknown",
+    ];
+    if !OPERATIONS.contains(&operation) || !REASONS.contains(&reason) {
+        return Err("invalid runtime error metadata".into());
+    }
+    log::error!(target: "sidex_navigation", "[SideXError] operation={operation} reason={reason}");
+    Ok(())
+}
+
 const DEFAULT_MAX_LOG_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
 
 #[tauri::command]
@@ -261,4 +283,16 @@ pub fn log_clear(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod runtime_error_tests {
+    use super::runtime_error_report;
+
+    #[test]
+    fn accepts_only_known_runtime_error_fields() {
+        assert!(runtime_error_report("file.write", "permission").is_ok());
+        assert!(runtime_error_report("file.write\n[SideXError]", "unknown").is_err());
+        assert!(runtime_error_report("window.error", "private text").is_err());
+    }
 }

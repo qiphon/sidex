@@ -3,7 +3,7 @@ export class TerminalInputQueue {
 	private writing = false;
 	private closed = false;
 
-	constructor(private readonly write: (data: string) => Promise<unknown>, private readonly onError: () => void) {}
+	constructor(private readonly write: (data: string) => Promise<unknown>, private readonly onError: (error: unknown) => void) {}
 
 	input(data: string): void {
 		if (this.closed || !data) { return; }
@@ -24,8 +24,8 @@ export class TerminalInputQueue {
 				this.pending = '';
 				await this.write(data);
 			}
-		} catch {
-			if (!this.closed) { this.onError(); }
+		} catch (error) {
+			if (!this.closed) { this.onError(error); }
 		} finally {
 			this.writing = false;
 			if (this.pending) { void this.flush(); }

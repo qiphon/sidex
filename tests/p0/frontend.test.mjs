@@ -285,3 +285,18 @@ test('P0.5 workspace switch indexes new root, disposal prevents new work', { tim
   await controller.refresh();
   assert.deepEqual(calls, [['build', '/workspace/a'], ['build', '/workspace/b'], ['refresh', '/workspace/b']]);
 });
+
+test('file write failures still reject and forward only safe error metadata', async () => {
+  const { instance, resource } = provider();
+  const prior = globalThis.__TAURI_INTERNALS__;
+  const reports = [];
+  globalThis.__TAURI_INTERNALS__ = { invoke: async (cmd, args) => reports.push([cmd, args]) };
+  transport = async () => { throw Error('Permission denied /private/file'); };
+  try {
+    await assert.rejects(instance.writeFile(resource, Uint8Array.of(1), {}));
+    assert.deepEqual(reports, [['runtime_error_report', { operation: 'file.write', reason: 'permission' }]]);
+  } finally {
+    globalThis.__TAURI_INTERNALS__ = prior;
+    instance.dispose();
+  }
+});

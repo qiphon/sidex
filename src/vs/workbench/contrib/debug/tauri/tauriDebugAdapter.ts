@@ -4,6 +4,7 @@
  *  DAP wire protocol (Content-Length header framing over stdin/stdout).
  *--------------------------------------------------------------------------------------------*/
 
+import { runtimeErrors } from '../../../../../runtime-errors.js';
 import { AbstractDebugAdapter } from '../common/abstractDebugAdapter.js';
 import { IDebugAdapterExecutable } from '../common/debug.js';
 
@@ -63,6 +64,15 @@ export class TauriExecutableDebugAdapter extends AbstractDebugAdapter {
 	}
 
 	async startSession(): Promise<void> {
+		try {
+			await this.startAdapter();
+		} catch (error) {
+			runtimeErrors.record('debug.spawn', error);
+			throw error;
+		}
+	}
+
+	private async startAdapter(): Promise<void> {
 		const invoke = getTauriInvoke();
 		const listen = getTauriListen();
 
@@ -113,6 +123,7 @@ export class TauriExecutableDebugAdapter extends AbstractDebugAdapter {
 			adapterId: this.adapterId,
 			data: wire
 		}).catch((err: unknown) => {
+			runtimeErrors.record('debug.send', err);
 			this._onError.fire(new Error(String(err)));
 		});
 	}

@@ -1,3 +1,4 @@
+import { runtimeErrors } from './runtime-errors.js';
 import { startupSpan } from './startup-log.js';
 
 export const TOKENIZATION_KEY = 'editor.maxTokenizationLineLength';
@@ -91,7 +92,11 @@ export class SelfCheck {
 					if (typeof summary !== 'string' || !summary.trim()) { throw new Error('No summary'); }
 					result.ai = { state: 'ready', summary: summary.slice(0, 4000) };
 					aiTrace.ready();
-				} catch { result.ai = { state: 'unavailable' }; aiTrace.failed(); }
+				} catch (error) {
+					runtimeErrors.record('self-check.ai', error);
+					result.ai = { state: 'unavailable' };
+					aiTrace.failed();
+				}
 			}
 		} catch { result.ai = { state: 'unavailable' }; }
 		this.report = result;

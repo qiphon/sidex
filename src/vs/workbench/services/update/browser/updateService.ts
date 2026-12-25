@@ -14,6 +14,7 @@ export interface IUpdateProvider {
 	checkForUpdate(): Promise<boolean>;
 }
 
+import { runtimeErrors } from '../../../../../runtime-errors.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
@@ -100,7 +101,7 @@ export class SidexUpdateService implements IUpdateService {
 				this.setState(State.Idle(UpdateType.Archive));
 			}
 		} catch (err) {
-			console.error('[sidex-update] bootstrap failed:', err);
+			runtimeErrors.record('update.bootstrap', err);
 			this.setState(State.Idle(UpdateType.Archive));
 		}
 	}
@@ -129,6 +130,7 @@ export class SidexUpdateService implements IUpdateService {
 	}
 
 	async checkForUpdates(explicit: boolean, channel = this.downloadChannel): Promise<void> {
+		const operation = channel === 'actions' ? 'update.actions' : 'update.release';
 		this.lastStatus = '';
 		this.showStatus(channel === 'actions' ? '正在检查 SideX Actions 更新…' : '正在检查 SideX 更新…');
 		const tauri = await this._tauriReady;
@@ -139,13 +141,15 @@ export class SidexUpdateService implements IUpdateService {
 		try {
 			const result = await tauri.core.invoke<unknown>('update_check', { explicit, channel });
 			if (!isState(result)) {
+				runtimeErrors.record(operation, 'invalid response');
 				this.showStatus('SideX 更新服务返回异常，请稍后重试。');
 				return;
 			}
+			if (result.type === StateType.Idle && result.error) { runtimeErrors.record(operation, result.error); }
 			this.showStatus(updateMessage(result));
 			this.setState(result);
 		} catch (err) {
-			console.info('[sidex-update] check failed:', err);
+			runtimeErrors.record(operation, err);
 			this.showStatus(channel === 'actions' ? 'SideX Actions 更新检查失败，请查看日志。' : 'SideX 更新检查失败，请稍后重试。');
 		}
 	}
@@ -162,7 +166,7 @@ export class SidexUpdateService implements IUpdateService {
 		try {
 			await tauri.core.invoke('update_download', { explicit });
 		} catch (err) {
-			console.error('[sidex-update] download failed:', err);
+			runtimeErrors.record('update.download', err);
 		}
 	}
 
@@ -174,7 +178,7 @@ export class SidexUpdateService implements IUpdateService {
 		try {
 			await tauri.core.invoke('update_apply');
 		} catch (err) {
-			console.error('[sidex-update] apply failed:', err);
+			runtimeErrors.record('update.apply', err);
 		}
 	}
 
@@ -193,7 +197,7 @@ export class SidexUpdateService implements IUpdateService {
 		} catch (err) {
 			try { globalThis.localStorage?.removeItem(pendingVersionKey); } catch { /* Storage may be disabled. */ }
 			this.showStatus(`SideX 安装更新失败，应用仍在运行。${String(err)}`);
-			console.error('[sidex-update] quit-and-install failed:', err);
+			runtimeErrors.record('update.install', err);
 		}
 	}
 

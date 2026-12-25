@@ -1,9 +1,46 @@
 import type { SettingsSection } from '../sidexSettingsPanel.js';
 import { getSelfCheck } from '../../selfCheckContribution.js';
 import { showConfirmDialog } from '../../components/confirmDialog.js';
+import { operations, reasons, runtimeErrors } from '../../../../../../../runtime-errors.js';
 import { startupSpan } from '../../../../../../../startup-log.js';
 
 type Invoke = ((command: string, args?: Record<string, unknown>) => Promise<unknown>) | null;
+
+function renderRecentErrors(container: HTMLElement): void {
+	const details = document.createElement('details');
+	details.style.margin = '12px 0';
+	const heading = document.createElement('summary');
+	heading.textContent = '近期错误日志（当前窗口）';
+	heading.style.cursor = 'pointer';
+	const help = document.createElement('p');
+	help.textContent = '保留最近 100 条，10 秒内同类错误合并计数。仅本地查看，不参与 AI 分析或报告导出。';
+	const controls = document.createElement('div');
+	controls.style.cssText = 'display:flex;gap:8px';
+	const search = document.createElement('input');
+	search.type = 'search';
+	search.placeholder = '搜索操作或原因，如 保存文件、权限、update.actions';
+	search.setAttribute('aria-label', '搜索近期错误日志');
+	search.style.cssText = 'flex:1;min-width:0;padding:4px 8px;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border,transparent)';
+	const refresh = document.createElement('button');
+	refresh.type = 'button';
+	refresh.className = 'monaco-button';
+	refresh.style.width = 'auto';
+	refresh.textContent = '刷新';
+	const output = document.createElement('pre');
+	output.style.cssText = 'max-height:280px;overflow:auto;white-space:pre-wrap;user-select:text;font:inherit;line-height:1.6';
+	const show = () => {
+		const entries = runtimeErrors.search(search.value);
+		output.textContent = entries.map(({ time, operation, reason, count }) =>
+			`${new Date(time).toLocaleString()}  ${operations[operation]} ×${count}\n${operation} · ${reason}  ${reasons[reason]}`
+		).join('\n\n') || (search.value.trim() ? '没有匹配的错误。' : '当前窗口暂无错误记录。');
+	};
+	refresh.onclick = show;
+	search.oninput = show;
+	details.ontoggle = () => { if (details.open) { show(); } };
+	controls.append(search, refresh);
+	details.append(heading, help, controls, output);
+	container.appendChild(details);
+}
 
 export class SelfCheckSection implements SettingsSection {
 	private unsubscribe?: () => void;
@@ -16,6 +53,7 @@ export class SelfCheckSection implements SettingsSection {
 		const description = document.createElement('p');
 		description.textContent = '启动后自动检查本地 AI 服务、扩展服务和编辑器配置。报告不含项目文件、原始日志或凭据。';
 		container.appendChild(description);
+		renderRecentErrors(container);
 		const check = getSelfCheck();
 		const invoke = this.invoke;
 		if (!check || !invoke) { container.append('自检服务尚未初始化，请稍后重新打开设置。'); return; }
@@ -56,7 +94,11 @@ export class SelfCheckSection implements SettingsSection {
 				const path = await save({ defaultPath: 'sidex-self-check.json', filters: [{ name: 'JSON', extensions: ['json'] }] });
 				if (path) { await invoke('write_file', { path, content: JSON.stringify(report, null, 2) }); status.textContent = '报告已导出。'; }
 				trace.ready();
-			} catch { trace.failed(); status.textContent = '报告导出失败。'; }
+			} catch (error) {
+				runtimeErrors.record('self-check.export', error);
+				trace.failed();
+				status.textContent = '报告导出失败。';
+			}
 			finally { exportReport.disabled = !check.report; }
 		});
 		container.appendChild(actions);

@@ -1,3 +1,4 @@
+import { runtimeErrors } from '../../../../../runtime-errors.js';
 import { localize } from '../../../../nls.js';
 import { modulePathAtPosition } from '../../../../editor/common/core/modulePathAt.js';
 import { importedBinding, offlineModule } from './offlineDefinition.js';
@@ -320,6 +321,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				}
 			}
 		} catch (error) {
+			runtimeErrors.record('extension.bootstrap', error);
 			this.logService.warn(`[ExtHost] platform bootstrap failed stage=${stage} elapsed_ms=${Date.now() - started}`, error);
 		} finally {
 			clearTimeout(pending);
@@ -394,6 +396,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				}
 				return;
 			}
+			runtimeErrors.record('extension.install', err);
 			this.logService.warn(`[ExtHost] Failed to hot-load ${extId}: ${err?.message ?? err}`);
 		}
 	}
@@ -1080,7 +1083,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				if (this._ws !== ws) { return; }
 				try {
 					this._handleMessage(JSON.parse(event.data as string));
-				} catch { /* ignore malformed messages */ }
+				} catch (error) { runtimeErrors.record('extension.message', error); }
 			};
 
 			ws.onerror = () => { /* handled by onclose */ };
@@ -1088,6 +1091,10 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			ws.onclose = ({ code }) => {
 				if (this._ws !== ws) { return; }
 				clearTimeout(this._handshakeTimer);
+				if (code !== 1000 && code !== 1001 && !this._store.isDisposed) {
+					const stage = this._connected && !this._handshakeSeen ? 'extension.handshake' : 'extension.connect';
+					runtimeErrors.record(stage, 'connection closed');
+				}
 				this.logService.info(`[ExtHost] WebSocket closed code=${code} opened=${this._connected} handshake_received=${this._handshakeSeen}`);
 				this._ws = undefined;
 				this._connected = false;
@@ -1098,7 +1105,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._scheduleReconnect();
 			};
 
-		} catch {
+		} catch (error) {
+			runtimeErrors.record('extension.connect', error);
 			this.logService.warn('[ExtHost] Could not open the JS extension host WebSocket');
 			this._scheduleReconnect();
 		}

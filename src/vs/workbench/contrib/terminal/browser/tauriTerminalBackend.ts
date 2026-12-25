@@ -3,6 +3,7 @@
  *  Bridges VSCode's terminal infrastructure to Tauri's PTY commands.
  *--------------------------------------------------------------------------------------------*/
 
+import { runtimeErrors } from '../../../../../runtime-errors.js';
 import { TerminalInputQueue } from './terminalInputQueue.js';
 import { terminalShellArgs } from '../../../../../terminal-shell-args.js';
 import { Emitter } from '../../../../base/common/event.js';
@@ -88,7 +89,7 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 
 	private readonly _inputQueue = new TerminalInputQueue(
 		data => _invoke!('terminal_write', { terminalId: this._backendId, data }),
-		() => console.warn('[SideX Terminal] Failed to write terminal input')
+		error => runtimeErrors.record('terminal.write', error)
 	);
 	private _backendId: number | undefined;
 	private _unlisten: (() => void) | undefined;
@@ -186,7 +187,7 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 
 			return undefined;
 		} catch (e: any) {
-			console.error('[SideX Terminal] Failed to spawn:', e);
+			runtimeErrors.record('terminal.spawn', e);
 			return { message: e?.message || 'Failed to spawn terminal' };
 		}
 	}

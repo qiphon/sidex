@@ -969,6 +969,7 @@ pub fn run() {
             commands::textmate_release_stack,
             commands::log_create_logger,
             commands::startup_report,
+            commands::runtime_error_report,
             commands::log_write,
             commands::log_set_level,
             commands::log_flush,

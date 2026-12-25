@@ -1,3 +1,4 @@
+import { RuntimeErrors } from '../../src/runtime-errors.ts';
 import assert from "node:assert/strict";
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
@@ -12,6 +13,8 @@ const types = ['uninitialized', 'idle', 'disabled', 'checking for updates', 'ava
 const StateType = Object.fromEntries(types.map(t => [t.replace(/(^| )\w/g, s => s.trim().toUpperCase()), t]));
 function harness(check, missing = false, storage, channel) {
   const messages = [];
+  const diagnostics = [];
+  const runtimeErrors = new RuntimeErrors(data => diagnostics.push(data));
   let emit;
   const record = message => { messages.push(message); return { close() {} }; };
   const fake = {
@@ -24,11 +27,11 @@ function harness(check, missing = false, storage, channel) {
   const exports = {};
   new Function('exports', 'globalThis', 'require', outputText)(exports, { localStorage: storage }, id => {
     if (missing && id.startsWith('@tauri-apps')) { throw Error('missing'); }
-    return fake;
+    return id.endsWith("runtime-errors.js") ? { runtimeErrors } : fake;
   });
   const service = new exports.SidexUpdateService({ status: record, info: record, error: record, warn: record },
     { getValue: key => key === 'update.downloadChannel' ? channel : undefined });
-  return { service, messages };
+  return { service, messages, diagnostics };
 }
 for (const explicit of [false, true]) {
   test('check shows start and every result, explicit=' + explicit, async () => {
@@ -166,4 +169,10 @@ test('channel picker persists a user choice but neither cancellation nor a one-o
   choice = 'actions';
   await actions.get('sidex.update.selectChannel').run(accessor);
   expect(changes).toEqual([['update.downloadChannel', 'actions', 'user']]);
+});
+
+test('Actions failures are classified without passing the download URL to diagnostics', async () => {
+  const { service, diagnostics } = harness(() => { throw Error('HTTP 403 https://example.org/?token=secret'); });
+  await service.checkForUpdates(true, 'actions');
+  expect(diagnostics).toEqual([{ operation: 'update.actions', reason: 'forbidden' }]);
 });

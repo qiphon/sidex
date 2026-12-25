@@ -4,10 +4,13 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { loadNlsMessages } from './nls-loader.js';
+import { installErrorListeners, runtimeErrors } from './runtime-errors.js';
 import { startupSpan } from './startup-log.js';
 import { URI, UriComponents } from './vs/base/common/uri.js';
 import { Event, Emitter } from './vs/base/common/event.js';
 import type { IURLCallbackProvider } from './vs/workbench/services/url/browser/urlService.js';
+
+installErrorListeners(window);
 
 async function sidexOpenFolder() {
 	try {
@@ -617,6 +620,7 @@ function setupMenuActions(executeCommand: (commandId: string) => Promise<unknown
 			const event = new CustomEvent('sidex-command', { detail: { commandId } });
 			window.dispatchEvent(event);
 		} catch (e) {
+			runtimeErrors.record('window.command', e);
 			console.error(`[SideX] Failed to execute menu command ${commandId}:`, e);
 		}
 	};
@@ -645,6 +649,7 @@ function setupMenuActions(executeCommand: (commandId: string) => Promise<unknown
 		try {
 			await executeCommand(commandId);
 		} catch (err) {
+			runtimeErrors.record('window.command', err);
 			console.error(`[SideX] Command ${commandId} failed:`, err);
 		}
 	});
@@ -754,6 +759,7 @@ async function updateNativeMenuLabels() {
 }
 
 boot().catch(err => {
+	runtimeErrors.record('window.boot', err);
 	console.error('[SideX] Fatal:', err);
 	const container = document.createElement('div');
 	container.style.cssText = 'padding:40px;color:#ccc;font-family:system-ui';

@@ -4,6 +4,7 @@
  *  Rust backend via `invoke()` from @tauri-apps/api/core.
  *--------------------------------------------------------------------------------------------*/
 
+import { runtimeErrors } from '../../../../runtime-errors.js';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { URI } from '../../../base/common/uri.js';
@@ -144,7 +145,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 			const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
 			const isNotFound = /no such file|not found|ENOENT/i.test(msg);
 			if (!isNotFound) {
-				console.debug('[SideX-FS] stat failed:', path, err);
+				runtimeErrors.record('file.stat', err);
 			}
 			throw TauriFileSystemProvider.toError(err, resource, FileSystemProviderErrorCode.FileNotFound);
 		}
@@ -176,7 +177,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 			const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
 			const isNotFound = /no such file|not found|ENOENT/i.test(msg);
 			if (!isNotFound) {
-				console.debug('[SideX-FS] readdir failed:', path, err);
+				runtimeErrors.record('file.list', err);
 			}
 			throw TauriFileSystemProvider.toError(err, resource, FileSystemProviderErrorCode.FileNotFound);
 		}
@@ -200,6 +201,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 		try {
 			bytes = await invoke<number[] | ArrayBuffer>('read_file_binary', { path });
 		} catch (err) {
+			runtimeErrors.record('file.read', err);
 			throw TauriFileSystemProvider.toError(err, resource, FileSystemProviderErrorCode.FileNotFound);
 		}
 		return bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : Uint8Array.from(bytes);
@@ -225,7 +227,11 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 					if (chunk.length < length) { break; }
 				}
 				stream.end();
-			} catch (error) { stream.error(TauriFileSystemProvider.toError(error, resource, FileSystemProviderErrorCode.Unknown)); stream.end(); }
+			} catch (error) {
+				if (!token.isCancellationRequested) { runtimeErrors.record('file.read', error); }
+				stream.error(TauriFileSystemProvider.toError(error, resource, FileSystemProviderErrorCode.Unknown));
+				stream.end();
+			}
 		})();
 		return stream;
 	}
@@ -235,6 +241,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 		try {
 			await invoke('write_file_binary', content, { headers: { 'x-sidex-path': encodeURIComponent(path) } });
 		} catch (err) {
+			runtimeErrors.record('file.write', err);
 			throw TauriFileSystemProvider.toError(err, resource, FileSystemProviderErrorCode.Unknown);
 		}
 	}
@@ -244,6 +251,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 		try {
 			await invoke('mkdir', { path, recursive: true });
 		} catch (err) {
+			runtimeErrors.record('file.mkdir', err);
 			throw TauriFileSystemProvider.toError(err, resource, FileSystemProviderErrorCode.Unknown);
 		}
 	}
@@ -253,6 +261,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 		try {
 			await invoke('remove', { path, recursive: opts.recursive });
 		} catch (err) {
+			runtimeErrors.record('file.delete', err);
 			throw TauriFileSystemProvider.toError(err, resource, FileSystemProviderErrorCode.FileNotFound);
 		}
 	}
@@ -278,6 +287,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 		try {
 			await invoke('rename', { oldPath, newPath });
 		} catch (err) {
+			runtimeErrors.record('file.rename', err);
 			throw TauriFileSystemProvider.toError(err, from, FileSystemProviderErrorCode.Unknown);
 		}
 	}

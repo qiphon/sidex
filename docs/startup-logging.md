@@ -49,3 +49,17 @@ Search for `service=definition-` to trace `definition-lookup` (provider lookup),
 ## Quick Open (Cmd/Ctrl+P)
 
 Native file discovery (`quick-open-index`) obeys workspace ignore and safe directory-pruning settings and returns untruncated candidates. The workbench shares candidate discovery between keystrokes, invalidates its snapshot when files or ignore rules change, and applies its own fuzzy scorer before taking the top 512 results. Search the log for `quick-open-query`, `quick-open-rank`, and `quick-open-open` for the query, scoring, and editor-opening stages. Cancelled searches may report `failed`; logs do not include search text or file paths.
+
+## Runtime errors
+
+Open **SideX Settings → AI 自检 → 近期错误日志（当前窗口）**. Expand the list after reproducing the problem or click **刷新**. Filter by a Chinese label such as `权限`, an operation such as `file.write`, or a reason such as `timeout`. Each entry shows the most recent local time, the operation, a suggested check and a count. The list works without AI and keeps the last 100 groups until the window reloads.
+
+In desktop release builds, search `sidex-navigation.log` for `[SideXError]` after a restart. For example:
+
+```text
+[SideXError] operation=file.write reason=permission
+[SideXError] operation=extension.handshake reason=network
+[SideXError] operation=update.actions reason=rate-limit
+```
+
+The first occurrence per operation and reason in a ten-second window is logged. Repeats increment only the in-window count. Compare the timestamp with nearby `[Startup]` and `[ExtPlatform]` events. A reason is a classification, not a confirmed root cause. Only fixed operation and reason labels are forwarded. These events do not include exception text, stacks, paths, URLs, terminal input or credentials and are excluded from AI analysis and exported self-check reports.
