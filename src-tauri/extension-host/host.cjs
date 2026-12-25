@@ -25,6 +25,30 @@ function uriPathToFsPath(uriPath) {
   return uriPath;
 }
 
+// A directory used as <base> must keep relative module imports and CSS URLs
+// working even on Tauri origins where the webview service worker is disabled.
+function webviewDirectoryUri(nativePath, roots) {
+  if (!roots?.length || !path.isAbsolute(nativePath)) return;
+  try {
+    if (!fs.statSync(nativePath).isDirectory()) return;
+    const directory = fs.realpathSync(nativePath);
+    const allowed = roots.some(root => {
+      if (root?.scheme !== 'file' || !root.fsPath) return false;
+      try {
+        const relative = path.relative(fs.realpathSync(root.fsPath), directory);
+        return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+      } catch { return false; }
+    });
+    if (!allowed) return;
+    // sidex-asset strips one leading slash and decodes the remaining path.
+    const encoded = directory.split(path.sep).map(part => encodeURIComponent(part).replace(/'/g, '%27')).join('/');
+    const resourcePath = '/' + encoded.replace(/^\//, '%2F');
+    return _isWin
+      ? new VscUri('https', 'sidex-asset.localhost', resourcePath)
+      : new VscUri('sidex-asset', 'localhost', resourcePath);
+  } catch { return undefined; }
+}
+
 const VSCODE_RESOURCE_RE = /https:\/\/file\+[^.]*\.vscode-resource\.vscode-cdn\.net(\/[^"')\s]*)/g;
 
 function extractResourcePath(url) {
@@ -500,7 +524,7 @@ class ExtensionHost extends EventEmitter {
     try {
       const handler = await this._resolveCommand(command);
       if (!handler) return { id, error: `unknown command: ${command}` };
-      const result = handler(...(args || []));
+      const result = handler(...(args || []).map(reviveCommandArgument));
       if (result && typeof result.then === 'function') {
         result
           .then((r) => this.emit('event', { id, result: r ?? null }))
@@ -736,34 +760,28 @@ class ExtensionHost extends EventEmitter {
   }
 
   _handleFileWatchEvent(id, params) {
-    const { events } = params;
-    if (!events || !Array.isArray(events)) return { id, result: true };
+    const { watcherId, events } = params;
+    const watcher = this._fileWatchers.get(watcherId);
+    if (!watcher || !Array.isArray(events)) return { id, result: true };
     for (const event of events) {
       const filePath = event.path;
+      if (!this._matchGlob(watcher, filePath)) continue;
       const kind = event.kind;
       const uri = VscUri.file(filePath);
-      for (const [, watcher] of this._fileWatchers) {
-        if (!this._matchGlob(watcher.pattern, filePath)) continue;
-        if (kind === 'created') watcher.onCreate.fire(uri);
-        else if (kind === 'modified') watcher.onChange.fire(uri);
-        else if (kind === 'deleted') watcher.onDelete.fire(uri);
-        else if (kind === 'renamed_to') watcher.onCreate.fire(uri);
-        else if (kind === 'renamed_from') watcher.onDelete.fire(uri);
-      }
+      if (kind === 'created' || kind === 'renamed_to') watcher.onCreate.fire(uri);
+      else if (kind === 'modified') watcher.onChange.fire(uri);
+      else if (kind === 'deleted' || kind === 'renamed_from') watcher.onDelete.fire(uri);
     }
     return { id, result: true };
   }
 
-  _matchGlob(pattern, filePath) {
-    if (!pattern || pattern === '**' || pattern === '**/*') return true;
-    const patternStr = typeof pattern === 'string' ? pattern : pattern.pattern || String(pattern);
-    if (patternStr === '**' || patternStr === '**/*') return true;
-    const ext = patternStr.match(/\*\*\/\*\.(\w+)$/);
-    if (ext) return filePath.endsWith('.' + ext[1]);
-    const extOnly = patternStr.match(/^\*\.(\w+)$/);
-    if (extOnly) return filePath.endsWith('.' + extOnly[1]);
-    if (patternStr.includes('/')) return filePath.includes(patternStr.replace(/\*\*/g, '').replace(/\*/g, ''));
-    return true;
+  _matchGlob(watcher, filePath) {
+    return watcher.roots.some(root => {
+      const relative = path.relative(root, filePath);
+      if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return false;
+      const candidate = watcher.absolute ? filePath : relative;
+      return watcher.glob.match(candidate.split(path.sep).join('/'));
+    });
   }
 
   _makeTextEditorProxy(uri) {
@@ -1073,9 +1091,11 @@ class ExtensionHost extends EventEmitter {
     const commands = [...registered];
     const webviewViewProviders = this._webviewViewProviders ? [...this._webviewViewProviders.keys()] : [];
     const customEditorProviders = this._customEditorProviders ? [...this._customEditorProviders.keys()] : [];
+    const virtualDocumentSchemes = this._textContentProviders ? [...this._textContentProviders.keys()] : [];
+    const treeDataProviders = Array.from(this._treeProviders, ([viewId, { canSelectMany }]) => ({ viewId, canSelectMany }));
     return {
       id,
-      result: { commands, webviewViewProviders, customEditorProviders },
+      result: { commands, webviewViewProviders, customEditorProviders, virtualDocumentSchemes, treeDataProviders },
     };
   }
 
@@ -1598,13 +1618,31 @@ class ExtensionHost extends EventEmitter {
   }
 
   async _resolveCommand(command) {
+    let contributed = false;
     if (!this._commands.has(command)) {
       for (const [id, { manifest }] of this._extensions) {
         if (!manifest.commandIds.includes(command) && !manifest.activationEvents.includes(`onCommand:${command}`)) continue;
+        contributed = true;
         if (this._failedExtensions.has(id)) throw this._failedExtensions.get(id);
         await this._activateExtension(id);
         if (this._commands.has(command)) break;
       }
+    }
+    // Some extensions finish discovering Git and registering their commands
+    // after activate() returns. Do not delay unrelated workbench commands.
+    if (contributed && !this._commands.has(command)) {
+      await new Promise(resolve => {
+        const finish = () => {
+          clearTimeout(timer);
+          this.off('event', onRegistration);
+          resolve();
+        };
+        const onRegistration = event => {
+          if (event.type === 'commandRegistered' && event.commandId === command) finish();
+        };
+        const timer = setTimeout(finish, 3000);
+        this.on('event', onRegistration);
+      });
     }
     return this._commands.get(command);
   }
@@ -1823,9 +1861,9 @@ class ExtensionHost extends EventEmitter {
     });
   }
 
-  _registerTreeProvider(viewId, provider) {
+  _registerTreeProvider(viewId, provider, canSelectMany = false) {
     this._treeProviders.get(viewId)?.dispose();
-    const state = { provider, items: new Map(), handles: new Map(), nextHandle: 0 };
+    const state = { provider, canSelectMany, items: new Map(), handles: new Map(), nextHandle: 0 };
     this._treeProviders.set(viewId, state);
     const listener = provider.onDidChangeTreeData?.(() => {
       state.items = new Map();
@@ -2065,6 +2103,17 @@ class VscSelection extends VscRange {
   get isReversed() {
     return this.anchor.isAfter(this.active);
   }
+}
+
+// URI.toJSON() only includes fsPath when it has already been accessed.
+// Revive the workbench's MarshalledId.Uri, including nested SCM arguments.
+function reviveCommandArgument(value) {
+  if (!value || typeof value !== 'object' || value instanceof VscUri) return value;
+  if (value.$mid === 1 && typeof value.scheme === 'string') return VscUri.from(value);
+  for (const key of Object.keys(value)) {
+    value[key] = reviveCommandArgument(value[key]);
+  }
+  return value;
 }
 
 class VscUri {
@@ -3177,31 +3226,29 @@ function createVscodeShim() {
     registerPortAttributesProvider: () => noopDisposable,
     createFileSystemWatcher: (globPattern, ignoreCreateEvents, ignoreChangeEvents, ignoreDeleteEvents) => {
       const id = host._nextWatcherId++;
-      const pattern = typeof globPattern === 'string' ? globPattern : globPattern?.pattern || '**/*';
-      const base =
-        typeof globPattern === 'object' && globPattern?.baseUri
-          ? globPattern.baseUri.fsPath || globPattern.base || ''
-          : '';
+      const rawPattern = typeof globPattern === 'string' ? globPattern : globPattern?.pattern || '**/*';
+      const pattern = rawPattern.split(path.sep).join('/');
+      const base = globPattern?.baseUri?.fsPath || globPattern?.base;
+      const roots = base ? [base] : host._workspaceFolders.length ? host._workspaceFolders : [process.cwd()];
       const onCreate = new VscEventEmitter();
       const onChange = new VscEventEmitter();
       const onDelete = new VscEventEmitter();
-      host._fileWatchers.set(id, { pattern, base, onCreate, onChange, onDelete });
-      const watchPaths = (host._workspaceFolders.length > 0 ? host._workspaceFolders : [base || process.cwd()]).filter(
-        Boolean,
-      );
+      host._fileWatchers.set(id, {
+        roots, glob: new Bun.Glob(pattern), absolute: path.isAbsolute(pattern), onCreate, onChange, onDelete,
+      });
       host.emit('event', {
         type: 'startFileWatch',
         watcherId: id,
-        paths: watchPaths,
+        paths: roots,
         pattern,
-        recursive: pattern.includes('**'),
+        recursive: pattern.includes('**') || pattern.includes('/'),
       });
       return {
         onDidCreate: ignoreCreateEvents ? noopEvent : onCreate.event,
         onDidChange: ignoreChangeEvents ? noopEvent : onChange.event,
         onDidDelete: ignoreDeleteEvents ? noopEvent : onDelete.event,
         dispose() {
-          host._fileWatchers.delete(id);
+          if (!host._fileWatchers.delete(id)) return;
           onCreate.dispose();
           onChange.dispose();
           onDelete.dispose();
@@ -3704,7 +3751,7 @@ function createVscodeShim() {
     },
     createTreeView: (viewId, options) => {
       const provider = options.treeDataProvider;
-      const registration = host._registerTreeProvider(viewId, provider);
+      const registration = host._registerTreeProvider(viewId, provider, options.canSelectMany);
       const selectionEmitter = new VscEventEmitter();
       const visibilityEmitter = new VscEventEmitter();
       const expandEmitter = new VscEventEmitter();
@@ -3984,6 +4031,10 @@ function createVscodeShim() {
             const uriPath = localUri.path || '';
             const nativePath = localUri.fsPath || uriPathToFsPath(uriPath) || '';
             if (scheme === 'http' || scheme === 'https') return localUri;
+            if (scheme === 'file') {
+              const directory = webviewDirectoryUri(nativePath, options?.localResourceRoots);
+              if (directory) return directory;
+            }
             const imgMimes = { '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.ico': 'image/x-icon' };
             const ext = path.extname(nativePath).toLowerCase();
             if (imgMimes[ext]) {

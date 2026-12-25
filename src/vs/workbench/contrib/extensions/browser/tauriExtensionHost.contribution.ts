@@ -208,6 +208,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _statusBarItems = new Map<string, IStatusbarEntryAccessor>();
 	private _webviewPanels = new Map<string, WebviewInput>();
 	private _treeViews = new Map<string, TreeView>();
+	private readonly _treeDataProviders = new Map<string, TreeView>();
 	private _registeredCommands = new Map<string, IDisposable>();
 	private _webviewViewDisposables = new Map<string, IDisposable>();
 	private readonly _webviewViewsToRestore = new Set<string>();
@@ -1176,6 +1177,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._webviewPanels.clear();
 		this._webviewViewDisposables.forEach(d => { try { d.dispose(); } catch {} });
 		this._webviewViewDisposables.clear();
+		for (const viewId of this._treeDataProviders.keys()) {
+			this._onUnregisterTreeDataProvider(viewId);
+		}
 		this._treeViews.forEach(t => { try { t.dispose(); } catch {} });
 		this._treeViews.clear();
 		this._modelContentListeners.forEach(d => d.dispose());
@@ -1315,16 +1319,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this.logService.info(`[ExtHost] ${msg.severity}: ${msg.message}`);
 				break;
 			case 'registerVirtualDocument':
-				this._virtualDocuments.set(msg.scheme, this.textModelResolver.registerTextModelContentProvider(msg.scheme, {
-					provideTextContent: async uri => {
-						const doc = await this._request<{text: string; languageId: string} | null>('resolveVirtualDocument', { uri: uri.toString(), initial: true });
-						if (!doc) { return null; }
-						const model = this.modelService.getModel(uri) ??
-							this.modelService.createModel(doc.text, this.languageService.createById(doc.languageId), uri);
-						this._refreshVirtualDocument(model);
-						return model;
-					},
-				}));
+				this._onRegisterVirtualDocument(msg.scheme);
 				break;
 			case 'unregisterVirtualDocument':
 				this._virtualDocuments.deleteAndDispose(msg.scheme);
@@ -1437,18 +1432,14 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._onWebviewPanelDispose(msg.panelId);
 				break;
 			case 'registerTreeDataProvider':
-				this._onRegisterTreeDataProvider(msg.viewId);
+			case 'createTreeView':
+				this._onRegisterTreeDataProvider(msg.viewId, msg.canSelectMany);
 				break;
-			case 'unregisterTreeDataProvider': {
-				const view = this._getOrCreateTreeView(msg.viewId);
-				if (view) { view.dataProvider = undefined; }
+			case 'unregisterTreeDataProvider':
+				this._onUnregisterTreeDataProvider(msg.viewId);
 				break;
-			}
 			case 'treeViewRefresh':
 				void this._getOrCreateTreeView(msg.viewId)?.refresh();
-				break;
-			case 'createTreeView':
-				this._onCreateTreeView(msg.viewId, msg.canSelectMany);
 				break;
 			case 'treeViewUpdate':
 				this._onTreeViewUpdate(msg.viewId, msg);
@@ -1523,6 +1514,20 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._onRemoveDecorationType(msg.key);
 				break;
 		}
+	}
+
+	private _onRegisterVirtualDocument(scheme: string): void {
+		if (this._virtualDocuments.has(scheme)) { return; }
+		this._virtualDocuments.set(scheme, this.textModelResolver.registerTextModelContentProvider(scheme, {
+			provideTextContent: async uri => {
+				const doc = await this._request<{ text: string; languageId: string } | null>('resolveVirtualDocument', { uri: uri.toString(), initial: true });
+				if (!doc) { return null; }
+				const model = this.modelService.getModel(uri) ??
+					this.modelService.createModel(doc.text, this.languageService.createById(doc.languageId), uri);
+				this._refreshVirtualDocument(model);
+				return model;
+			},
+		}));
 	}
 
 	private _onExecuteWorkbenchCommand(reqId: number, command: string, args: any[]): void {
@@ -1859,6 +1864,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			commands: string[];
 			webviewViewProviders: string[];
 			customEditorProviders: string[];
+			virtualDocumentSchemes?: string[];
+			treeDataProviders?: { viewId: string; canSelectMany: boolean }[];
 		}>('getExtensionState', {}, { timeoutMs: 5000, allowBeforeHandshake: true }).then(
 			(state) => {
 				if (socket !== this._ws) { trace.failed(); return false; }
@@ -1872,6 +1879,24 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				}
 				for (const viewId of state.webviewViewProviders) {
 					this._onRegisterWebviewViewProvider(viewId);
+				}
+				// A shared worker can register or dispose providers while this window is disconnected.
+				// Restore its document schemes before _syncOpenDocuments filters existing models.
+				if (state.virtualDocumentSchemes) {
+					const schemes = new Set(state.virtualDocumentSchemes);
+					for (const scheme of this._virtualDocuments.keys()) {
+						if (!schemes.has(scheme)) { this._virtualDocuments.deleteAndDispose(scheme); }
+					}
+					for (const scheme of schemes) { this._onRegisterVirtualDocument(scheme); }
+				}
+				if (state.treeDataProviders) {
+					const views = new Set(state.treeDataProviders.map(provider => provider.viewId));
+					for (const viewId of this._treeDataProviders.keys()) {
+						if (!views.has(viewId)) { this._onUnregisterTreeDataProvider(viewId); }
+					}
+					for (const { viewId, canSelectMany } of state.treeDataProviders) {
+						this._onRegisterTreeDataProvider(viewId, canSelectMany);
+					}
 				}
 				const kiloCmds = state.commands.filter(c => c.startsWith('kilo-code'));
 				this._workerReady = true;
@@ -3273,13 +3298,23 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 
-	private _activeWatches = new Map<number, number>(); // watcherId → Tauri watch_id
+	private _activeWatches = new Map<number, { nativeId?: number }>();
 	private _tauriWatchUnlisten: (() => void) | undefined;
 
 	private async _onStartFileWatch(watcherId: number, paths: string[], pattern: string, recursive: boolean): Promise<void> {
 		const socket = this._ws;
+		// Reserve this registration before awaiting Tauri. A worker can stop or reuse the ID meanwhile.
+		if (this._activeWatches.has(watcherId)) {
+			void this._onStopFileWatch(watcherId);
+		}
+		const watch: { nativeId?: number } = {};
+		this._activeWatches.set(watcherId, watch);
+		const isCurrent = () => this._ws === socket && this._activeWatches.get(watcherId) === watch;
 		try {
 			const { invoke } = await import('@tauri-apps/api/core');
+			if (!isCurrent()) {
+				return;
+			}
 
 			let fileExtensions: string[] | undefined;
 			const extMatch = pattern.match(/\*\.(\w+)$/);
@@ -3287,21 +3322,23 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				fileExtensions = [extMatch[1]];
 			}
 
+			// Rust applies ignores to every path component, including the watched root itself.
+			const watchGit = paths.every(path => /(?:^|[\\/])\.git(?:[\\/]|$)/.test(path));
 			const tauriWatchId = await invoke<number>('watch_start', {
 				paths,
 				options: {
 					recursive: recursive !== false,
 					debounce_ms: 200,
 					file_extensions: fileExtensions,
-					ignore_patterns: ['node_modules', '.git', '*.log'],
+					ignore_patterns: watchGit ? ['node_modules', '*.log'] : ['node_modules', '.git', '*.log'],
 					emit_content: false,
 				},
 			});
-			if (this._ws !== socket) {
+			if (!isCurrent()) {
 				await invoke('watch_stop', { id: tauriWatchId });
 				return;
 			}
-			this._activeWatches.set(watcherId, tauriWatchId);
+			watch.nativeId = tauriWatchId;
 			this.logService.info(`[ExtHost] File watch ${watcherId} started (tauri=${tauriWatchId}) for ${pattern}`);
 
 			if (!this._tauriWatchUnlisten && !this._tauriWatchListenerPromise) {
@@ -3313,15 +3350,19 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			await this._tauriWatchListenerPromise;
 		} catch (e) {
 			this.logService.warn(`[ExtHost] Failed to start file watch for ${pattern}:`, e);
+		} finally {
+			if (watch.nativeId === undefined && this._activeWatches.get(watcherId) === watch) {
+				this._activeWatches.delete(watcherId);
+			}
 		}
 	}
 
 	private async _onStopFileWatch(watcherId: number): Promise<void> {
-		const tauriWatchId = this._activeWatches.get(watcherId);
+		const tauriWatchId = this._activeWatches.get(watcherId)?.nativeId;
+		this._activeWatches.delete(watcherId);
 		if (tauriWatchId === undefined) {
 			return;
 		}
-		this._activeWatches.delete(watcherId);
 		try {
 			const { invoke } = await import('@tauri-apps/api/core');
 			await invoke('watch_stop', { id: tauriWatchId });
@@ -3648,9 +3689,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 	}
 
-	private _onRegisterTreeDataProvider(viewId: string): void {
+	private _onRegisterTreeDataProvider(viewId: string, canSelectMany = false): void {
 		const tree = this._getOrCreateTreeView(viewId);
 		if (!tree) { return; }
+		tree.canSelectMany = canSelectMany;
+		if (this._treeDataProviders.get(viewId) === tree && tree.dataProvider) { return; }
 		tree.dataProvider = {
 			getChildren: async element => {
 				const items = await this._request<Array<Omit<_ITreeItem, 'label'> & { label?: string | _ITreeItem['label'] }>>(
@@ -3666,15 +3709,15 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				}));
 			},
 		};
+		this._treeDataProviders.set(viewId, tree);
 		this._send({ id: this._nextId(), type: 'activateByEvent', params: { event: `onView:${viewId}` } });
 	}
 
-	private _onCreateTreeView(viewId: string, canSelectMany: boolean): void {
-		const tv = this._getOrCreateTreeView(viewId);
-		if (tv && canSelectMany) {
-			tv.canSelectMany = canSelectMany;
-		}
-		this._onRegisterTreeDataProvider(viewId);
+	private _onUnregisterTreeDataProvider(viewId: string): void {
+		const tree = this._treeDataProviders.get(viewId);
+		if (!tree) { return; }
+		tree.dataProvider = undefined;
+		this._treeDataProviders.delete(viewId);
 	}
 
 	private _onTreeViewUpdate(viewId: string, msg: any): void {
@@ -3695,13 +3738,23 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				if (!this._connected) {
 					return;
 				}
-				this._send({
-					id: this._nextId(),
-					type: 'fileWatchEvent',
-					params: { events: event.payload.events },
-				});
+				// Tauri broadcasts batches for all windows and services.
+				for (const [watcherId, watch] of this._activeWatches) {
+					if (watch.nativeId !== undefined && watch.nativeId === event.payload.watch_id) {
+						this._send({
+							id: this._nextId(),
+							type: 'fileWatchEvent',
+							params: { watcherId, events: event.payload.events },
+						});
+						break;
+					}
+				}
 			});
-			this._tauriWatchUnlisten = unlisten;
+			if (this._store.isDisposed) {
+				unlisten();
+			} else {
+				this._tauriWatchUnlisten = unlisten;
+			}
 		} catch (e) {
 			this.logService.warn('[ExtHost] Failed to setup Tauri watch listener:', e);
 		}

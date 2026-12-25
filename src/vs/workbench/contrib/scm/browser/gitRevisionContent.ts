@@ -1,6 +1,20 @@
 import { extUriBiasedIgnorePathCase } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
 
+// Some history providers pass through the quoted path from git show --name-status.
+// Only decode high bytes. An escape must never introduce a separator or a dot.
+function unquoteGitUtf8Path(name: string): string | undefined {
+	if (!name.includes('\\') || !/^"(?:[^"\\]|\\[23][0-7]{2})+"$/.test(name)) {
+		return undefined;
+	}
+	try {
+		return name.slice(1, -1).replace(/(?:\\[23][0-7]{2})+/g, bytes =>
+			decodeURIComponent(bytes.replace(/\\([23][0-7]{2})/g, (_, octal) => '%' + parseInt(octal, 8).toString(16))));
+	} catch {
+		return undefined;
+	}
+}
+
 /** Resolve the Git extension's `git:` document format for commit comparisons. */
 export async function readGitRevision(
 	resource: URI,
@@ -28,8 +42,12 @@ export async function readGitRevision(
 		if (prefix !== undefined) {
 			const name = extUri.relativePath(directory, file);
 			if (name === undefined) { return null; }
-			const revision = `${query.ref}:${prefix.replace(/\r?\n$/, '')}${name}`;
-			return await run(directory.fsPath, ['cat-file', 'blob', revision]).catch(() => undefined) ?? null;
+			const revision = `${query.ref}:${prefix.replace(/\r?\n$/, '')}`;
+			const read = (path: string) => run(directory.fsPath, ['cat-file', 'blob', revision + path]).catch(() => undefined);
+			const content = await read(name);
+			if (content !== undefined) { return content; }
+			const unquoted = unquoteGitUtf8Path(name);
+			return unquoted === undefined ? null : (await read(unquoted) ?? null);
 		}
 		const parent = extUri.dirname(directory);
 		if (extUri.isEqual(parent, directory)) { break; }
