@@ -82,11 +82,14 @@ class TimelineService extends Disposable implements ITimelineService {
 		this.unregisterTimelineProvider(provider.id);
 		this.providers.set(provider.id, provider);
 		const listener = provider.onDidChange?.(event => this.changed.fire(event));
-		this.registrations.set(provider.id, toDisposable(() => {
-			listener?.dispose();
-			this.providers.delete(provider.id);
-			provider.dispose();
-		}));
+		this.registrations.set(
+			provider.id,
+			toDisposable(() => {
+				listener?.dispose();
+				this.providers.delete(provider.id);
+				provider.dispose();
+			})
+		);
 		this.providersChanged.fire();
 	}
 

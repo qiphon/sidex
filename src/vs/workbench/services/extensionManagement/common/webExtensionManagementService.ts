@@ -372,8 +372,16 @@ export class WebExtensionManagementService
 		}
 		// A web-only release may run in the worker, but must still pass the
 		// same engine, API and pre-release checks as a native release.
-		if (isTauri && extension.properties.targetPlatform === TargetPlatform.WEB
-			&& await this.galleryService.isExtensionCompatible(extension, includePreRelease, TargetPlatform.WEB, productVersion)) {
+		if (
+			isTauri &&
+			extension.properties.targetPlatform === TargetPlatform.WEB &&
+			(await this.galleryService.isExtensionCompatible(
+				extension,
+				includePreRelease,
+				TargetPlatform.WEB,
+				productVersion
+			))
+		) {
 			return extension;
 		}
 		if (!isTauri && this.isConfiguredToExecuteOnWeb(extension)) {
@@ -411,7 +419,12 @@ export class WebExtensionManagementService
 		extension: ILocalExtension,
 		options: UninstallExtensionTaskOptions
 	): IUninstallExtensionTask {
-		return new UninstallExtensionTask(extension, options, this.webExtensionsScannerService, this.userDataProfilesService);
+		return new UninstallExtensionTask(
+			extension,
+			options,
+			this.webExtensionsScannerService,
+			this.userDataProfilesService
+		);
 	}
 
 	zip(_extension: ILocalExtension): Promise<URI> {
@@ -424,7 +437,12 @@ export class WebExtensionManagementService
 		const { invoke } = await import('@tauri-apps/api/core');
 		const manifest = await invoke<IExtensionManifest>('inspect_extension_vsix', { vsixPath: vsix.fsPath });
 		const errors = validateExtensionManifest(
-			this.productService.version, this.productService.date, vsix, manifest, false, false
+			this.productService.version,
+			this.productService.date,
+			vsix,
+			manifest,
+			false,
+			false
 		).filter(([severity]) => severity === Severity.Error);
 		if (errors.length) {
 			throw new Error(errors.map(([, message]) => message).join('\n'));
@@ -568,9 +586,14 @@ class InstallExtensionTask extends AbstractExtensionTask<ILocalExtension> implem
 			const expected = { expectedId: this.identifier.id, expectedVersion: this.manifest.version };
 			const installed = URI.isUri(this.extension)
 				? await invoke<{ path: string }>('install_extension', { ...expected, vsixPath: this.extension.fsPath })
-				: await invoke<{ path: string }>('install_extension_from_url', { ...expected, url: this.extension.assets.download.uri });
+				: await invoke<{ path: string }>('install_extension_from_url', {
+						...expected,
+						url: this.extension.assets.download.uri
+					});
 			const scanned = await this.webExtensionsScannerService.addExtension(
-				URI.file(installed.path), metadata, this.profileLocation
+				URI.file(installed.path),
+				metadata,
+				this.profileLocation
 			);
 			return toLocalExtension(scanned);
 		}
@@ -601,7 +624,11 @@ class UninstallExtensionTask extends AbstractExtensionTask<void> implements IUni
 					continue;
 				}
 				const other = await this.webExtensionsScannerService.scanUserExtensions(profile.extensionsResource);
-				if (other.some(ext => areSameExtensions(ext.identifier, this.extension.identifier) && !ext.metadata?.isApplicationScoped)) {
+				if (
+					other.some(
+						ext => areSameExtensions(ext.identifier, this.extension.identifier) && !ext.metadata?.isApplicationScoped
+					)
+				) {
 					shared = true;
 					break;
 				}

@@ -20,10 +20,18 @@ export interface IBrowserViewCDPService {
 // of use so other WebWorker extension APIs remain available.
 class BrowserViewCDPService implements IBrowserViewCDPService {
 	declare readonly _serviceBrand: undefined;
-	async createSessionGroup(): Promise<never> { throw new Error('Browser CDP sessions are unavailable in SideX.'); }
-	async sendCDPMessage(): Promise<never> { throw new Error('Browser CDP sessions are unavailable in SideX.'); }
+	async createSessionGroup(): Promise<never> {
+		throw new Error('Browser CDP sessions are unavailable in SideX.');
+	}
+	async sendCDPMessage(): Promise<never> {
+		throw new Error('Browser CDP sessions are unavailable in SideX.');
+	}
 	async destroySessionGroup(): Promise<void> {}
-	onCDPMessage(): Event<unknown> { return Event.None; }
-	onDidDestroy(): Event<unknown> { return Event.None; }
+	onCDPMessage(): Event<unknown> {
+		return Event.None;
+	}
+	onDidDestroy(): Event<unknown> {
+		return Event.None;
+	}
 }
 registerSingleton(IBrowserViewCDPService, BrowserViewCDPService, InstantiationType.Delayed);

@@ -117,7 +117,9 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 
 	async start(): Promise<ITerminalLaunchError | ITerminalLaunchResult | undefined> {
 		const ok = await ensureTauri();
-		if (this._shutdown) { return undefined; }
+		if (this._shutdown) {
+			return undefined;
+		}
 		if (!ok || !_invoke || !_listen) {
 			return { message: 'Tauri APIs not available' };
 		}
@@ -202,10 +204,14 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 			if (pid === undefined) {
 				try {
 					pid = (await _invoke('terminal_get_pid', { terminalId: backendId })) as number;
-				} catch { pid = backendId; }
+				} catch {
+					pid = backendId;
+				}
 			}
 
-			if (this._shutdown) { return undefined; }
+			if (this._shutdown) {
+				return undefined;
+			}
 			this._onProcessReady.fire({ pid, cwd: this._cwd, windowsPty: undefined });
 			for (const payload of earlyData) {
 				if (payload.terminal_id === backendId) {

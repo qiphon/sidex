@@ -55,8 +55,11 @@ class CommentService extends Disposable implements ICommentService {
 	}
 
 	unregisterCommentController(id?: string): void {
-		if (id === undefined) { this.controllers.clear(); }
-		else { this.controllers.delete(id); }
+		if (id === undefined) {
+			this.controllers.clear();
+		} else {
+			this.controllers.delete(id);
+		}
 		this.removed.fire(id);
 	}
 

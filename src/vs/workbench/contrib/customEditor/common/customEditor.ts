@@ -32,7 +32,9 @@ class CustomEditorModels {
 
 	add(resource: URI, viewType: string, model: ModelEntry['model']): Promise<IReference<ICustomEditorModel>> {
 		const key = JSON.stringify([resource.toString(), viewType]);
-		if (this.entries.has(key)) { throw new Error('Duplicate custom editor model'); }
+		if (this.entries.has(key)) {
+			throw new Error('Duplicate custom editor model');
+		}
 		this.entries.set(key, { resource: resource.toString(), viewType, model: Promise.resolve(model), refs: 0 });
 		return this.tryRetain(resource, viewType)!;
 	}
@@ -40,20 +42,27 @@ class CustomEditorModels {
 	tryRetain(resource: URI, viewType: string): Promise<IReference<ICustomEditorModel>> | undefined {
 		const key = JSON.stringify([resource.toString(), viewType]);
 		const entry = this.entries.get(key);
-		if (!entry) { return undefined; }
+		if (!entry) {
+			return undefined;
+		}
 		entry.refs++;
-		return entry.model.then(object => {
-			const ref = toDisposable(() => {
-				if (--entry.refs === 0 && this.entries.get(key) === entry) {
+		return entry.model.then(
+			object => {
+				const ref = toDisposable(() => {
+					if (--entry.refs === 0 && this.entries.get(key) === entry) {
+						this.entries.delete(key);
+						object.dispose();
+					}
+				});
+				return { object, dispose: () => ref.dispose() };
+			},
+			err => {
+				if (this.entries.get(key) === entry) {
 					this.entries.delete(key);
-					object.dispose();
 				}
-			});
-			return { object, dispose: () => ref.dispose() };
-		}, err => {
-			if (this.entries.get(key) === entry) { this.entries.delete(key); }
-			throw err;
-		});
+				throw err;
+			}
+		);
 	}
 
 	get(resource: URI, viewType: string) {
@@ -61,14 +70,19 @@ class CustomEditorModels {
 	}
 
 	getAllModels(resource: URI) {
-		return Promise.all([...this.entries.values()].filter(entry => entry.resource === resource.toString()).map(entry => entry.model));
+		return Promise.all(
+			[...this.entries.values()].filter(entry => entry.resource === resource.toString()).map(entry => entry.model)
+		);
 	}
 
 	disposeAllModelsForView(viewType: string): void {
 		for (const [key, entry] of this.entries) {
 			if (entry.viewType === viewType) {
 				this.entries.delete(key);
-				void entry.model.then(model => model.dispose(), () => undefined);
+				void entry.model.then(
+					model => model.dispose(),
+					() => undefined
+				);
 			}
 		}
 	}

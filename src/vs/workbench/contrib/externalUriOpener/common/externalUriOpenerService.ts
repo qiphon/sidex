@@ -33,14 +33,20 @@ class ExternalUriOpenerService implements IExternalUriOpenerService {
 	registerExternalOpenerProvider(provider: IExternalOpenerProvider): IDisposable {
 		return this.openerService.registerExternalOpener({
 			async openExternal(href, ctx, token) {
-				if (ctx.preferredOpenerId === defaultExternalUriOpenerId) { return false; }
+				if (ctx.preferredOpenerId === defaultExternalUriOpenerId) {
+					return false;
+				}
 				const uri = URI.parse(href);
 				let selected: IExternalUriOpener | undefined;
 				let priority = 1; // Option-only handlers must be explicitly selected.
 				for await (const opener of provider.getOpeners(uri)) {
-					if (token.isCancellationRequested) { return false; }
+					if (token.isCancellationRequested) {
+						return false;
+					}
 					if (ctx.preferredOpenerId) {
-						if (opener.id === ctx.preferredOpenerId) { return opener.openExternalUri(uri, ctx, token); }
+						if (opener.id === ctx.preferredOpenerId) {
+							return opener.openExternalUri(uri, ctx, token);
+						}
 						continue;
 					}
 					const candidate = await opener.canOpen(uri, token);
