@@ -77,7 +77,11 @@ impl TaskRunner {
     }
 
     /// Runs a task, spawning it as a child process.
-    #[allow(clippy::unused_async)]
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "Keep the public async API compatible with awaiting callers"
+    )]
     pub async fn run(&mut self, task: &Task, workspace_root: &Path) -> Result<TaskExecution> {
         let (cmd, args) = build_command(task);
 

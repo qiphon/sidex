@@ -10,11 +10,11 @@ const B: f64 = 0.75;
 const MAX_CHUNKS: usize = 50_000;
 
 /// In-memory BM25 index for keyword search over chunks.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Bm25Index {
-    /// chunk_id → Chunk reference index
+    /// `chunk_id` → Chunk reference index
     chunks: Vec<Chunk>,
-    /// term → list of (chunk_index, term_frequency)
+    /// term → list of `(chunk_index, term_frequency)`
     inverted: HashMap<String, Vec<(usize, f64)>>,
     /// Average document length (in tokens)
     avg_dl: f64,
@@ -24,12 +24,7 @@ pub struct Bm25Index {
 
 impl Bm25Index {
     pub fn new() -> Self {
-        Self {
-            chunks: Vec::new(),
-            inverted: HashMap::new(),
-            avg_dl: 0.0,
-            n: 0,
-        }
+        Self::default()
     }
 
     pub fn build(chunks: Vec<Chunk>) -> Self {
@@ -66,12 +61,12 @@ impl Bm25Index {
             }
 
             for (term, count) in term_freq {
-                let tf = count as f64 / effective_len.max(1) as f64;
+                let tf = super::score_count(count) / super::score_count(effective_len.max(1));
                 inverted.entry(term).or_default().push((idx, tf));
             }
         }
 
-        let avg_dl = total_len as f64 / n as f64;
+        let avg_dl = super::score_count(total_len) / super::score_count(n);
 
         Self {
             chunks,
@@ -96,11 +91,12 @@ impl Bm25Index {
                 continue;
             };
 
-            let df = postings.len() as f64;
-            let idf = ((self.n as f64 - df + 0.5) / (df + 0.5) + 1.0).ln();
+            let df = super::score_count(postings.len());
+            let idf = ((super::score_count(self.n) - df + 0.5) / (df + 0.5) + 1.0).ln();
 
             for &(chunk_idx, tf) in postings {
-                let doc_len = self.chunks[chunk_idx].content.split_whitespace().count() as f64;
+                let doc_len =
+                    super::score_count(self.chunks[chunk_idx].content.split_whitespace().count());
                 let numerator = tf * (K1 + 1.0);
                 let denominator = tf + K1 * (1.0 - B + B * doc_len / self.avg_dl);
                 let score = idf * numerator / denominator;
@@ -179,7 +175,7 @@ impl Bm25Index {
             }
 
             for (term, count) in term_freq {
-                let tf = count as f64 / effective_len.max(1) as f64;
+                let tf = super::score_count(count) / super::score_count(effective_len.max(1));
                 self.inverted.entry(term).or_default().push((idx, tf));
             }
         }
@@ -203,7 +199,7 @@ impl Bm25Index {
                     }
                 })
                 .sum();
-            self.avg_dl = total_len as f64 / self.n as f64;
+            self.avg_dl = super::score_count(total_len) / super::score_count(self.n);
         }
     }
 }

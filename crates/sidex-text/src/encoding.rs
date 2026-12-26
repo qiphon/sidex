@@ -385,17 +385,18 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, EncodingErr
         bytes
     };
 
-    if data.len() % 2 != 0 {
+    let (pairs, remainder) = data.as_chunks::<2>();
+    if !remainder.is_empty() {
         return Err(EncodingError::InvalidData(encoding));
     }
 
-    let code_units: Vec<u16> = data
-        .chunks_exact(2)
-        .map(|pair| {
+    let code_units: Vec<u16> = pairs
+        .iter()
+        .map(|&pair| {
             if little_endian {
-                u16::from_le_bytes([pair[0], pair[1]])
+                u16::from_le_bytes(pair)
             } else {
-                u16::from_be_bytes([pair[0], pair[1]])
+                u16::from_be_bytes(pair)
             }
         })
         .collect();
@@ -789,7 +790,14 @@ mod tests {
 
     #[test]
     fn decode_utf16_odd_bytes() {
-        assert!(decode(&[0xFF, 0xFE, 0x00], Encoding::Utf16Le).is_err());
+        for encoding in [Encoding::Utf16Le, Encoding::Utf16Be] {
+            let mut data = encode("hi", encoding).unwrap();
+            data.push(0);
+            assert_eq!(
+                decode(&data, encoding),
+                Err(EncodingError::InvalidData(encoding))
+            );
+        }
     }
 
     // ── encode ───────────────────────────────────────────────────────

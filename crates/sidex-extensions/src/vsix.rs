@@ -123,8 +123,14 @@ pub fn inspect_manifest(vsix_path: &Path) -> Result<serde_json::Value> {
     let mut archive = zip::ZipArchive::new(file)?;
     if let Some(index) = archive.index_for_name("extension.vsixmanifest") {
         let mut xml = String::new();
-        archive.by_index(index)?.take(MAX_MANIFEST_BYTES + 1).read_to_string(&mut xml)?;
-        anyhow::ensure!(xml.len() as u64 <= MAX_MANIFEST_BYTES, "VSIX metadata too large");
+        archive
+            .by_index(index)?
+            .take(MAX_MANIFEST_BYTES + 1)
+            .read_to_string(&mut xml)?;
+        anyhow::ensure!(
+            xml.len() as u64 <= MAX_MANIFEST_BYTES,
+            "VSIX metadata too large"
+        );
         check_vsix_target(&xml)?;
     }
     let mut buf = Vec::new();
@@ -236,6 +242,24 @@ pub fn unpack_vsix(vsix_path: &Path) -> Result<VsixPackage> {
 
     let json = manifest_json.context("missing extension/package.json in .vsix")?;
     let manifest = parse_manifest_str(&json)?;
+    check_package_manifest(&manifest, &contents)?;
+
+    Ok(VsixPackage {
+        manifest,
+        readme,
+        changelog,
+        license_text,
+        icon,
+        contents,
+        modes,
+        vsix_manifest_xml,
+    })
+}
+
+fn check_package_manifest(
+    manifest: &ExtensionManifest,
+    contents: &HashMap<String, Vec<u8>>,
+) -> Result<()> {
     anyhow::ensure!(
         manifest
             .publisher
@@ -267,16 +291,7 @@ pub fn unpack_vsix(vsix_path: &Path) -> Result<VsixPackage> {
         );
     }
 
-    Ok(VsixPackage {
-        manifest,
-        readme,
-        changelog,
-        license_text,
-        icon,
-        contents,
-        modes,
-        vsix_manifest_xml,
-    })
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

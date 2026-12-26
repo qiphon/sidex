@@ -88,10 +88,10 @@ impl HybridSearcher {
         // Reciprocal Rank Fusion
         let mut all_ids: HashMap<String, f64> = HashMap::new();
         for (id, rank) in &bm25_ranks {
-            *all_ids.entry(id.clone()).or_default() += 1.0 / (RRF_K + *rank as f64);
+            *all_ids.entry(id.clone()).or_default() += 1.0 / (RRF_K + super::score_count(*rank));
         }
         for (id, rank) in &vector_ranks {
-            *all_ids.entry(id.clone()).or_default() += 1.0 / (RRF_K + *rank as f64);
+            *all_ids.entry(id.clone()).or_default() += 1.0 / (RRF_K + super::score_count(*rank));
         }
 
         let chunk_map: HashMap<&str, &Chunk> =

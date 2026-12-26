@@ -62,7 +62,7 @@ impl FileWatcher {
         let root_owned = root.to_path_buf();
 
         std::thread::spawn(move || {
-            Self::debounce_loop(raw_rx, tx, &root_owned);
+            Self::debounce_loop(&raw_rx, &tx, &root_owned);
         });
 
         let mut watcher =
@@ -90,8 +90,8 @@ impl FileWatcher {
     }
 
     fn debounce_loop(
-        raw_rx: mpsc::Receiver<notify::Event>,
-        tx: mpsc::Sender<IndexEvent>,
+        raw_rx: &mpsc::Receiver<notify::Event>,
+        tx: &mpsc::Sender<IndexEvent>,
         root: &Path,
     ) {
         use std::collections::HashMap;
@@ -118,15 +118,14 @@ impl FileWatcher {
 
                         let index_event = match ev.kind {
                             EventKind::Create(_) => IndexEvent::FileCreated(rel_str),
-                            EventKind::Modify(event::ModifyKind::Data(_))
-                            | EventKind::Modify(event::ModifyKind::Any) => {
-                                IndexEvent::FileChanged(rel_str)
-                            }
+                            EventKind::Modify(
+                                event::ModifyKind::Data(_) | event::ModifyKind::Any,
+                            ) => IndexEvent::FileChanged(rel_str),
                             EventKind::Remove(_) => IndexEvent::FileDeleted(rel_str),
                             _ => continue,
                         };
 
-                        pending.insert(rel.clone(), (index_event, Instant::now()));
+                        pending.insert(rel, (index_event, Instant::now()));
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}

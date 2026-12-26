@@ -165,7 +165,11 @@ impl RemoteManager {
 
     /// Connect via a remote tunnel (placeholder — requires a `TunnelClient`
     /// to be wired into `RemoteTransport`).
-    #[allow(clippy::unused_async)]
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "Keep the public async API compatible with awaiting callers"
+    )]
     pub async fn connect_tunnel(&mut self, _tunnel_id: &str) -> Result<ConnectionId> {
         bail!("tunnel transport not yet wired into RemoteTransport")
     }

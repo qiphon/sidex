@@ -724,7 +724,11 @@ impl SshTransport {
     }
 
     /// Reverse port forward: remote -> local.
-    #[allow(clippy::unused_async)]
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "Keep the public async API compatible with awaiting callers"
+    )]
     pub async fn reverse_forward_port(
         &self,
         remote_port: u16,
@@ -1090,10 +1094,9 @@ Host *.example.com
 
     #[test]
     fn known_host_unknown() {
-        let fake_key =
-            key::PublicKey::Ed25519(russh_keys::key::ed25519::PublicKey::from_bytes(&[0u8; 32]));
+        let fake_key = key::KeyPair::generate_ed25519().clone_public_key().unwrap();
         let status = check_known_host("nonexistent.test", 22, &fake_key);
-        matches!(status, KnownHostStatus::Unknown { .. });
+        assert!(matches!(status, KnownHostStatus::Unknown { .. }));
     }
 
     #[test]

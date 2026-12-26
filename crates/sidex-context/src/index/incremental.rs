@@ -37,15 +37,11 @@ impl IncrementalIndexer {
     }
 
     pub fn full_index(&mut self) -> Result<IndexStats> {
+        const MAX_TOTAL_CHUNKS: usize = 50_000;
         let start = Instant::now();
 
         let mut chunks = chunker::chunk_directory(&self.workspace_root, &self.workspace_root)?;
-
-        // Cap total chunks to avoid memory blowup on huge repos
-        const MAX_TOTAL_CHUNKS: usize = 50_000;
-        if chunks.len() > MAX_TOTAL_CHUNKS {
-            chunks.truncate(MAX_TOTAL_CHUNKS);
-        }
+        chunks.truncate(MAX_TOTAL_CHUNKS);
 
         let mut files = std::collections::HashSet::new();
         for c in &chunks {
@@ -62,7 +58,7 @@ impl IncrementalIndexer {
             chunks_indexed: chunk_count,
             files_updated: 0,
             files_removed: 0,
-            elapsed_ms: start.elapsed().as_millis() as u64,
+            elapsed_ms: start.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
         })
     }
 
@@ -132,26 +128,17 @@ impl IncrementalIndexer {
 
             self.bm25.remove_file(rel_path);
 
-            match chunker::chunk_file(&abs_path, &self.workspace_root) {
-                Ok(new_chunks) => {
-                    if !new_chunks.is_empty() {
-                        self.bm25.add_chunks(new_chunks);
-                    }
-                    stats.files_updated += 1;
+            if let Ok(new_chunks) = chunker::chunk_file(&abs_path, &self.workspace_root) {
+                if !new_chunks.is_empty() {
+                    self.bm25.add_chunks(new_chunks);
                 }
-                Err(_) => {
-                    // File couldn't be chunked (binary, unsupported, etc.) — skip
-                }
+                stats.files_updated += 1;
             }
         }
 
-        if stats.files_updated > 0 || stats.files_removed > 0 {
-            // Skip full merkle rebuild on incremental updates — the file watcher
-            // already provides change detection. Only rebuild on full_index().
-        }
-
+        // Incremental updates rely on the watcher. Only full_index rebuilds the Merkle tree.
         stats.chunks_indexed = self.bm25.chunk_count();
-        stats.elapsed_ms = start.elapsed().as_millis() as u64;
+        stats.elapsed_ms = start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
         Ok(stats)
     }
 

@@ -165,17 +165,12 @@ pub fn merge_semantic_tokens(
 /// length, tokenType, tokenModifiers]` array. This function converts them
 /// to absolute [`SemanticToken`] values.
 pub fn decode_semantic_tokens(data: &[u32]) -> Vec<SemanticToken> {
-    let mut tokens = Vec::with_capacity(data.len() / 5);
+    let (chunks, _) = data.as_chunks::<5>();
+    let mut tokens = Vec::with_capacity(chunks.len());
     let mut line = 0u32;
     let mut start = 0u32;
 
-    for chunk in data.chunks_exact(5) {
-        let delta_line = chunk[0];
-        let delta_start = chunk[1];
-        let length = chunk[2];
-        let token_type = chunk[3];
-        let modifiers = chunk[4];
-
+    for &[delta_line, delta_start, length, token_type, modifiers] in chunks {
         line += delta_line;
         if delta_line > 0 {
             start = delta_start;
@@ -510,6 +505,15 @@ mod tests {
     fn decode_empty() {
         let tokens = decode_semantic_tokens(&[]);
         assert!(tokens.is_empty());
+    }
+
+    #[test]
+    fn decode_ignores_incomplete_trailing_token() {
+        let data = [0, 5, 3, 1, 0, 2, 3, 4, 2];
+        assert_eq!(
+            decode_semantic_tokens(&data),
+            decode_semantic_tokens(&data[..5])
+        );
     }
 
     #[test]

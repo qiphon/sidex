@@ -116,7 +116,7 @@ impl ReflexionStore {
                 entry.id,
                 entry.task_description,
                 entry.attempt,
-                entry.succeeded as i32,
+                entry.succeeded,
                 entry.reflection,
                 entry.code_context,
                 entry.error_type,
@@ -156,7 +156,7 @@ impl ReflexionStore {
                     entry.id,
                     entry.task_description,
                     entry.attempt,
-                    entry.succeeded as i32,
+                    entry.succeeded,
                     entry.reflection,
                     entry.code_context,
                     entry.error_type,
@@ -196,7 +196,7 @@ impl ReflexionStore {
             .context("prepare reflexion search")?;
 
         let rows = stmt
-            .query_map(params![query, min_confidence, limit as i64], |row| {
+            .query_map(params![query, min_confidence, limit], |row| {
                 Ok(ReflexionEntry {
                     id: row.get(0)?,
                     task_description: row.get(1)?,
@@ -239,7 +239,7 @@ impl ReflexionStore {
             )
             .context("prepare get_above_confidence")?;
 
-        Self::collect_rows(&mut stmt, params![min_confidence, limit as i64])
+        Self::collect_rows(&mut stmt, params![min_confidence, limit])
     }
 
     /// Get entries by error type.
@@ -257,7 +257,7 @@ impl ReflexionStore {
             )
             .context("prepare get_by_error_type")?;
 
-        Self::collect_rows(&mut stmt, params![error_type, limit as i64])
+        Self::collect_rows(&mut stmt, params![error_type, limit])
     }
 
     /// Update the confidence score for an entry.
@@ -305,10 +305,8 @@ impl ReflexionStore {
     /// Total number of stored entries.
     pub fn count(&self) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
-        let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM reflexion_entries", [], |r| r.get(0))
-            .context("count reflexion entries")?;
-        Ok(n as usize)
+        conn.query_row("SELECT COUNT(*) FROM reflexion_entries", [], |r| r.get(0))
+            .context("count reflexion entries")
     }
 
     /// Delete a specific entry by ID.
