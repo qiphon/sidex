@@ -17,6 +17,7 @@ import {
 	DisposableMap
 } from '../../../../base/common/lifecycle.js';
 import { ViewPane, IViewPaneOptions, ViewAction } from '../../../browser/parts/views/viewPane.js';
+import { getWorkbenchContribution, registerWorkbenchContribution2 } from '../../../common/contributions.js';
 import { append, $, clearNode, isPointerEvent, isActiveElement } from '../../../../base/browser/dom.js';
 import { asCSSUrl } from '../../../../base/browser/cssValue.js';
 import { IListVirtualDelegate, IIdentityProvider } from '../../../../base/browser/ui/list/list.js';
@@ -1199,6 +1200,8 @@ interface RepositoryVisibilityItem {
 }
 
 class RepositoryVisibilityActionController {
+	static readonly ID = 'workbench.contrib.scmRepositoryVisibility';
+
 	private items = new Map<ISCMRepository, RepositoryVisibilityItem>();
 	private repositoryCountContextKey: IContextKey<number>;
 	private repositoryVisibilityCountContextKey: IContextKey<number>;
@@ -1222,7 +1225,7 @@ class RepositoryVisibilityActionController {
 	}
 
 	private onDidAddRepository(repository: ISCMRepository): void {
-		if (repository.provider.isHidden) {
+		if (repository.provider.isHidden || this.items.has(repository)) {
 			return;
 		}
 
@@ -1281,8 +1284,12 @@ class RepositoryVisibilityActionController {
 		this.disposables.dispose();
 		dispose(this.items.values());
 		this.items.clear();
+		this.repositoryCountContextKey.reset();
+		this.repositoryVisibilityCountContextKey.reset();
 	}
 }
+
+registerWorkbenchContribution2(RepositoryVisibilityActionController.ID, RepositoryVisibilityActionController, { lazy: true });
 
 class SetListViewModeAction extends ViewAction<SCMViewPane> {
 	constructor(id = 'workbench.scm.action.setListViewMode', menu: Partial<IAction2Options['menu']> = {}) {
@@ -1867,7 +1874,8 @@ export class SCMViewPane extends ViewPane {
 			this.disposables
 		);
 
-		this.disposables.add(this.instantiationService.createInstance(RepositoryVisibilityActionController));
+		// Repository commands are shared by all panes, including overlapping panes during view restoration.
+		getWorkbenchContribution(RepositoryVisibilityActionController.ID);
 
 		this.themeService.onDidFileIconThemeChange(this.updateIndentStyles, this, this.disposables);
 		this.updateIndentStyles(this.themeService.getFileIconTheme());

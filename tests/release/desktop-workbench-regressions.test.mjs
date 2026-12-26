@@ -19,6 +19,97 @@ function webkit(body) {
   if (child.exitCode !== 0) throw new Error(child.stderr.toString() || 'WebKit fixture timed out');
 }
 
+test('overlapping SCM panes share repository commands until removal or workbench shutdown', () => {
+  webkit(`
+    class Element extends EventTarget {
+      style = {};
+      classList = { add() {}, toggle() {} };
+      appendChild(child) { return child; }
+      append() {}
+      setAttribute() {}
+      remove() {}
+    }
+    globalThis.HTMLElement = globalThis.Element = Element;
+    Object.assign(document, { createElement: () => new Element(), body: new Element(), documentElement: new Element() });
+
+    const { Emitter } = await import('./src/vs/base/common/event.ts');
+    const { DisposableStore } = await import('./src/vs/base/common/lifecycle.ts');
+    const { CommandsRegistry } = await import('./src/vs/platform/commands/common/commands.ts');
+    const { MenuRegistry, MenuId } = await import('./src/vs/platform/actions/common/actions.ts');
+    const { WorkbenchContributionsRegistry } = await import('./src/vs/workbench/common/contributions.ts');
+    const { SCMViewPane } = await import('./src/vs/workbench/contrib/scm/browser/scmViewPane.ts');
+
+    const repository = { provider: { id: 'git:file:///workspace/rn-2', name: 'rn-2' } };
+    const sibling = { provider: { id: 'git:file:///workspace/other', name: 'other' } };
+    const added = new Emitter({ onListenerError(error) { throw error; } });
+    const removed = new Emitter();
+    const changed = new Emitter();
+    const shutdown = new Emitter();
+    const scm = { repositories: [repository], onDidAddRepository: added.event, onDidRemoveRepository: removed.event };
+    const visible = new Set([repository, sibling]);
+    const view = {
+      onDidChangeVisibleRepositories: changed.event,
+      isVisible: repo => visible.has(repo),
+      toggleVisibility(repo) {
+        if (!visible.delete(repo)) visible.add(repo);
+        changed.fire();
+      }
+    };
+    const keys = new Map();
+    const context = { createKey: (key, initial) => ({ set: v => keys.set(key, v), reset: () => keys.set(key, initial) }) };
+    const services = {
+      phase: 2, when: () => new Promise(() => {}), onDidShutdown: shutdown.event,
+      didInstantiateEditorPane: () => false, onWillInstantiateEditorPane: Event.None,
+      isBuilt: true, warn() {}, error(message) { throw Error(message); },
+      createInstance(ctor, ...args) {
+        // Skip the welcome UI, but instantiate the real repository controller.
+        return args.length ? { dispose() {} } : new ctor(context, view, scm);
+      }
+    };
+    WorkbenchContributionsRegistry.INSTANCE.start({ get: () => services });
+    function render() {
+      const disposables = new DisposableStore();
+      SCMViewPane.prototype.renderBody.call({
+        disposables, _register: d => disposables.add(d), instantiationService: services,
+        configurationService: { getValue: () => false, onDidChangeConfiguration: Event.None },
+        themeService: { onDidFileIconThemeChange: Event.None, getFileIconTheme: () => ({}) },
+        loadTreeViewState() {}, createTree() {}, updateIndentStyles() {}, onDidChangeBodyVisibility: Event.None
+      }, new Element());
+      return disposables;
+    }
+
+    const id = 'workbench.scm.action.toggleRepositoryVisibility.' + repository.provider.id;
+    const menu = () => MenuRegistry.getMenuItems(MenuId.for('SCMRepositories')).filter(item => item.command?.id === id);
+    const toggle = () => CommandsRegistry.getCommand(id).handler({ get: () => view });
+    const first = render();
+    const second = render();
+    added.fire(repository);
+    added.fire(sibling);
+    assert.equal(menu().length, 1);
+    assert.equal(keys.get('scmRepositoryCount'), 2);
+    first.dispose();
+    toggle();
+    assert.equal(visible.has(repository), false);
+    assert.equal(keys.get('scmRepositoryVisibleCount'), 1);
+
+    removed.fire(repository);
+    assert.equal(CommandsRegistry.getCommand(id), undefined);
+    assert.equal(menu().length, 0);
+    assert.equal(keys.get('scmRepositoryCount'), 1);
+    const reopened = { provider: { ...repository.provider } };
+    added.fire(reopened);
+    toggle();
+    assert.equal(visible.has(reopened), true);
+    assert.equal(keys.get('scmRepositoryVisible:' + reopened.provider.id), true);
+    assert.equal(keys.get('scmRepositoryVisibleCount'), 2);
+    second.dispose();
+    shutdown.fire();
+    assert.equal(CommandsRegistry.getCommand(id), undefined);
+    assert.equal(menu().length, 0);
+    assert.equal(keys.get('scmRepositoryCount'), 0);
+  `);
+}, 10000);
+
 test('desktop WebKit does not initiate a clipboard write on click or keydown', () => {
   webkit(`
     const { BrowserClipboardService } = await import('./src/vs/platform/clipboard/browser/clipboardService.ts');
