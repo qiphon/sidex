@@ -67,8 +67,14 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: "./src-tauri -> target"
+          # src-tauri shares the repository's Cargo.lock and target directory.
           key: test-${{ matrix.os }}
 
+      # Bound concurrent rustc/linker processes on macOS and report compilation
+      # separately so a runner failure can be distinguished from a test failure.
+      - name: Compile macOS tests
+        if: runner.os == 'macOS'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --no-run --jobs 2
+
       - name: Run tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
