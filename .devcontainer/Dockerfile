@@ -17,7 +17,7 @@ RUN apt-get update && apt-get install -y \
     git \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -fsSL https://bun.sh/install | bash -s -- bun-v1.4.5
+RUN curl -fsSL https://bun.sh/install | bash -s -- bun-v1.5.0
 ENV PATH="/root/.bun/bin:${PATH}"
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y

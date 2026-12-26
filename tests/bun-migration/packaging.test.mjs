@@ -5,6 +5,23 @@ import path from 'node:path';
 import { fixture } from './helpers.mjs';
 import * as staging from '../../scripts/stage-typescript-runtime.js';
 
+const bunVersion = '1.5.0';
+
+test('Bun versions match across package manifests, the dev container and CI', () => {
+  const read = file => fs.readFileSync(new URL('../../' + file, import.meta.url), 'utf8');
+  for (const file of ['package.json', 'infrastructure/marketplace-proxy/package.json']) {
+    assert.equal(JSON.parse(read(file)).packageManager, `bun@${bunVersion}`, file);
+  }
+  assert.equal(read('.devcontainer/Dockerfile').match(/bun-v([\d.]+)/)?.[1], bunVersion);
+  for (const workflow of ['audit', 'fmt', 'lint-js', 'release']) {
+    const source = read(`.github/workflows/${workflow}.yml`);
+    const versions = [...source.matchAll(/^\s*bun-version:\s*(\S+)/gm)].map(match => match[1]);
+    const setups = source.match(/uses:\s*oven-sh\/setup-bun@/g) ?? [];
+    assert.ok(setups.length > 0, workflow);
+    assert.deepEqual(versions, setups.map(() => bunVersion), workflow);
+  }
+});
+
 test('normal desktop build stages Bun and verifies its actual host architecture without Node fallback', async () => {
   const f = fixture('sidex-default-bun-');
   try {
@@ -55,11 +72,16 @@ for (const platform of ['linux','darwin','win32']) {
     };
     try {
       await t.test('stages both architectures',async()=>{
+        const cached = `src-tauri/extension-host/runtime/${platform}-x64/bun`;
+        f.write(`${cached}/version.txt`, '1.4.5');
+        f.write(`${cached}/bin/${exe}`, 'outdated-binary');
         await staging.stageBunRuntimeResources({root:f.root,platform,unpack});
+        assert.equal(fs.readFileSync(path.join(f.root,cached,'version.txt'),'utf8'), bunVersion);
+        assert.equal(fs.readFileSync(path.join(f.root,cached,'bin',exe),'utf8'), 'test-binary');
         for(const arch of ['x64','arm64']){
           assert.ok(fs.existsSync(path.join(f.root,`src-tauri/extension-host/runtime/${platform}-${arch}/bun/bin/${exe}`)));
           const pkgPlatform=platform==='win32'?'windows':platform;
-          assert.ok(packages.includes(`@oven/bun-${pkgPlatform}-${arch==='arm64'?'aarch64':'x64'}@1.4.5`));
+          assert.ok(packages.includes(`@oven/bun-${pkgPlatform}-${arch==='arm64'?'aarch64':'x64'}@${bunVersion}`));
         }
       });
       await t.test('idempotent when already staged',async()=>{

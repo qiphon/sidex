@@ -46,9 +46,9 @@ documents.
 
 ## Desktop packaging
 
-Tauri's before-build command runs `npm run build:desktop`. This builds the
+Tauri's before-build command runs `bun run build:desktop`. This builds the
 frontend, stages the npm TypeScript runtime, copies built WASM components with
-self-contained manifests, and stages pinned Bun 1.4.5, Node 24.22.3 and TSRS 7.1.0-beta.tsrs5
+self-contained manifests, and stages pinned Bun 1.5.0 and TSRS 7.1.0-beta.tsrs5
 runtimes for x64 and arm64 on the build platform. The application resolves
 resources relative to its installed bundle instead of the build machine.
 Every desktop build runs the Bun compatibility suite using the staged host

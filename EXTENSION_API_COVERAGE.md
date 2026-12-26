@@ -1,22 +1,75 @@
-# Extension Host API Coverage Report
+# VS Code extension compatibility in SideX
 
-> Generated: 2026-05-07
-> Extension host: `src-tauri/extension-host/host.cjs`
-> Rust API handler: `crates/sidex-extension-api/src/api.rs`
+Verified on macOS with Bun 1.5.0 on 2026-12-26. The desktop worker is
+`src-tauri/extension-host/host.cjs`. Its workbench bridge is
+`src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts`.
 
-## Bun compatibility checks
+## What the tests exercise
 
-Run `bun run test:bun` from the repository root. The declaration test reads
-`src/vscode-dts/vscode.d.ts` and checks namespace members, class methods,
-static members and enum keys against the loaded host. A passing surface test
-does not verify signatures, instance properties, proposed APIs or UI behavior.
+Run `bun run test:release` for the regression suite. The API declaration test
+compares exported names, methods and enum keys against the checked-in
+`src/vscode-dts/vscode.d.ts`. A matching name alone says nothing about the
+behavior of a method. The following tests exercise observable results.
 
-The behavioral tests cover command activation, CommonJS and ESM imports,
-snippet construction, Unicode encoding, authentication account discovery,
-virtual file access, terminal lifecycle, debug focus, save responses, and
-notebook serialization and edits. The workbench handles text saves through
-its text file service. Virtual file providers are scoped to the Bun host.
-Cross-provider moves and copies are unsupported.
+| Area | Regression scenarios | Tests |
+| --- | --- | --- |
+| Activation | Case-insensitive lookup, concurrent dependencies, missing or cyclic dependencies, failure cleanup, reload, implicit activation and exports | [Dependencies](tests/release/extension-dependencies.test.mjs) |
+| Worker | Start the actual Bun child over JSON IPC, add a workspace folder with a nested marker, activate ESM and CommonJS, run a command and shut down | [Worker IPC](tests/bun-migration/extension-worker-ipc.test.mjs) |
+| Editor | Text editor commands, versioned edits, snippet application, selection, split-editor identity, rejection, UTF-16/CRLF, focus and transient messages | [Editor behavior](tests/release/extension-editor-behavior.test.mjs) |
+| Workbench | Stable tab and group identity, change events, closing, vetoes and stale windows | [Tabs](tests/release/extension-tab-groups.test.mjs) |
+| Files | Bulk edits, create/rename/delete participants, save participants, cancellation, errors and completion acknowledgements | [File events](tests/bun-migration/workspace-file-events.test.mjs) |
+| Discovery | Glob patterns, exclusions, cancellation, nested and neighboring workspace roots | [File search](tests/release/extension-find-files.test.mjs) |
+| Language features | Execute definition, type definition, declaration, implementation, reference, hover and completion commands through the editor registry | [Public commands](tests/release/extension-provider-commands.test.mjs) |
+| Suggestions | Preserve insertion and replacement spans, snippets, edits and completion kinds when converting to Monaco | [Completions](tests/release/extension-completion-edits.test.mjs) |
+| Resource identity | Compare against workbench URIs for Unicode, spaces, escaped characters, virtual resources and unsaved files | [URI parity](tests/release/extension-uri.test.mjs) |
+| TypeScript | Locate SideX's bundled SDK when required, preserving extension-local module precedence | [SDK resolution](tests/release/extension-typescript-sdk.test.mjs) |
+
+The WebSocket tests in [extension-host.test.mjs](tests/bun-migration/extension-host.test.mjs)
+exercise the additional supervisor and network layer. They require permission to
+listen on loopback. The IPC test runs independently of that permission.
+
+## Installed extensions
+
+Run only trusted packages. The script executes each supplied extension with
+the user's OS permissions. It creates a temporary copy, a fresh profile and a
+two-commit Git repository per process, then removes those temporary files.
+No Marketplace download or extension source is included. Pass installed
+extension directories, for example
+
+```sh
+bun tests/extension-smoke/installed.mjs ~/.vscode/extensions/huizhou.githd-2.5.7 ~/.vscode/extensions/pranaygp.vscode-css-peek-4.5.1
+```
+
+The [runner](tests/extension-smoke/installed.mjs) loads the real extension
+into the SideX host. A [test peer](tests/extension-smoke/worker.cjs) answers
+workbench messages. These checks stop at the workbench boundary. They cannot
+establish that a packaged window rendered the resulting UI. Other extension
+IDs receive an activation check only.
+
+| Extension and tested version | Result observed |
+| --- | --- |
+| GitHD 2.5.7 | View Line History on line 2 produced a virtual document containing both commits after the loading document changed. |
+| Git Graph 1.30.0 | The view command generated webview HTML. |
+| Partial Diff 1.4.6 | Marking and comparing two selections dispatched `vscode.diff`. |
+| Path Intellisense 2.10.0 | After `./`, the candidate inserted `card` at the cursor. |
+| Path Autocomplete 1.26.0 | After `./ca`, the candidate inserted `rd` without replacing `ca`. |
+| CSS Peek 4.5.1 | Resolving an HTML class returned its definition in `site.css`. |
+| TS Space Prompt 1.0.4 and Stylesheet Lens 1.0.5 | Registered completion and workspace symbol providers, and a CodeLens provider, respectively. |
+| Color Highlight 2.8.0, Branch Diff 1.1.1, FileHeader 0.0.2 and ES JS Snippets 5.1.0 | Activation only. |
+
+GitHD 2.5.7 returns early when the active line is zero. This also explains
+why invoking its command on line 1 can produce no view. The host preserves
+VS Code's zero-based selection coordinates.
+
+## Remaining gaps
+
+- **Installation and startup.** The desktop scan still filters specific extensions, including Copilot, Swift, built-in authentication providers and, by default, Pylance. See [desktop scan](src-tauri/src/commands/extension_platform.rs) and [registry](crates/sidex-extensions/src/registry.rs). Passing a directory directly to the smoke runner bypasses discovery.
+- **Terminal and debugger.** Desktop terminal focus, shell integration and exit events need end-to-end coverage. Debug focus tests do not validate launching external adapters or native dependencies on each OS.
+- **Notebooks.** Host serialization and document edits have coverage. Desktop editor synchronization, kernel execution, mixed text and notebook edits and untitled saves remain incomplete.
+- **Chat and language models.** The host does not supply a working language model or the full chat session and language model proxy proposals required by some extensions. Permission to use a proposed API alone cannot supply the implementation.
+- **Other hosts and providers.** Web-only and remote extension hosts, native modules, authentication flows, provider-specific file systems and cross-provider moves require separate checks. File system watchers and user-initiated file operations have distinct event contracts.
+
+## Additional manual checks
 
 For manual smoke tests, load the Microsoft vscode-extension-samples examples
 (checked at `ea85cf9019d7d777b666445e6988a712096e0cd9`) with the host.
@@ -24,54 +77,3 @@ Execute `extension.helloWorld`, write and read a `memfs:/hello.txt` resource,
 activate the code actions sample, and execute
 `notebook-serializer-sample.createJsonNotebook`. Check the initial JSON cell
 in the host. Desktop rendering and kernel execution require separate checks.
-
-## Historical estimates (2026-05-07)
-
-| Category | Implemented | Partial | Stubs | Total | Coverage |
-|----------|------------|---------|-------|-------|----------|
-| Core types (Position, Range, etc.) | 110+ | 0 | 0 | 110+ | ~100% |
-| `vscode.commands` | 4 | 0 | 0 | 4 | 100% |
-| `vscode.workspace` | 12 | 2 | 8 | 22 | ~55% |
-| `vscode.window` | 22 | 1 | 11 | 34 | ~65% |
-| `vscode.languages` | 22 | 0 | 10 | 32 | ~69% |
-| `vscode.env` | 14 | 0 | 1 | 15 | ~93% |
-| `vscode.extensions` | 2 | 0 | 1 | 3 | ~67% |
-| `vscode.tasks` | 5 | 0 | 0 | 5 | 100% |
-| `vscode.debug` | 12 | 0 | 2 | 14 | ~86% |
-| `vscode.authentication` | 3 | 0 | 0 | 3 | 100% |
-| `vscode.l10n` | 1 | 0 | 2 | 3 | ~33% |
-| `vscode.notebooks` | 1 | 0 | 3 | 4 | ~25% |
-| `vscode.scm` | 1 | 0 | 2 | 3 | ~33% |
-| `vscode.comments` | 1 | 0 | 0 | 1 | 100% |
-| `vscode.tests` | 1 | 0 | 3 | 4 | ~25% |
-| `vscode.chat` | 1 | 0 | 2 | 3 | ~33% |
-| `vscode.lm` | 1 | 0 | 4 | 5 | ~20% |
-
-## Critical Gaps (P0/P1)
-
-### File Events
-- `onDidCreateFiles`, `onDidDeleteFiles`, `onDidRenameFiles` — all `noopEvent`
-- `onWillSaveTextDocument` — `noopEvent`
-- Workspace folder changes are delivered when the host receives a folder delta.
-
-### Terminal Events
-- Host-created terminals emit open, show/focus and dispose events. UI-originated changes still need synchronization.
-
-### Notebook APIs
-- Host documents support open, change, save and close events. The editor state is local to the host. Desktop rendering, mixed text/notebook edits and untitled notebook saves remain incomplete.
-- Notebook controller execution is a stub
-
-### Language Model & Chat
-- `vscode.lm.selectChatModels` returns `[]`
-- `vscode.chat.createChatParticipant` is a stub
-- `vscode.chat.registerChatSessionItemProvider` and `vscode.lm.registerChatModelProvider` are currently no-op registrations.
-- The `openai.chatgpt` extension requests the `chatSessionsProvider` and `languageModelProxy` proposed APIs. SideX's desktop host does not implement those contracts end to end, so the proposals remain unavailable in a packaged build. Granting proposed-API permission alone does not implement these features; use an extension version that does not depend on them until the host supports them.
-
-### Tab Groups
-- `vscode.window.tabGroups` returns an empty stub
-
-## Recommended Next Steps
-
-1. **File events** — Connect the Rust file watcher to the extension host events
-2. **Terminal events** — Synchronize focus and exit events from the desktop terminal.
-3. **Notebook editors** — Bind host state to workbench editors and kernel execution.

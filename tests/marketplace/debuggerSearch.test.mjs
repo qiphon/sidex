@@ -3,7 +3,20 @@ import { InstantiationService } from '../../src/vs/platform/instantiation/common
 import { ServiceCollection } from '../../src/vs/platform/instantiation/common/serviceCollection.ts';
 import { AbstractExtensionGalleryService } from '../../src/vs/platform/extensionManagement/common/extensionGalleryService.ts';
 import { IExtensionsWorkbenchService } from '../../src/vs/workbench/contrib/extensions/common/extensions.ts';
-import { TauriDebugContribution } from '../../src/vs/workbench/contrib/debug/browser/tauriDebugContribution.ts';
+
+// The terminal contribution declares a MouseEvent subclass at import time.
+// Bun's headless tests never dispatch it, so keep the shim local to the import.
+async function loadDebugContribution() {
+	const needsMouseEvent = typeof globalThis.MouseEvent === 'undefined';
+	if (needsMouseEvent) globalThis.MouseEvent = class extends Event {};
+	try {
+		return await import('../../src/vs/workbench/contrib/debug/browser/tauriDebugContribution.ts');
+	} finally {
+		if (needsMouseEvent) delete globalThis.MouseEvent;
+	}
+}
+
+const { TauriDebugContribution } = await loadDebugContribution();
 
 test('empty adapter discovery opens debugger search with the optional language', async () => {
 	const searches = [];

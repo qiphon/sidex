@@ -2,9 +2,12 @@ import { runtimeErrors } from '../../../../../runtime-errors.js';
 import { localize } from '../../../../nls.js';
 import { modulePathAtPosition } from '../../../../editor/common/core/modulePathAt.js';
 import { importedBinding, offlineModule } from './offlineDefinition.js';
-import { IFileService } from '../../../../platform/files/common/files.js';
+import { FileOperation, IFileService } from '../../../../platform/files/common/files.js';
+import { IWorkingCopyFileService, type SourceTargetPair } from '../../../services/workingCopy/common/workingCopyFileService.js';
+import { decodeBase64 } from '../../../../base/common/buffer.js';
+import { generateUuid } from '../../../../base/common/uuid.js';
 import { startupSpan } from '../../../../../startup-log.js';
-import { DeferredPromise, raceTimeout, Sequencer } from '../../../../base/common/async.js';
+import { DeferredPromise, raceCancellation, raceTimeout, Sequencer } from '../../../../base/common/async.js';
 import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
 import { DisposableMap, Disposable, IDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
@@ -15,15 +18,22 @@ import { ILanguageFeaturesService } from '../../../../editor/common/services/lan
 import { IModelService } from '../../../../editor/common/services/model.js';
 import { IMarkerService, MarkerSeverity } from '../../../../platform/markers/common/markers.js';
 import type { IMarkerData } from '../../../../platform/markers/common/markers.js';
-import { IBulkEditService, ResourceTextEdit } from '../../../../editor/browser/services/bulkEditService.js';
+import { IBulkEditService, ResourceFileEdit, ResourceTextEdit } from '../../../../editor/browser/services/bulkEditService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+import { columnToEditorGroup, editorGroupToColumn } from '../../../services/editor/common/editorGroupColumn.js';
+import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
+import { IUserActivityService } from '../../../services/userActivity/common/userActivityService.js';
+import { ExtensionEditorTabs } from './extensionEditorTabs.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { ILanguageConfigurationService } from '../../../../editor/common/languages/languageConfigurationRegistry.js';
 import type { LanguageConfiguration } from '../../../../editor/common/languages/languageConfiguration.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
 import { IStatusbarService, StatusbarAlignment } from '../../../services/statusbar/browser/statusbar.js';
 import type { IStatusbarEntryAccessor } from '../../../services/statusbar/browser/statusbar.js';
-import type { ITextModel } from '../../../../editor/common/model.js';
+import { EndOfLineSequence, type ITextModel } from '../../../../editor/common/model.js';
+import { EditorOption } from '../../../../editor/common/config/editorOptions.js';
+import { SnippetController2 } from '../../../../editor/contrib/snippet/browser/snippetController2.js';
 import type { Position } from '../../../../editor/common/core/position.js';
 import type { CancellationToken as _CancellationToken } from '../../../../base/common/cancellation.js';
 import type {
@@ -54,6 +64,7 @@ import type {
 } from '../../../../editor/common/languages.js';
 import {
 	CompletionItemKind,
+	CompletionItemInsertTextRule,
 	DocumentHighlightKind,
 	FoldingRangeKind,
 	SymbolKind,
@@ -105,7 +116,7 @@ import { IWebviewViewService } from '../../webviewView/browser/webviewViewServic
 import { ExtensionIdentifier } from '../../../../platform/extensions/common/extensions.js';
 import { IWebviewService } from '../../webview/browser/webview.js';
 import { ICodeEditorService } from '../../../../editor/browser/services/codeEditorService.js';
-import type { ICodeEditor } from '../../../../editor/browser/editorBrowser.js';
+import { getCodeEditor, type ICodeEditor } from '../../../../editor/browser/editorBrowser.js';
 
 
 
@@ -193,6 +204,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private readonly _providerRequestQueue = new ProviderRequestQueue();
 	private _documentsSyncInitialized = false;
 	private _activeEditorSyncInitialized = false;
+	private _tabGroups: ExtensionEditorTabs | undefined;
 	private _updateTrackedEditors: (() => void) | undefined;
 	private _initialEditorsDeltaSent = false;
 	private _trackedEditors = new Map<string, { editor: ICodeEditor; uri: string; listeners: IDisposable[] }>();
@@ -223,6 +235,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		@IMarkerService private readonly markerService: IMarkerService,
 		@IBulkEditService private readonly bulkEditService: IBulkEditService,
 		@IEditorService private readonly editorService: IEditorService,
+		@IEditorGroupsService private readonly editorGroupsService: IEditorGroupsService,
+		@IUserActivityService private readonly userActivityService: IUserActivityService,
+		@IConfigurationService private readonly configurationService: IConfigurationService,
 		@IQuickInputService private readonly quickInputService: IQuickInputService,
 		@ILanguageConfigurationService private readonly langConfigService: ILanguageConfigurationService,
 		@IWorkspaceContextService private readonly workspaceContextService: IWorkspaceContextService,
@@ -236,6 +251,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		@IDebugService private readonly debugService: IDebugService,
 		@IFileDialogService private readonly fileDialogService: IFileDialogService,
 		@ITextFileService private readonly textFileService: ITextFileService,
+		@IWorkingCopyFileService private readonly workingCopyFileService: IWorkingCopyFileService,
 		@IWebviewWorkbenchService private readonly webviewWorkbenchService: IWebviewWorkbenchService,
 		@IInstantiationService private readonly instantiationService: IInstantiationService,
 		@ICommandService private readonly commandService: ICommandService,
@@ -252,6 +268,18 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		if ((globalThis as any).__SIDEX_TAURI__ !== true) {
 			return;
 		}
+		this._tabGroups = this._register(new ExtensionEditorTabs(this.editorGroupsService, this.editorService, params => {
+			this._send({ type: 'tabGroupsChanged', params: { ...params, focused: document.hasFocus(), active: this.userActivityService.isActive } });
+		}));
+		const syncTabs = () => this._tabGroups?.sync(true);
+		window.addEventListener('focus', syncTabs);
+		window.addEventListener('blur', syncTabs);
+		this._register(toDisposable(() => {
+			window.removeEventListener('focus', syncTabs);
+			window.removeEventListener('blur', syncTabs);
+		}));
+		this._register(this.userActivityService.onDidChangeIsActive(syncTabs));
+		this._registerWorkspaceParticipants();
 		const viewModel = this.debugService.getViewModel();
 		const sendFocus = () => {
 			const thread = viewModel.focusedThread;
@@ -391,7 +419,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			}
 
 			if (loadResult?.extensionId && !loadResult.alreadyActive) {
-				this._send({ id: this._nextId(), type: 'activateExtension', params: { extensionId: loadResult.extensionId } });
+				this._send({ id: this._nextId(), type: 'activateExtension', params: { extensionId: loadResult.extensionId, startup: true } });
 			}
 		} catch (err: any) {
 			if (!this._connected || !this._workerReady) {
@@ -1090,6 +1118,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._workerReady = false;
 				this.logService.info('[ExtHost] WebSocket open; waiting for handshake');
 				this._sendWorkspaceFolders();
+				this._tabGroups?.sync(true);
 			};
 
 			ws.onmessage = (event) => {
@@ -1282,6 +1311,19 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		switch (msg.type) {
+			case 'closeTabs': {
+				if (!this._tabGroups || msg.windowId !== this._tabGroups.windowId) { break; }
+				const socket = this._ws;
+				void this._tabGroups.close(msg).catch(error => {
+					this.logService.warn('[ExtHost] Failed to close editor tabs', error);
+					return false;
+				}).then(value => {
+					if (socket === this._ws) {
+						this._send({ type: 'messageResponse', params: { requestId: msg.requestId, value } });
+					}
+				});
+				break;
+			}
 			case 'documentResyncRequired': {
 				const model = this.modelService.getModels().find(model => model.uri.toString() === msg.uri);
 				if (model && !model.isDisposed() && this._canSyncExtHostDocument(model.uri.scheme)) {
@@ -1291,6 +1333,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			}
 			case 'sidex:handshake':
 				void this._onHandshake(msg as HandshakeMessage).catch(error => this.logService.warn('[ExtHost] Handshake initialization failed', error));
+				break;
+			case 'providerCapabilitiesChanged':
+				void this._queryAndRegisterProviders();
 				break;
 			case 'extensionActivated':
 				this._activatedCount++;
@@ -1312,9 +1357,26 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			case 'diagnosticsChanged':
 				this._onDiagnosticsChanged(msg.uri, msg.diagnostics);
 				break;
-			case 'applyEdit':
-				this._onApplyEdit(msg.edits);
+			case 'saveAll':
+			case 'applyEdit': {
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
+				const token = msg.saveId && this._saveParticipants.get(msg.saveId);
+				// Save participants are scoped to the requesting window and save.
+				if (msg.saveId && !token) { break; }
+				const socket = this._ws;
+				const operation = msg.type === 'saveAll'
+					? this.editorService.saveAll({ includeUntitled: msg.includeUntitled }).then(result => result.success)
+					: this._onApplyEdit(msg.edits, token);
+				void operation.catch(error => {
+					this.logService.warn('[ExtHost] Workspace operation failed', error);
+					return false;
+				}).then(value => {
+					if (msg.requestId !== undefined && socket === this._ws) {
+						this._send({ type: 'messageResponse', params: { requestId: msg.requestId, value } });
+					}
+				});
 				break;
+			}
 			case 'showMessage':
 				this.logService.info(`[ExtHost] ${msg.severity}: ${msg.message}`);
 				break;
@@ -1332,9 +1394,16 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			case 'setDocumentLanguage':
 				this.modelService.getModel(URI.parse(msg.uri))?.setLanguage(msg.languageId);
 				break;
-			case 'showTextDocument':
-				this._onShowTextDocument(msg.uri, msg.options, msg.contents, msg.languageId);
+			case 'showTextDocument': {
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
+				const socket = this._ws;
+				void this._onShowTextDocument(msg.uri, msg.options, msg.contents, msg.languageId).then(value => {
+					if (msg.requestId !== undefined && socket === this._ws) {
+						this._send({ type: 'messageResponse', params: { requestId: msg.requestId, value } });
+					}
+				});
 				break;
+			}
 			case 'showQuickPick':
 				this._onShowQuickPick(msg.id, msg.items, msg.options);
 				break;
@@ -1369,6 +1438,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._onShowOpenDialog(msg.id, msg.options);
 				break;
 			case 'saveResource': {
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
 				const resource = URI.parse(msg.uri);
 				const save = msg.saveAs ? this.textFileService.saveAs(resource) : this.textFileService.save(resource);
 				save.then(
@@ -1495,6 +1565,18 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			case 'createNotebookController':
 				this.logService.info(`[ExtHost] createNotebookController: ${msg.id}`);
 				break;
+			case 'tryEditorEdit':
+			case 'tryInsertSnippet': {
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
+				let value = false;
+				try {
+					value = this._applyEditorOperation(msg);
+				} catch (error) {
+					this.logService.warn('[ExtHost] Editor operation failed', error);
+				}
+				this._send({ id: this._nextId(), type: 'messageResponse', params: { requestId: msg.requestId, value } });
+				break;
+			}
 			case 'trySetSelections':
 				this._onTrySetSelections(msg.editorId, msg.selections);
 				break;
@@ -1531,6 +1613,14 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private _onExecuteWorkbenchCommand(reqId: number, command: string, args: any[]): void {
+		if (command === '_sidex.getCommands') {
+			const result = [...CommandsRegistry.getCommands().keys()];
+			this._send({ id: this._nextId(), type: 'workbenchCommandResult', params: { reqId, result } });
+			return;
+		}
+		if (command.startsWith('_execute') && args?.[0]?.$mid === 1 && typeof args[0].scheme === 'string') {
+			args = [URI.revive(args[0]), ...args.slice(1)];
+		}
 		const workbenchCommand = command === 'setContext' ? '_setContext' : command;
 		this.commandService.executeCommand(workbenchCommand, ...(args || [])).then(
 			(result) => {
@@ -1606,6 +1696,36 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	private _findTrackedEditor(editorId: string): ICodeEditor | undefined {
 		return this._trackedEditors.get(editorId)?.editor;
+	}
+
+	private _applyEditorOperation(msg: {
+		type: 'tryEditorEdit' | 'tryInsertSnippet'; editorId: string; version: number;
+		options?: { undoStopBefore?: boolean; undoStopAfter?: boolean; keepWhitespace?: boolean };
+		edits?: { range: Parameters<typeof toVscRange>[0]; text: string; forceMoveMarkers?: boolean }[];
+		ranges?: Parameters<typeof toVscRange>[0][]; template?: string; eol?: 1 | 2;
+	}): boolean {
+		const editor = this._findTrackedEditor(msg.editorId);
+		const model = editor?.getModel();
+		if (!editor || !model || editor.getOption(EditorOption.readOnly) || model.getVersionId() !== msg.version) {
+			return false;
+		}
+		const { undoStopBefore = true, undoStopAfter = true, keepWhitespace = false } = msg.options ?? {};
+		if (msg.type === 'tryInsertSnippet') {
+			const controller = SnippetController2.get(editor);
+			const template = msg.template;
+			if (!controller || !msg.ranges?.length || typeof template !== 'string') { return false; }
+			controller.apply(msg.ranges.map(r => ({ range: Range.lift(toVscRange(r)), template, keepWhitespace })),
+				{ undoStopBefore, undoStopAfter, adjustWhitespace: !keepWhitespace });
+			return true;
+		}
+		const edits = (msg.edits ?? []).map(edit => ({
+			range: toVscRange(edit.range), text: edit.text, forceMoveMarkers: edit.forceMoveMarkers,
+		}));
+		if (undoStopBefore) { editor.pushUndoStop(); }
+		if (edits.length && !editor.executeEdits('extensionHost', edits)) { return false; }
+		if (msg.eol !== undefined) { model.pushEOL(msg.eol === 1 ? EndOfLineSequence.LF : EndOfLineSequence.CRLF); }
+		if (undoStopAfter) { editor.pushUndoStop(); }
+		return true;
 	}
 
 	private _onTrySetSelections(editorId: string, selections: any[]): void {
@@ -1844,7 +1964,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			this._syncActiveEditor();
 			this._startEditorTracking();
 			for (const ext of msg.extensions) {
-				this._send({ id: this._nextId(), type: 'activateExtension', params: { extensionId: ext.id } });
+				this._send({ id: this._nextId(), type: 'activateExtension', params: { extensionId: ext.id, startup: true } });
 			}
 			void this._restartWorkerReady?.complete(true);
 			setTimeout(() => {
@@ -1866,7 +1986,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			customEditorProviders: string[];
 			virtualDocumentSchemes?: string[];
 			treeDataProviders?: { viewId: string; canSelectMany: boolean }[];
-		}>('getExtensionState', {}, { timeoutMs: 5000, allowBeforeHandshake: true }).then(
+		}>('getExtensionState', { workbenchCommands: true }, { timeoutMs: 5000, allowBeforeHandshake: true }).then(
 			(state) => {
 				if (socket !== this._ws) { trace.failed(); return false; }
 				if (!state) {
@@ -1940,6 +2060,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			}
 			this.logService.info(`[SideX-JS] provider capabilities kinds=${Object.keys(caps ?? {}).length} elapsed_ms=${Date.now() - started}`);
 			if (!caps || Object.keys(caps).length === 0) {
+				if (caps && this._providerRegistrations.length) { this._registerProviders(caps); }
 				trace.failed();
 				if (!this._capabilitiesQueried && this._connected && this._capabilityRetryCount < 5) {
 					this._capabilityRetryCount++;
@@ -1976,19 +2097,6 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._providerRegistrations.forEach(d => d.dispose());
 		this._providerRegistrations = [];
 
-		const selectors = (selectorList: unknown[][]): LanguageSelector => {
-			const all: string[] = [];
-			for (const s of selectorList.flat()) {
-				if (typeof s === 'string') {
-					all.push(s);
-				} else if (s && typeof (s as any).language === 'string') {
-					all.push((s as any).language);
-				}
-			}
-			const unique = [...new Set(all)];
-			return unique.length > 0 ? unique as LanguageSelector : '*';
-		};
-
 		// SideX: New capability format — `{selector, extensionId, displayName}[]`.
 		// Old format was just `selector[][]` (arrays of selectors). Normalize.
 		const normalizeProviders = (raw: any): Array<{ selector: unknown[]; extensionId?: string; displayName?: string }> => {
@@ -2002,9 +2110,16 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			});
 		};
 
+		const selectors = (entries: unknown[]): LanguageSelector => {
+			const all = normalizeProviders(entries).flatMap(entry => entry.selector ?? '*');
+			return all.length ? all as LanguageSelector : '*';
+		};
+
 		if (caps.completion) {
+			const triggers = caps.completion.flatMap((entry: any) => entry?.triggerCharacters ?? []);
 			this._providerRegistrations.push(
 				this.languageFeatures.completionProvider.register(selectors(caps.completion), {
+					triggerCharacters: [...new Set<string>(triggers)],
 					_debugDisplayName: 'tauriExtHost',
 					provideCompletionItems: (model, position, context, _token) =>
 						this._provideCompletionItems(model, position, context),
@@ -2233,21 +2348,23 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 		try {
 			const timeoutMs = this._completionColdStart ? 20000 : 10000;
-			const result = await this._request<{ items: any[] } | null>('provideCompletionItems', {
+			const result = await this._request<{ items: any[]; isIncomplete?: boolean } | null>('provideCompletionItems', {
 				...modelToParams(model, position),
 				triggerCharacter: context.triggerCharacter,
 				triggerKind: context.triggerKind,
 			}, { timeoutMs });
-			let suggestions = this._normalizeCompletionItems(result?.items ?? []);
+			let suggestions = this._normalizeCompletionItems(result?.items ?? [], position);
+			let incomplete = !!result?.isIncomplete;
 			if (suggestions.length === 0) {
 				const fallbackPositions = this._completionFallbackPositions(model, position);
 				for (const fallbackPos of fallbackPositions) {
-					const fallbackResult = await this._request<{ items: any[] } | null>('provideCompletionItems', {
+					const fallbackResult = await this._request<{ items: any[]; isIncomplete?: boolean } | null>('provideCompletionItems', {
 						...modelToParams(model, fallbackPos),
 						triggerCharacter: undefined,
 						triggerKind: context.triggerKind,
 					}, { timeoutMs: Math.min(timeoutMs, 4000) });
-					suggestions = this._normalizeCompletionItems(fallbackResult?.items ?? []);
+					suggestions = this._normalizeCompletionItems(fallbackResult?.items ?? [], position);
+					incomplete ||= !!fallbackResult?.isIncomplete;
 					if (suggestions.length > 0) {
 						break;
 					}
@@ -2262,7 +2379,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			}
 			return {
 				suggestions,
-				incomplete: false,
+				incomplete,
 			};
 		} catch (error) {
 			const latencyMs = Date.now() - startedAt;
@@ -2912,6 +3029,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			const model = editor.getModel()!;
 			const selections = editor.getSelections() || [];
 			const config = editor.getOptions();
+			const pane = this.editorService.visibleEditorPanes.find(p => getCodeEditor(p.getControl()) === editor);
 			const visibleRanges = editor.getVisibleRanges() || [];
 			return {
 				id: getEditorId(editor),
@@ -2930,7 +3048,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					start: { line: r.startLineNumber - 1, character: r.startColumn - 1 },
 					end: { line: r.endLineNumber - 1, character: r.endColumn - 1 },
 				})),
-				viewColumn: 1,
+				viewColumn: pane ? editorGroupToColumn(this.editorGroupsService, pane.group) + 1 : 1,
 			};
 		};
 
@@ -3155,44 +3273,107 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 
-	private async _onApplyEdit(edits: any[]): Promise<void> {
-		if (!edits?.length) {
-			return;
-		}
-		try {
-			const textEdits = edits.map(e => new ResourceTextEdit(
-				URI.parse(e.uri),
-				{
-					range: toVscRange(e.range),
-					text: e.newText,
-				},
-			));
-			await this.bulkEditService.apply(textEdits);
-		} catch (e) {
-			this.logService.warn('[ExtHost] applyEdit failed:', e);
-		}
+	private async _onApplyEdit(edits: any[], token?: _CancellationToken, undoRedoGroupId?: number): Promise<boolean> {
+		if (token?.isCancellationRequested || !edits?.length) { return false; }
+		const resources = edits.map(e => {
+			if (e.oldUri || e.newUri) {
+				const options = { ...e.options };
+				if (typeof e.contents === 'string') { options.contents = Promise.resolve(decodeBase64(e.contents)); }
+				return new ResourceFileEdit(e.oldUri ? URI.parse(e.oldUri) : undefined,
+					e.newUri ? URI.parse(e.newUri) : undefined, options, e.metadata);
+			}
+			if (!e.uri || !isWireRange(e.range) || typeof e.newText !== 'string') {
+				throw new Error('Invalid workspace text edit');
+			}
+			return new ResourceTextEdit(URI.parse(e.uri), {
+				range: toVscRange(e.range), text: e.newText, insertAsSnippet: e.insertAsSnippet,
+				eol: e.newEol === 1 || e.newEol === 2 ? e.newEol - 1 : undefined,
+			}, e.versionId, e.metadata);
+		});
+		return (await this.bulkEditService.apply(resources, { token, undoRedoGroupId })).isApplied;
+	}
+
+	private readonly _saveParticipants = new Map<string, _CancellationToken>();
+
+	private _registerWorkspaceParticipants(): void {
+		this._register(this.textFileService.files.addSaveParticipant({
+			participate: async (model, context, _progress, token) => {
+				const uri = model.resource.toString();
+				if (!this._workerReady || !model.textEditorModel || !this._hostDocumentVersions.has(uri) || token.isCancellationRequested) { return; }
+				const saveId = generateUuid();
+				this._saveParticipants.set(saveId, token);
+				try {
+					await this._request('documentWillSave', {
+						saveId, uri, version: model.textEditorModel.getVersionId(), reason: context.reason,
+					}, { timeoutMs: 1750 });
+				} finally { this._saveParticipants.delete(saveId); }
+			},
+		}));
+
+		// Working-copy operations include explorer actions and bulk edits. Raw
+		// file-service events also include external writes and workspace.fs.
+		const describe = (operation: FileOperation, files: readonly SourceTargetPair[]) => {
+			if (!this._workerReady || !files.length || operation === FileOperation.WRITE) { return undefined; }
+			const kind = operation === FileOperation.MOVE ? 'rename' : operation === FileOperation.DELETE ? 'delete' : 'create';
+			return { kind, files: files.map(f => ({ source: f.source?.toString(), target: f.target.toString() })) };
+		};
+		const participating = new Set<string>();
+		this._register(this.workingCopyFileService.addFileOperationParticipant({
+			participate: async (files, operation, undoInfo, timeout, token) => {
+				const data = describe(operation, files);
+				if (!data || undoInfo?.isUndoing || token.isCancellationRequested || data.files.some(f => participating.has(f.target))) { return; }
+				const operationId = generateUuid();
+				const edits = await raceCancellation(
+					this._request<any[]>('fileOperationWillRun', { ...data, timeout, operationId }, { timeoutMs: timeout }), token
+				).finally(() => {
+					if (token.isCancellationRequested) { this._send({ type: 'cancelFileOperation', params: { operationId } }); }
+				});
+				if (!edits?.length || token.isCancellationRequested) { return; }
+				// Additional file edits must not re-enter the same will-event indefinitely.
+				const targets = edits.map(e => e.newUri ?? e.oldUri).filter(Boolean);
+				targets.forEach(uri => participating.add(uri));
+				try {
+					await this._onApplyEdit(edits, token, undoInfo?.undoRedoGroupId);
+				} finally { targets.forEach(uri => participating.delete(uri)); }
+			},
+		}));
+		this._register(this.workingCopyFileService.onDidRunWorkingCopyFileOperation(e => {
+			const data = describe(e.operation, e.files);
+			if (data) { this._send({ type: 'fileOperationDidRun', params: data }); }
+		}));
 	}
 
 
 	private async _onShowTextDocument(
-		uri: string, options?: { preview?: boolean; preserveFocus?: boolean }, contents?: string, languageId?: string
-	): Promise<void> {
-		if (!uri) {
-			return;
-		}
+		uri: string, options?: { preview?: boolean; preserveFocus?: boolean; viewColumn?: number; selection?: Parameters<typeof toVscRange>[0] },
+		contents?: string, languageId?: string
+	): Promise<{ editorId: string } | { error: string }> {
 		try {
 			const resource = URI.parse(uri);
 			const initialize = resource.scheme === 'untitled' && typeof contents === 'string' && !this.modelService.getModel(resource);
-			await this.editorService.openEditor({
+			const column = options?.viewColumn;
+			const group = column ? columnToEditorGroup(this.editorGroupsService, this.configurationService, column > 0 ? column - 1 : column) : undefined;
+			const pane = await this.editorService.openEditor({
 				resource,
 				...(initialize ? { contents, languageId } : {}),
-				options: { pinned: options?.preview === undefined ? undefined : !options.preview, preserveFocus: options?.preserveFocus },
-			});
-		} catch {
-			// best-effort
+				options: {
+					pinned: options?.preview === undefined ? undefined : !options.preview,
+					preserveFocus: options?.preserveFocus,
+					selection: options?.selection && toVscRange(options.selection),
+				},
+			}, group);
+			if (!pane) { return { error: 'Opening editor cancelled' }; }
+			const editor = getCodeEditor(pane.getControl());
+			// Enqueue the editor delta on this socket before acknowledging the open.
+			this._updateTrackedEditors?.();
+			for (const [editorId, entry] of this._trackedEditors) {
+				if (entry.editor === editor) { return { editorId }; }
+			}
+			return { error: 'No text editor available for ' + uri };
+		} catch (error) {
+			return { error: String(error) };
 		}
 	}
-
 
 	private async _onShowQuickPick(requestId: number, items: string[], options: any): Promise<void> {
 		try {
@@ -3840,11 +4021,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 
-	private _normalizeCompletionItems(items: any[]): CompletionItem[] {
+	private _normalizeCompletionItems(items: any[], position?: Position): CompletionItem[] {
 		const normalized: CompletionItem[] = [];
 		let dropped = 0;
 		for (const item of items) {
-			const converted = this._tryConvertCompletionItem(item);
+			const converted = this._tryConvertCompletionItem(item, position);
 			if (converted) {
 				normalized.push(converted);
 			} else {
@@ -3857,7 +4038,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		return normalized;
 	}
 
-	private _tryConvertCompletionItem(item: any): CompletionItem | null {
+	private _tryConvertCompletionItem(item: any, position?: Position): CompletionItem | null {
 		const label = typeof item?.label === 'string'
 			? item.label
 			: (typeof item?.label?.label === 'string' ? item.label.label : '');
@@ -3865,13 +4046,20 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			return null;
 		}
 
+		// A fallback probe may have run at the start of the word. Let Monaco
+		// supply the default word range if the edit misses the actual cursor.
+		const valid = (r: any) => isWireRange(r) && (!position || (
+			r.start.line === position.lineNumber - 1 && r.end.line === r.start.line &&
+			r.start.character <= position.column - 1 && r.end.character >= position.column - 1
+		));
 		let range: CompletionItem['range'] = undefined;
-		if (item.range) {
-			try {
-				range = toVscRange(item.range);
-			} catch {
-				range = undefined;
-			}
+		const { inserting, replacing } = item.range ?? {};
+		if (valid(item.range)) {
+			range = toVscRange(item.range);
+		} else if (valid(inserting) && valid(replacing) &&
+			inserting.start.line === replacing.start.line && inserting.start.character === replacing.start.character &&
+			inserting.end.character <= replacing.end.character) {
+			range = { insert: toVscRange(inserting), replace: toVscRange(replacing) };
 		}
 
 		const documentationValue = item.documentation === undefined || item.documentation === null
@@ -3885,8 +4073,16 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			kind: typeof item.kind === 'number' ? item.kind : CompletionItemKind.Text,
 			detail: typeof item.detail === 'string' ? item.detail : undefined,
 			documentation: documentationValue ? { value: documentationValue } : undefined,
-			insertText: typeof item.insertText === 'string' && item.insertText.length > 0 ? item.insertText : label,
+			insertText: typeof item.insertText === 'string' ? item.insertText : label,
+			insertTextRules: (item.isSnippet ? CompletionItemInsertTextRule.InsertAsSnippet : 0) |
+				(item.keepWhitespace ? CompletionItemInsertTextRule.KeepWhitespace : 0),
 			range,
+			additionalTextEdits: Array.isArray(item.additionalTextEdits) ? item.additionalTextEdits
+				.filter((edit: any) => isWireRange(edit?.range) && typeof edit.text === 'string')
+				.map((edit: any) => ({ range: toVscRange(edit.range), text: edit.text })) : undefined,
+			commitCharacters: Array.isArray(item.commitCharacters)
+				? item.commitCharacters.filter((c: unknown) => typeof c === 'string' && c.length === 1) : undefined,
+			command: typeof item.command?.id === 'string' ? item.command : undefined,
 			sortText: typeof item.sortText === 'string' ? item.sortText : undefined,
 			filterText: typeof item.filterText === 'string' ? item.filterText : undefined,
 			preselect: Boolean(item.preselect),

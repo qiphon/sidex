@@ -1,0 +1,203 @@
+import { test, expect } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { transform } from 'esbuild';
+import { prepareBunVscodeShim, cleanupBunVscodeShim } from '../../src-tauri/extension-host/bun-vscode-shim.cjs';
+
+// Load actual extension entry points in an isolated process, including the
+// private vscode package and the same message dispatcher used by the worker.
+function runHost(script) {
+  const shim = prepareBunVscodeShim();
+  try {
+    const child = Bun.spawnSync([process.execPath, '-e', `
+      const assert = require('node:assert/strict');
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const host = require('./src-tauri/extension-host/host.cjs');
+      const vs = require('vscode');
+      const send = (type, params) => host.handleMessage({ id: 1, type, params });
+      const start = extensionId => send('activateExtension', { extensionId, startup: true });
+      const load = (name, code, extra = {}) => {
+        const extensionPath = fs.mkdtempSync(path.join(process.env.SIDEX_BUN_SHIM_DIR, 'plugin-'));
+        const manifest = { publisher: 'Fixture', name, main: code ? 'index.cjs' : undefined, ...extra };
+        fs.writeFileSync(path.join(extensionPath, 'package.json'), JSON.stringify(manifest));
+        if (code) fs.writeFileSync(path.join(extensionPath, manifest.main), code);
+        const reply = send('loadExtension', { extensionPath });
+        assert.equal(reply.error, undefined);
+        return vs.extensions.getExtension(reply.result.extensionId);
+      };
+      const tick = () => new Promise(resolve => setImmediate(resolve));
+      const watchdog = setTimeout(() => { console.error('activation deadlocked'); process.exit(1); }, 3000);
+      try {
+        ${script}
+        await host.shutdown();
+        console.log('ok');
+      } catch (error) {
+        console.error(error);
+        process.exitCode = 1;
+      } finally { clearTimeout(watchdog); }
+    `], { env: { ...process.env, SIDEX_BUN_SHIM_DIR: shim.root, NODE_PATH: shim.modules }, timeout: 4500 });
+    expect(child.exitCode, child.stderr.toString()).toBe(0);
+    expect(child.stdout.toString()).toContain('ok');
+  } finally { cleanupBunVscodeShim(shim.root); }
+}
+
+test('parallel consumers and a command await one shared ESM dependency before executing any entry point', () => {
+  runHost(`
+    globalThis.order = [];
+    const shared = load('Shared', 'export async function activate() { await Bun.sleep(15); order.push("shared"); return { version: 7 }; }',
+      { main: 'index.mjs', activationEvents: ['onLanguage:other'] });
+    const middle = load('middle', 'const ext = require("vscode").extensions.getExtension("FIXTURE.shared"); order.push("middle"); exports.activate = () => ext.exports;',
+      { extensionDependencies: ['fixture.SHARED'] });
+    const consumer = load('Consumer', 'const vs = require("vscode"); order.push("consumer"); exports.activate = c => { const api = vs.extensions.getExtension("fixture.middle").exports; c.subscriptions.push(vs.commands.registerCommand("test.getVersion", () => api.version)); return api; };',
+      { extensionDependencies: ['Fixture.middle', 'fixture.Shared'], contributes: { commands: [{ command: 'test.getVersion' }] } });
+    const [result, a, b] = await Promise.all([send('executeCommand', {command: 'test.getVersion'}), middle.activate(), consumer.activate()]);
+    assert.deepEqual(order, ['shared', 'middle', 'consumer']);
+    assert.equal(result.result, 7);
+    assert.equal(shared.exports, a);
+    assert.equal(a, b);
+  `);
+});
+
+test('dependency failures block module side effects, propagate to command callers and recover on install or reload', () => {
+  runHost(`
+    const consumer = load('user', 'globalThis.entered = true; exports.activate = () => "ready";',
+      { extensionDependencies: ['fixture.missing'], contributes: { commands: [{ command: 'test.missing' }] } });
+    const first = await send('executeCommand', {command: 'test.missing'});
+    assert.match(first.error, /fixture\.user.*fixture\.missing/i);
+    assert.equal(consumer.isActive, false);
+    assert.equal(globalThis.entered, undefined);
+    const bad = load('missing', 'exports.activate = () => { throw new Error("failed to initialize"); };');
+    await assert.rejects(consumer.activate(), /fixture\.missing.*failed to initialize/i);
+    assert.equal(bad.isActive, false);
+    assert.equal(globalThis.entered, undefined);
+    load('missing', 'exports.activate = () => true;');
+    assert.equal(await consumer.activate(), 'ready');
+    assert.equal(vs.extensions.getExtension('fixture.missing').isActive, true);
+  `);
+});
+
+for (const [main, prefix] of [['index.cjs', 'exports.activate = '], ['index.mjs', 'export const activate = ']]) {
+  test('repairing a failed dependency in place reloads its ' + main + ' entry', () => {
+    runHost(`
+      const consumer = load('consumer', 'exports.activate = () => require("vscode").extensions.getExtension("fixture.dep").exports;',
+        { extensionDependencies: ['fixture.dep'] });
+      const dep = load('dep', '${prefix}() => { throw new Error("failed entry"); };', { main: '${main}' });
+      await assert.rejects(consumer.activate(), /failed entry/);
+      fs.writeFileSync(path.join(dep.extensionPath, '${main}'), '${prefix}() => "fixed";');
+      // A failed activation stays failed until the extension is reloaded.
+      await assert.rejects(consumer.activate(), /failed entry/);
+      assert.equal(send('loadExtension', { extensionPath: dep.extensionPath }).error, undefined);
+      assert.equal(await consumer.activate(), 'fixed');
+      assert.equal(dep.exports, 'fixed');
+    `);
+  });
+}
+
+test('concurrent cyclic dependencies reject with involved IDs without leaving a pending activation', () => {
+  runHost(`
+    const a = load('a', 'exports.activate = () => 1;', { extensionDependencies: ['fixture.b'] });
+    const b = load('b', 'exports.activate = () => 2;', { extensionDependencies: ['FIXTURE.A'] });
+    const results = await Promise.allSettled([a.activate(), b.activate()]);
+    for (const result of results) {
+      assert.equal(result.status, 'rejected');
+      assert.match(result.reason.message, /cycl/i);
+      assert.match(result.reason.message, /fixture\.a/i);
+      assert.match(result.reason.message, /fixture\.b/i);
+    }
+    assert.equal(a.isActive || b.isActive, false);
+    assert.equal(host._activationPromises.size, 0);
+  `);
+});
+
+test('an extension cannot deadlock a declared dependency through a nested activate call', () => {
+  runHost(`
+    const a = load('caller', 'exports.activate = () => require("vscode").extensions.getExtension("fixture.callee").activate();');
+    load('callee', 'exports.activate = () => true;', { extensionDependencies: ['fixture.caller'] });
+    await assert.rejects(a.activate(), /cycl/i);
+    assert.equal(host._activationPromises.size, 0);
+  `);
+});
+
+test('API preserves void, null and false returns, handles modules without activate and skips declarative dependencies', () => {
+  runHost(`
+    const theme = load('theme', undefined);
+    const ext = load('void', 'exports.secret = 42; exports.activate = () => {};', { extensionDependencies: ['fixture.theme'] });
+    assert.equal(await ext.activate(), undefined);
+    assert.equal(ext.exports, undefined);
+    assert.equal(ext.isActive, true);
+    assert.equal(theme.isActive, false);
+    assert.equal(await load('nil', 'exports.activate = () => null;').activate(), null);
+    assert.equal(await load('bool', 'exports.activate = () => false;').activate(), false);
+    assert.equal((await load('plain', 'exports.foo = 123;').activate()).foo, 123);
+  `);
+});
+
+test('catalog updates fire once, respect disposal and keep activation and deactivation IDs case insensitive', () => {
+  runHost(`
+    const changes = [], disposables = [];
+    vs.extensions.onDidChange(function() { this.push(vs.extensions.all.map(e => e.id)); }, changes, disposables);
+    const ext = load('Mixed', 'exports.activate = async c => { await Bun.sleep(5); return c; };');
+    const reply = await send('activateExtension', {extensionId: 'FIXTURE.MIXED'});
+    assert.equal(reply.result.activated, true);
+    assert.equal(ext.isActive, true);
+    assert.equal(ext.exports.extensionMode, vs.ExtensionMode.Production);
+    assert.equal(ext.extensionKind, vs.ExtensionKind.UI);
+    load('mixed', 'exports.activate = () => 0;');
+    assert.deepEqual(changes, [['Fixture.Mixed']]);
+    disposables[0].dispose();
+    load('second', 'exports.activate = () => 1;');
+    assert.equal(changes.length, 1);
+    const done = await send('deactivateExtension', {extensionId: 'fixture.mixed'});
+    assert.equal(done.result.deactivated, true);
+    assert.equal(ext.isActive, false);
+    assert.match((await send('activateExtension', {extensionId: 'fixture.absent'})).error, /fixture.absent/);
+  `);
+});
+
+test('startup waits for matching language or command and respects the initial editor barrier', () => {
+  runHost(`
+    const lang = load('lang', 'exports.activate = () => 1;', { contributes: { languages: [{id:'foo'}] } });
+    const startup = load('startup', 'exports.activate = () => 2;', { activationEvents: ['onStartupFinished'] });
+    const command = load('command', 'exports.activate = () => require("vscode").commands.registerCommand("test.run", () => 3);',
+      { contributes: {commands:[{ command: 'test.run' }]} });
+    for (const ext of [lang, startup, command]) assert.equal((await start(ext.id)).result.deferred, true);
+    send('documentOpened', { uri: 'file:///test.txt', languageId: 'plaintext', version: 1 });
+    await tick();
+    assert.equal(lang.isActive || startup.isActive || command.isActive, false);
+    send('documentOpened', { uri: 'file:///test.foo', languageId: 'foo', version: 1 });
+    await tick();
+    assert.equal(lang.isActive, true);
+    assert.equal(startup.isActive || command.isActive, false);
+    send('editorsDelta', { addedEditors: [] });
+    await tick();
+    assert.equal(startup.isActive, true);
+    assert.equal(await vs.commands.executeCommand('test.run'), 3);
+    const late = load('late', 'exports.activate = () => 4;', { activationEvents: ['onLanguage:foo'] });
+    await start(late.id);
+    assert.equal(late.isActive, true);
+    const legacy = load('legacy', 'exports.activate = () => 5;');
+    await start(legacy.id);
+    assert.equal(legacy.isActive, true);
+    const explicit = load('explicit', 'exports.activate = () => 6;', { activationEvents: ['onLanguage:other'] });
+    await send('activateExtension', {extensionId: explicit.id});
+    assert.equal(explicit.isActive, true);
+  `);
+});
+
+test('workbench distinguishes startup and hot-install from explicit activation', async () => {
+  const source = readFileSync('src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts', 'utf8');
+  const methods = source.slice(source.indexOf('private _onHandshake('), source.indexOf('private _syncExtensionState('))
+    + source.slice(source.indexOf('private async _hotLoadInstalledExtension('), source.indexOf('private async _listenForWasmLoad('));
+  const { code } = await transform(`class Client { ${methods} }`, {loader: 'ts'});
+  const Client = new Function('setTimeout', code + '\nreturn Client;')(() => {});
+  const calls = [];
+  const client = Object.assign(new Client(), {
+    _workerReady: true, _connected: true, _nextId: () => 1,
+    _syncExtensionState: async () => true, _syncOpenDocuments() {}, _syncActiveEditor() {}, _startEditorTracking() {},
+    _send: msg => calls.push(msg.params), _request: async () => ({ extensionId: 'fixture.installed' }),
+    logService: { info() {}, warn() {} },
+  });
+  await client._onHandshake({ extensionCount: 1, extensions: [{id: 'fixture.startup'}] });
+  await client._hotLoadInstalledExtension({ identifier: {id: 'fixture.installed'}, local: {location: {scheme: 'file', fsPath: '/installed'}} });
+  expect(calls).toEqual([{extensionId: 'fixture.startup', startup: true}, {extensionId: 'fixture.installed', startup: true}]);
+});

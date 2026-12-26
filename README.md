@@ -30,7 +30,7 @@ SideX 是一个跨平台桌面代码编辑器。它将来自 Void 和 VS Code �
 
 ## 从源码运行
 
-**先启动工作台。** 项目使用 Bun **1.4.5**，依赖版本由 `bun.lock` 锁定。获取源码后进入仓库目录，安装依赖并启动开发服务器。
+**先启动工作台。** 项目使用 Bun **1.5.0**，依赖版本由 `bun.lock` 锁定。获取源码后进入仓库目录，安装依赖并启动开发服务器。
 
 ```sh
 git clone --branch fix-vue https://github.com/qiphon/sidex.git

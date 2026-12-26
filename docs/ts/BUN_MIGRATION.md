@@ -5,7 +5,7 @@ The native Oxc/TSRS engine is unchanged. Node.js is not bundled or used as a fal
 
 ## Try it
 
-Install Bun 1.4.5 or point SideX at its executable. From a development shell:
+Install Bun 1.5.0 or point SideX at its executable. From a development shell:
 
 ```sh
 SIDEX_BUN_BINARY=/absolute/path/to/bun bun run tauri dev

@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 
 // Pin runtime versions independently of the build machine's Bun version.
 const TSRS_VERSION = '7.1.0-beta.tsrs5';
-const BUN_VERSION = '1.4.5';
+const BUN_VERSION = '1.5.0';
 const EXTENSIONS = ['typescript', 'rust', 'go', 'python', 'cpp'];
 
 function requireFile(file, description) {

@@ -4,6 +4,21 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+// postbuild stages TypeScript alongside the host. Before that, a source
+// checkout can use SideX's own dependency, never the open workspace's SDK.
+function findTypeScriptPackage() {
+  const candidates = [path.join(__dirname, 'typescript')];
+  if (path.basename(path.dirname(__dirname)) === 'src-tauri') {
+    candidates.push(path.resolve(__dirname, '../../node_modules/typescript'));
+  }
+  return candidates.find(dir => {
+    try {
+      return ['package.json', 'lib/typescript.js', 'lib/tsserver.js']
+        .every(file => fs.statSync(path.join(dir, file)).isFile());
+    } catch { return false; }
+  });
+}
+
 // Bun's runtime hooks do not see bare "vscode" specifiers. NODE_PATH supplies
 // a private fallback package and an onLoad hook handles a local shadowing
 // package. This preserves each extension's own tsconfig paths.
@@ -21,6 +36,16 @@ function prepareBunVscodeShim() {
       exports: { import: './index.mjs', require: './index.cjs' },
     }));
     fs.writeFileSync(path.join(packageDir, 'index.cjs'), "module.exports = globalThis.__sidex_vscode_shim__;\n");
+    // Only expose TypeScript through NODE_PATH. A package installed locally
+    // by an extension still wins, including when it pins an older compiler.
+    const typescript = findTypeScriptPackage();
+    if (typescript) {
+      try {
+        fs.symlinkSync(typescript, path.join(modules, 'typescript'), process.platform === 'win32' ? 'junction' : 'dir');
+      } catch (error) {
+        console.warn('[ext-host] Cannot link bundled TypeScript:', error.message);
+      }
+    }
     return { root, modules };
   } catch (error) {
     fs.rmSync(root, { recursive: true, force: true });
@@ -73,4 +98,4 @@ function cleanupBunVscodeShim(root) {
   } catch {}
 }
 
-module.exports = { prepareBunVscodeShim, initializeBunVscodeShim, cleanupBunVscodeShim };
+module.exports = { prepareBunVscodeShim, initializeBunVscodeShim, cleanupBunVscodeShim, findTypeScriptPackage };

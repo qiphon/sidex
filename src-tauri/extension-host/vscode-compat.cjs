@@ -212,7 +212,7 @@ function install(api, host) {
         if (reply?.error) reject(new Error(reply.error));
         else resolve(reply?.uri ? Uri.parse(reply.uri) : undefined);
       });
-      host.emit('event', { type: 'saveResource', requestId, uri: uri.toString(), saveAs });
+      host.emit('event', { type: 'saveResource', requestId, windowId: host._activeWindowId, uri: uri.toString(), saveAs });
     });
   }
   workspace.save = uri => save(uri, false);
