@@ -92,10 +92,12 @@ export class SideXExtensionService {
 	}
 
 	async install(id: string): Promise<void> {
-		return invoke('install_extension', { extensionId: id });
+		const { commands } = await import('../../../workbench/browser/web.factory.js');
+		await commands.executeCommand('workbench.extensions.installExtension', id);
 	}
 
 	async uninstall(id: string): Promise<void> {
-		return invoke('uninstall_extension', { extensionId: id });
+		const { commands } = await import('../../../workbench/browser/web.factory.js');
+		await commands.executeCommand('workbench.extensions.uninstallExtension', id);
 	}
 }

@@ -81,7 +81,7 @@ export class ExtensionService extends AbstractExtensionService implements IExten
 			logService
 		);
 		super(
-			{ hasLocalProcess: false, allowRemoteExtensionsInLocalWebWorker: true },
+			{ hasLocalProcess: !!(globalThis as any).__SIDEX_TAURI__, allowRemoteExtensionsInLocalWebWorker: true },
 			extensionsProposedApi,
 			extensionHostFactory,
 			new BrowserExtensionHostKindPicker(logService),
@@ -120,6 +120,9 @@ export class ExtensionService extends AbstractExtensionService implements IExten
 
 	protected override async _initialize(): Promise<void> {
 		await this._userDataInitializationService.initializeInstalledExtensions(this._instantiationService);
+		if ((globalThis as any).__SIDEX_TAURI__ && !this._browserEnvironmentService.expectsResolverExtension) {
+			await this._workspaceTrustManagementService.workspaceTrustInitialized;
+		}
 		await super._initialize();
 	}
 
@@ -250,9 +253,6 @@ class BrowserExtensionHostFactory implements IExtensionHostFactory {
 				return null;
 			}
 			case ExtensionHostKind.LocalWebWorker: {
-				if ((globalThis as any).__SIDEX_TAURI__) {
-					return null;
-				}
 				const startup = ExtensionHostStartup.LazyAutoStart;
 				return this._instantiationService.createInstance(WebWorkerExtensionHost, runningLocation, startup, this._createLocalExtensionHostDataProvider(runningLocations, runningLocation, isInitialStart));
 			}
@@ -269,7 +269,9 @@ class BrowserExtensionHostFactory implements IExtensionHostFactory {
 	private _createLocalExtensionHostDataProvider(runningLocations: ExtensionRunningLocationTracker, desiredRunningLocation: ExtensionRunningLocation, isInitialStart: boolean): IWebWorkerExtensionHostDataProvider {
 		return {
 			getInitData: async (): Promise<IWebWorkerExtensionHostInitData> => {
-				if (isInitialStart) {
+				// A lazy Tauri worker can first start after installation. The initial scan
+				// predates that install and includes extensions restricted by trust.
+				if (isInitialStart && !(globalThis as any).__SIDEX_TAURI__) {
 					// Here we load even extensions that would be disabled by workspace trust
 					const localExtensions = checkEnabledAndProposedAPI(this._logService, this._extensionEnablementService, this._extensionsProposedApi, await this._scanWebExtensions(), /* ignore workspace trust */true);
 					const runningLocation = runningLocations.computeRunningLocation(localExtensions, [], false);
@@ -277,7 +279,7 @@ class BrowserExtensionHostFactory implements IExtensionHostFactory {
 					const extensions = new ExtensionHostExtensions(0, localExtensions, myExtensions.map(extension => extension.identifier));
 					return { extensions };
 				} else {
-					// restart case
+					// Restart or lazy Tauri startup
 					const snapshot = await this._getExtensionRegistrySnapshotWhenReady();
 					const myExtensions = runningLocations.filterByRunningLocation(snapshot.extensions, desiredRunningLocation);
 					const extensions = new ExtensionHostExtensions(snapshot.versionId, snapshot.extensions, myExtensions.map(extension => extension.identifier));
@@ -322,6 +324,11 @@ export class BrowserExtensionHostKindPicker implements IExtensionHostKindPicker 
 	) { }
 
 	pickExtensionHostKind(extensionId: ExtensionIdentifier, extensionKinds: ExtensionKind[], isInstalledLocally: boolean, isInstalledRemotely: boolean, preference: ExtensionRunningPreference): ExtensionHostKind | null {
+		// The Tauri bridge owns the local Node process. Keep its contributions in
+		// the registry without assigning a second copy to the web worker.
+		if ((globalThis as any).__SIDEX_TAURI__ && isInstalledLocally && !isInstalledRemotely && !extensionKinds.includes('web')) {
+			return ExtensionHostKind.LocalProcess;
+		}
 		const result = BrowserExtensionHostKindPicker.pickRunningLocation(extensionKinds, isInstalledLocally, isInstalledRemotely, preference);
 		this._logService.trace(`pickRunningLocation for ${extensionId.value}, extension kinds: [${extensionKinds.join(', ')}], isInstalledLocally: ${isInstalledLocally}, isInstalledRemotely: ${isInstalledRemotely}, preference: ${extensionRunningPreferenceToString(preference)} => ${extensionHostKindToString(result)}`);
 		return result;

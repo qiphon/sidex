@@ -567,9 +567,6 @@ export class ExtensionManagementService
 	}
 
 	private async canInstallGalleryExtension(gallery: IGalleryExtension): Promise<true | IMarkdownString> {
-		if ((globalThis as any).__SIDEX_TAURI__ === true) {
-			return true;
-		}
 		if (
 			this.extensionManagementServerService.localExtensionManagementServer &&
 			(await this.extensionManagementServerService.localExtensionManagementServer.extensionManagementService.canInstall(
@@ -610,9 +607,6 @@ export class ExtensionManagementService
 	}
 
 	private async canInstallResourceExtension(extension: IResourceExtension): Promise<true | IMarkdownString> {
-		if ((globalThis as any).__SIDEX_TAURI__ === true) {
-			return true;
-		}
 		if (this.extensionManagementServerService.localExtensionManagementServer) {
 			return true;
 		}
@@ -852,7 +846,7 @@ export class ExtensionManagementService
 		extension: IResourceExtension,
 		installOptions: InstallOptions
 	): Promise<ILocalExtension> {
-		if (!((globalThis as any).__SIDEX_TAURI__ === true) && !this.canInstallResourceExtension(extension)) {
+		if ((await this.canInstallResourceExtension(extension)) !== true) {
 			throw new Error('This extension cannot be installed in the current workspace.');
 		}
 		if (!installOptions.isWorkspaceScoped) {
@@ -984,9 +978,6 @@ export class ExtensionManagementService
 		manifest: IExtensionManifest,
 		servers: IExtensionManagementServer[]
 	): IExtensionManagementServer[] {
-		if ((globalThis as any).__SIDEX_TAURI__ === true) {
-			return servers;
-		}
 		const installableServers = this.getInstallableExtensionManagementServers(manifest);
 		for (const server of servers) {
 			if (!installableServers.includes(server)) {
@@ -1024,26 +1015,15 @@ export class ExtensionManagementService
 		}
 
 		if (!servers.length) {
-			if ((globalThis as any).__SIDEX_TAURI__ === true) {
-				if (this.extensionManagementServerService.localExtensionManagementServer) {
-					servers.push(this.extensionManagementServerService.localExtensionManagementServer);
-				} else if (this.extensionManagementServerService.remoteExtensionManagementServer) {
-					servers.push(this.extensionManagementServerService.remoteExtensionManagementServer);
-				} else if (this.extensionManagementServerService.webExtensionManagementServer) {
-					servers.push(this.extensionManagementServerService.webExtensionManagementServer);
-				}
-			}
-			if (!servers.length) {
-				const error = new Error(
-					localize(
-						'cannot be installed',
-						"Cannot install the '{0}' extension because it is not available in this setup.",
-						gallery.displayName || gallery.name
-					)
-				);
-				error.name = ExtensionManagementErrorCode.Unsupported;
-				throw error;
-			}
+			const error = new Error(
+				localize(
+					'cannot be installed',
+					"Cannot install the '{0}' extension because it is not available in this setup.",
+					gallery.displayName || gallery.name
+				)
+			);
+			error.name = ExtensionManagementErrorCode.Unsupported;
+			throw error;
 		}
 
 		return servers;
@@ -1568,12 +1548,6 @@ export class ExtensionManagementService
 			return;
 		}
 
-		// SideX: when running inside Tauri with a Node.js extension host available,
-		// allow installing non-web extensions — they'll run in the local host.
-		if ((globalThis as any).__SIDEX_TAURI__ === true) {
-			return;
-		}
-
 		const nonWebExtensions = [];
 		if (manifest.extensionPack?.length) {
 			const extensions = await this.extensionGalleryService.getExtensions(
@@ -1590,10 +1564,7 @@ export class ExtensionManagementService
 			}
 		}
 
-		const productName =
-			(globalThis as any).__SIDEX_TAURI__ === true
-				? this.productService.nameLong
-				: localize('VS Code for Web', '{0} for the Web', this.productService.nameLong);
+		const productName = localize('VS Code for Web', '{0} for the Web', this.productService.nameLong);
 		const virtualWorkspaceSupport =
 			this.extensionManifestPropertiesService.getExtensionVirtualWorkspaceSupportType(manifest);
 		const virtualWorkspaceSupportReason = getWorkspaceSupportTypeMessage(manifest.capabilities?.virtualWorkspaces);

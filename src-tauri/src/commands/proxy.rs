@@ -71,7 +71,7 @@ fn validate_url(url: &str) -> Result<reqwest::Url, String> {
 /// Also prevents subdomain takeover attacks by ensuring the host is either:
 /// - An exact match for an allowed host
 /// - A proper subdomain (e.g., "extension.openvsx.org" matches "openvsx.org")
-fn is_host_allowed(url: &reqwest::Url) -> bool {
+pub(super) fn is_host_allowed(url: &reqwest::Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };

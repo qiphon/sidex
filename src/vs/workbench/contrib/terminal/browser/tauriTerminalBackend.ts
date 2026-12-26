@@ -100,6 +100,7 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 	readonly onProcessExit = this._onProcessExit.event;
 
 	private _backendId: number | undefined;
+	private _shutdown = false;
 	private _unlisten: (() => void) | undefined;
 	private _unlistenExit: (() => void) | undefined;
 
@@ -116,6 +117,7 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 
 	async start(): Promise<ITerminalLaunchError | ITerminalLaunchResult | undefined> {
 		const ok = await ensureTauri();
+		if (this._shutdown) { return undefined; }
 		if (!ok || !_invoke || !_listen) {
 			return { message: 'Tauri APIs not available' };
 		}
@@ -148,52 +150,77 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 			}
 			const shellBasename = shell ? shell.split('/').pop() || '' : '';
 
-			const dataBuffer: string[] = [];
-			let attached = false;
+			// Short tasks may finish before the spawn response reaches the webview.
+			const task = this._shellLaunchConfig.type === 'Task';
+			const earlyData: { terminal_id: number; data: string }[] = [];
+			const earlyExits = new Map<number, number>();
 
 			this._unlisten = await _listen('terminal-data', event => {
 				const payload = event.payload as { terminal_id: number; data: string };
 				if (this._backendId !== undefined && payload.terminal_id === this._backendId) {
-					if (attached) {
-						this._onProcessData.fire(payload.data);
-					} else {
-						dataBuffer.push(payload.data);
-					}
+					this._onProcessData.fire(payload.data);
 					// Acknowledge every received chunk (buffered or not) so the
 					// backend's unacked-bytes counter mirrors what was emitted.
 					ackTerminalData(payload.terminal_id, payload.data);
+				} else if (task && this._backendId === undefined) {
+					earlyData.push(payload);
 				}
 			});
 
 			this._unlistenExit = await _listen('terminal-exit', event => {
 				const payload = event.payload as { terminal_id: number; exit_code: number };
 				if (this._backendId !== undefined && payload.terminal_id === this._backendId) {
+					this._detach();
 					this._onProcessExit.fire(payload.exit_code);
+				} else if (task && this._backendId === undefined) {
+					earlyExits.set(payload.terminal_id, payload.exit_code);
 				}
 			});
 
-			const backendId = (await _invoke('terminal_spawn', {
+			if (this._shutdown) {
+				this._detach();
+				return undefined;
+			}
+			const spawned = (await _invoke('terminal_spawn', {
+				task,
 				shell: shell ?? null,
 				args: shellArgs ?? null,
 				cwd: this._cwd || null,
 				env: Object.keys(envToPass).length > 0 ? envToPass : null,
 				cols: this._cols,
 				rows: this._rows
-			})) as number;
+			})) as number | { id: number; pid?: number };
+			const backendId = typeof spawned === 'number' ? spawned : spawned.id;
 			this._backendId = backendId;
-
-			attached = true;
-			for (const data of dataBuffer) {
-				this._onProcessData.fire(data);
+			// The terminal may have been closed while Rust was starting the child.
+			if (this._shutdown) {
+				this.shutdown(true);
+				return undefined;
 			}
-			dataBuffer.length = 0;
 
-			let pid = backendId;
-			try {
-				pid = (await _invoke('terminal_get_pid', { terminalId: backendId })) as number;
-			} catch {}
+			let pid = typeof spawned === 'number' ? undefined : spawned.pid;
+			if (pid === undefined) {
+				try {
+					pid = (await _invoke('terminal_get_pid', { terminalId: backendId })) as number;
+				} catch { pid = backendId; }
+			}
 
+			if (this._shutdown) { return undefined; }
 			this._onProcessReady.fire({ pid, cwd: this._cwd, windowsPty: undefined });
+			for (const payload of earlyData) {
+				if (payload.terminal_id === backendId) {
+					this._onProcessData.fire(payload.data);
+					ackTerminalData(backendId, payload.data);
+				}
+			}
+			earlyData.length = 0;
+			const exitCode = earlyExits.get(backendId);
+			earlyExits.clear();
+			if (exitCode !== undefined) {
+				this._detach();
+				this._onProcessExit.fire(exitCode);
+				return undefined;
+			}
 			this._onDidChangeProperty.fire({ type: ProcessPropertyType.InitialCwd, value: this._cwd });
 
 			const shellName = shellBasename || 'terminal';
@@ -204,16 +231,24 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 
 			return undefined;
 		} catch (e: any) {
+			this.shutdown(true);
 			console.error('[SideX Terminal] Failed to spawn:', e);
 			return { message: e?.message || 'Failed to spawn terminal' };
 		}
 	}
 
 	shutdown(_immediate: boolean): void {
+		this._shutdown = true;
+		const terminalId = this._backendId;
+		this._detach();
+		if (terminalId !== undefined && _invoke) {
+			_invoke('terminal_kill', { terminalId }).catch(() => {});
+		}
+	}
+
+	private _detach(): void {
+		this._backendId = undefined;
 		try {
-			if (this._backendId !== undefined && _invoke) {
-				_invoke('terminal_kill', { terminalId: this._backendId }).catch(() => {});
-			}
 			this._unlisten?.();
 			this._unlistenExit?.();
 		} catch {

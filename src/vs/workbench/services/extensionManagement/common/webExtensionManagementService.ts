@@ -12,6 +12,7 @@ import {
 	TargetPlatform
 } from '../../../../platform/extensions/common/extensions.js';
 import {
+	getTargetPlatform,
 	ILocalExtension,
 	IGalleryExtension,
 	InstallOperation,
@@ -22,6 +23,11 @@ import {
 	IAllowedExtensionsService
 } from '../../../../platform/extensionManagement/common/extensionManagement.js';
 import { URI } from '../../../../base/common/uri.js';
+import { Schemas } from '../../../../base/common/network.js';
+import { platform } from '../../../../base/common/platform.js';
+import { arch } from '../../../../base/common/process.js';
+import Severity from '../../../../base/common/severity.js';
+import { validateExtensionManifest } from '../../../../platform/extensions/common/extensionValidator.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import {
 	areSameExtensions,
@@ -56,6 +62,12 @@ import { compare } from '../../../../base/common/strings.js';
 import { IUserDataProfilesService } from '../../../../platform/userDataProfile/common/userDataProfile.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
 import { DisposableStore } from '../../../../base/common/lifecycle.js';
+
+const isTauri = (globalThis as any).__SIDEX_TAURI__ === true;
+
+function isLocalVsix(location: URI): boolean {
+	return isTauri && location.scheme === Schemas.file && /\.vsix$/i.test(location.path);
+}
 
 export class WebExtensionManagementService
 	extends AbstractExtensionManagementService
@@ -159,11 +171,14 @@ export class WebExtensionManagementService
 	}
 
 	async getTargetPlatform(): Promise<TargetPlatform> {
-		return TargetPlatform.WEB;
+		return isTauri ? getTargetPlatform(platform, arch) : TargetPlatform.WEB;
 	}
 
 	protected override async isExtensionPlatformCompatible(extension: IGalleryExtension): Promise<boolean> {
-		if (this.isConfiguredToExecuteOnWeb(extension)) {
+		if (isTauri && extension.allTargetPlatforms.includes(TargetPlatform.WEB)) {
+			return true;
+		}
+		if (!isTauri && this.isConfiguredToExecuteOnWeb(extension)) {
 			return true;
 		}
 		return super.isExtensionPlatformCompatible(extension);
@@ -186,7 +201,9 @@ export class WebExtensionManagementService
 
 	async install(location: URI, options: InstallOptions = {}): Promise<ILocalExtension> {
 		this.logService.trace('ExtensionManagementService#install', location.toString());
-		const manifest = await this.webExtensionsScannerService.scanExtensionManifest(location);
+		const manifest = isLocalVsix(location)
+			? await this.getManifest(location)
+			: await this.webExtensionsScannerService.scanExtensionManifest(location);
 		if (!manifest || !manifest.name || !manifest.version) {
 			throw new Error(`Cannot find a valid extension from the location ${location.toString()}`);
 		}
@@ -353,7 +370,13 @@ export class WebExtensionManagementService
 		if (compatibleExtension) {
 			return compatibleExtension;
 		}
-		if (this.isConfiguredToExecuteOnWeb(extension)) {
+		// A web-only release may run in the worker, but must still pass the
+		// same engine, API and pre-release checks as a native release.
+		if (isTauri && extension.properties.targetPlatform === TargetPlatform.WEB
+			&& await this.galleryService.isExtensionCompatible(extension, includePreRelease, TargetPlatform.WEB, productVersion)) {
+			return extension;
+		}
+		if (!isTauri && this.isConfiguredToExecuteOnWeb(extension)) {
 			return extension;
 		}
 		return null;
@@ -388,14 +411,34 @@ export class WebExtensionManagementService
 		extension: ILocalExtension,
 		options: UninstallExtensionTaskOptions
 	): IUninstallExtensionTask {
-		return new UninstallExtensionTask(extension, options, this.webExtensionsScannerService);
+		return new UninstallExtensionTask(extension, options, this.webExtensionsScannerService, this.userDataProfilesService);
 	}
 
 	zip(_extension: ILocalExtension): Promise<URI> {
 		throw new Error('unsupported');
 	}
-	getManifest(_vsix: URI): Promise<IExtensionManifest> {
-		throw new Error('unsupported');
+	async getManifest(vsix: URI): Promise<IExtensionManifest> {
+		if (!isLocalVsix(vsix)) {
+			throw new Error('Expected a local VSIX file');
+		}
+		const { invoke } = await import('@tauri-apps/api/core');
+		const manifest = await invoke<IExtensionManifest>('inspect_extension_vsix', { vsixPath: vsix.fsPath });
+		const errors = validateExtensionManifest(
+			this.productService.version, this.productService.date, vsix, manifest, false, false
+		).filter(([severity]) => severity === Severity.Error);
+		if (errors.length) {
+			throw new Error(errors.map(([, message]) => message).join('\n'));
+		}
+		const allowed = this.allowedExtensionsService.isAllowed({
+			id: getGalleryExtensionId(manifest.publisher, manifest.name),
+			version: manifest.version,
+			publisherDisplayName: undefined,
+			targetPlatform: await this.getTargetPlatform()
+		});
+		if (allowed !== true) {
+			throw new Error(allowed.value);
+		}
+		return manifest;
 	}
 	download(): Promise<URI> {
 		throw new Error('unsupported');
@@ -437,7 +480,7 @@ function toLocalExtension(extension: IExtension): ILocalExtension {
 		isPreReleaseVersion: !!metadata.isPreReleaseVersion,
 		hasPreReleaseVersion: !!metadata.hasPreReleaseVersion,
 		preRelease: extension.preRelease,
-		targetPlatform: TargetPlatform.WEB,
+		targetPlatform: metadata.targetPlatform ?? extension.targetPlatform,
 		updated: !!metadata.updated,
 		pinned: !!metadata?.pinned,
 		private: !!metadata.private,
@@ -505,13 +548,32 @@ class InstallExtensionTask extends AbstractExtensionTask<ILocalExtension> implem
 			metadata.preRelease = isBoolean(this.options.preRelease)
 				? this.options.preRelease
 				: this.options.installPreReleaseVersion || this.extension.properties.isPreReleaseVersion || metadata.preRelease;
-			metadata.source = URI.isUri(this.extension) ? 'resource' : 'gallery';
+			metadata.source = 'gallery';
+			metadata.targetPlatform = this.extension.properties.targetPlatform;
+		} else if (isLocalVsix(this.extension)) {
+			metadata.source = 'vsix';
+			metadata.installedTimestamp = Date.now();
+			metadata.updated = !!existingExtension;
+			metadata.targetPlatform = TargetPlatform.UNDEFINED;
 		}
 		metadata.pinned = this.options.installGivenVersion ? true : (this.options.pinned ?? metadata.pinned);
 
 		this._profileLocation = metadata.isApplicationScoped
 			? this.userDataProfilesService.defaultProfile.extensionsResource
 			: this.options.profileLocation;
+		// Finish the native install before recording the extension in the profile.
+		// Errors must reach the caller instead of being logged after a successful install event.
+		if (isTauri && (!URI.isUri(this.extension) || isLocalVsix(this.extension))) {
+			const { invoke } = await import('@tauri-apps/api/core');
+			const expected = { expectedId: this.identifier.id, expectedVersion: this.manifest.version };
+			const installed = URI.isUri(this.extension)
+				? await invoke<{ path: string }>('install_extension', { ...expected, vsixPath: this.extension.fsPath })
+				: await invoke<{ path: string }>('install_extension_from_url', { ...expected, url: this.extension.assets.download.uri });
+			const scanned = await this.webExtensionsScannerService.addExtension(
+				URI.file(installed.path), metadata, this.profileLocation
+			);
+			return toLocalExtension(scanned);
+		}
 		const scannedExtension = URI.isUri(this.extension)
 			? await this.webExtensionsScannerService.addExtension(this.extension, metadata, this.profileLocation)
 			: await this.webExtensionsScannerService.addExtensionFromGallery(this.extension, metadata, this.profileLocation);
@@ -523,12 +585,32 @@ class UninstallExtensionTask extends AbstractExtensionTask<void> implements IUni
 	constructor(
 		readonly extension: ILocalExtension,
 		readonly options: UninstallExtensionTaskOptions,
-		private readonly webExtensionsScannerService: IWebExtensionsScannerService
+		private readonly webExtensionsScannerService: IWebExtensionsScannerService,
+		private readonly userDataProfilesService: IUserDataProfilesService
 	) {
 		super();
 	}
 
-	protected doRun(_token: CancellationToken): Promise<void> {
-		return this.webExtensionsScannerService.removeExtension(this.extension, this.options.profileLocation);
+	protected async doRun(_token: CancellationToken): Promise<void> {
+		const { profileLocation } = this.options;
+		if (isTauri && this.extension.source !== 'resource' && !this.extension.isBuiltin) {
+			// Profiles share the on-disk payload. Remove it only after the last reference.
+			let shared = false;
+			for (const profile of this.userDataProfilesService.profiles) {
+				if (profile.extensionsResource.toString() === profileLocation.toString()) {
+					continue;
+				}
+				const other = await this.webExtensionsScannerService.scanUserExtensions(profile.extensionsResource);
+				if (other.some(ext => areSameExtensions(ext.identifier, this.extension.identifier) && !ext.metadata?.isApplicationScoped)) {
+					shared = true;
+					break;
+				}
+			}
+			if (!shared) {
+				const { invoke } = await import('@tauri-apps/api/core');
+				await invoke('uninstall_extension', { extensionId: this.extension.identifier.id });
+			}
+		}
+		await this.webExtensionsScannerService.removeExtension(this.extension, profileLocation);
 	}
 }

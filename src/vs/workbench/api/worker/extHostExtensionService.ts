@@ -13,6 +13,7 @@ import { ExtensionRuntime } from '../common/extHostTypes.js';
 import { timeout } from '../../../base/common/async.js';
 import { ExtHostConsoleForwarder } from './extHostConsoleForwarder.js';
 import { extname } from '../../../base/common/path.js';
+import { IExtHostConsumerFileSystem } from '../common/extHostFileSystemConsumer.js';
 
 class WorkerRequireInterceptor extends RequireInterceptor {
 	protected _installInterceptor() {}
@@ -74,18 +75,24 @@ export class ExtHostExtensionService extends AbstractExtHostExtensionService {
 		// First resolve the extension entry point URI to something we can load using `fetch`
 		// This needs to be done on the main thread due to a potential `resourceUriProvider` (workbench api)
 		// which is only available in the main thread
-		const browserUri = URI.revive(await this._mainThreadExtensionsProxy.$asBrowserUri(module));
-		const response = await fetch(browserUri.toString(true));
+		let source: string;
+		if (module.scheme === 'file') {
+			// A worker cannot fetch a local VSIX entry via file://. Use the
+			// registered file service, as with workspace.fs.readFile.
+			const fs = this._instaService.invokeFunction(accessor => accessor.get(IExtHostConsumerFileSystem));
+			source = new TextDecoder().decode(await fs.value.readFile(module));
+		} else {
+			const browserUri = URI.revive(await this._mainThreadExtensionsProxy.$asBrowserUri(module));
+			const response = await fetch(browserUri.toString(true));
+			if (response.status !== 200) {
+				throw new Error(response.statusText);
+			}
+			source = await response.text();
+		}
 		if (extensionId) {
 			performance.mark(`code/extHost/didFetchExtensionCode/${extensionId}`);
 		}
 
-		if (response.status !== 200) {
-			throw new Error(response.statusText);
-		}
-
-		// fetch JS sources as text and create a new function around it
-		const source = await response.text();
 		// Here we append #vscode-extension to serve as a marker, such that source maps
 		// can be adjusted for the extra wrapping function.
 		const sourceURL = `${module.toString(true)}#vscode-extension`;

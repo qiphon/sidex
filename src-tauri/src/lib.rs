@@ -901,6 +901,7 @@ pub fn run() {
             commands::watch_list,
             commands::watch_is_active,
             // Extensions
+            commands::inspect_extension_vsix,
             commands::install_extension,
             commands::install_extension_from_url,
             commands::uninstall_extension,

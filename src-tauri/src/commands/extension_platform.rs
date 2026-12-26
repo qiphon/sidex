@@ -415,7 +415,9 @@ fn is_version_greater(a: &str, b: &str) -> bool {
 
 fn manifest_entry_exists(ext_dir: &Path, entry: &str) -> bool {
     let entry_path = ext_dir.join(entry);
-    entry_path.exists() || entry_path.with_extension("js").exists()
+    entry_path.is_file()
+        || ext_dir.join(format!("{entry}.js")).is_file()
+        || entry_path.join("index.js").is_file()
 }
 
 pub fn read_extension_manifest(
@@ -545,27 +547,18 @@ pub fn extension_search_paths(app: &AppHandle) -> Vec<PathBuf> {
     out
 }
 
-pub fn scan_extensions(app: &AppHandle, paths: &[PathBuf]) -> Vec<ExtensionManifest> {
-    let mut disable_ids: HashSet<String> = std::env::var("SIDEX_DISABLE_EXTENSION_IDS")
-        .unwrap_or_else(|_| "ms-python.vscode-pylance".to_string())
+fn disabled_extensions() -> HashSet<String> {
+    std::env::var("SIDEX_DISABLE_EXTENSION_IDS")
+        .unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
 
-    for id in &[
-        "GitHub.copilot",
-        "GitHub.copilot-chat",
-        "sswg.swift-lang",
-        "vscode.github-authentication",
-        "vscode.microsoft-authentication",
-    ] {
-        disable_ids.insert(id.to_string());
-    }
-
-    let disable_prefixes = ["anysphere.cursor", "cursor."];
-
+pub fn scan_extensions(app: &AppHandle, paths: &[PathBuf]) -> Vec<ExtensionManifest> {
+    let disable_ids = disabled_extensions();
     let mut by_id: HashMap<String, ExtensionManifest> = HashMap::new();
     for search_path in paths {
         let Ok(entries) = fs::read_dir(search_path) else {
@@ -590,18 +583,17 @@ pub fn scan_extensions(app: &AppHandle, paths: &[PathBuf]) -> Vec<ExtensionManif
                 continue;
             };
 
-            if disable_ids.contains(&manifest.id)
-                || disable_prefixes.iter().any(|p| manifest.id.starts_with(p))
-            {
+            if disable_ids.contains(&manifest.id.to_ascii_lowercase()) {
                 continue;
             }
 
-            let replace = match by_id.get(&manifest.id) {
+            let id = manifest.id.to_ascii_lowercase();
+            let replace = match by_id.get(&id) {
                 Some(existing) => is_version_greater(&manifest.version, &existing.version),
                 None => true,
             };
             if replace {
-                by_id.insert(manifest.id.clone(), manifest);
+                by_id.insert(id, manifest);
             }
         }
     }
@@ -621,7 +613,8 @@ pub fn scan_extensions(app: &AppHandle, paths: &[PathBuf]) -> Vec<ExtensionManif
 pub fn build_extension_descriptions(manifests: &[ExtensionManifest]) -> Vec<ExtensionDescription> {
     manifests
         .iter()
-        .filter(|m| m.kind == ExtensionKind::Node && (m.main.is_some() || m.browser.is_some()))
+        // Declarative extensions can satisfy extensionDependencies without an entry point.
+        .filter(|m| m.kind == ExtensionKind::Node)
         .map(|m| {
             let pkg_path = Path::new(&m.path).join("package.json");
             let package_json =
@@ -656,7 +649,7 @@ pub fn build_init_data(
     let data_dir = user_data_dir();
 
     ExtensionHostInitData {
-        version: "1.93.0".to_string(),
+        version: "1.110.0".to_string(),
         commit: None,
         parent_pid: std::process::id(),
         environment: InitDataEnvironment {
@@ -748,7 +741,7 @@ pub async fn extension_platform_bootstrap(
         .map(|p| p.to_string_lossy().to_string())
         .collect();
 
-    let port = supervisor.ensure_started(&app, &init_data_json, &search_paths)?;
+    let endpoint = supervisor.ensure_started(&app, &init_data_json, &search_paths)?;
 
     let node = resolve_node_runtime(&app)?;
 
@@ -794,7 +787,7 @@ pub async fn extension_platform_bootstrap(
         .collect();
 
     Ok(serde_json::json!({
-        "transport": { "kind": "websocket", "endpoint": format!("ws://127.0.0.1:{port}/") },
+        "transport": { "kind": "websocket", "endpoint": endpoint },
         "runtime": { "path": node.path, "version": node.version, "source": "system", "bundled": false },
         "paths": {
             "serverScript": dunce::simplified(&resolve_server_script(&app)).to_string_lossy(),
@@ -804,6 +797,7 @@ pub async fn extension_platform_bootstrap(
         },
         "sessionKind": "local",
         "extensions": summaries,
+        "disabledExtensionIds": disabled_extensions(),
         "initDataJson": init_data_json,
     }))
 }

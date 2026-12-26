@@ -11,6 +11,7 @@
     "postbuild": "node scripts/postbuild.js",
     "preview": "vite preview",
     "tauri": "cross-env PATH=\"$PWD/scripts/bin:$PATH\" tauri",
+    "test:extensions": "node --test src-tauri/extension-host/test/*.test.cjs",
     "lint": "eslint 'src/**/*.ts'",
     "lint:fix": "eslint --fix 'src/**/*.ts'",
     "format": "prettier --write 'src/**/*.{ts,tsx,js,json}'",

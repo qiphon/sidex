@@ -1,13 +1,10 @@
 use crate::commands::extension_platform::{read_extension_manifest, ExtensionManifest};
 use serde::Serialize;
 use sidex_extensions::contributions::{parse_contributions, ContributionPoint};
-use sidex_extensions::installer::{
-    install_from_vsix as crate_install_from_vsix, uninstall as crate_uninstall,
-};
-use sidex_extensions::manifest::sanitize_ext_id;
+use sidex_extensions::installer::uninstall as crate_uninstall;
 use sidex_extensions::marketplace::MarketplaceClient;
 use sidex_extensions::paths::user_extensions_dir;
-use sidex_extensions::vsix::{install_package, unpack_vsix, validate_vsix};
+use sidex_extensions::vsix::{inspect_manifest, install_package, unpack_vsix, validate_vsix};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -61,69 +58,110 @@ fn to_installed(
 }
 
 #[tauri::command]
-pub async fn install_extension(vsix_path: String) -> Result<InstalledExtension, String> {
-    let vsix = Path::new(&vsix_path);
-    if !vsix.exists() {
-        return Err(format!("VSIX not found: {vsix_path}"));
-    }
-
-    let target_dir = user_extensions_dir();
-    let installed =
-        crate_install_from_vsix(vsix, &target_dir).map_err(|e| format!("install: {e:#}"))?;
-    let safe_id = sanitize_ext_id(&installed.canonical_id()).map_err(|e| format!("{e:#}"))?;
-    let ext_dir = target_dir.join(&safe_id);
-
-    log::info!("installed extension {safe_id} to {}", ext_dir.display());
-    Ok(to_installed(&installed, &ext_dir))
+pub fn inspect_extension_vsix(vsix_path: String) -> Result<serde_json::Value, String> {
+    inspect_manifest(Path::new(&vsix_path)).map_err(|e| format!("read VSIX: {e:#}"))
 }
 
 #[tauri::command]
-pub async fn install_extension_from_url(url: String) -> Result<InstalledExtension, String> {
-    log::info!("downloading extension from {url}");
-    let resp = reqwest::get(&url)
-        .await
-        .map_err(|e| format!("download: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("download failed: HTTP {}", resp.status()));
+pub async fn install_extension(
+    vsix_path: String,
+    expected_id: String,
+    expected_version: String,
+) -> Result<InstalledExtension, String> {
+    install_in_directory(
+        Path::new(&vsix_path),
+        &expected_id,
+        &expected_version,
+        &user_extensions_dir(),
+    )
+}
+
+fn install_in_directory(
+    vsix_path: &Path,
+    expected_id: &str,
+    expected_version: &str,
+    root: &Path,
+) -> Result<InstalledExtension, String> {
+    let pkg = unpack_vsix(vsix_path).map_err(|e| format!("unpack VSIX: {e:#}"))?;
+    let validation = validate_vsix(&pkg);
+    if !validation.valid {
+        return Err(format!(
+            "VSIX validation failed: {}",
+            validation.errors.join("; ")
+        ));
     }
-    let bytes = resp.bytes().await.map_err(|e| format!("read body: {e}"))?;
+    if !pkg
+        .manifest
+        .canonical_id()
+        .eq_ignore_ascii_case(expected_id)
+        || pkg.manifest.version != expected_version
+    {
+        return Err(format!(
+            "VSIX does not match {expected_id}@{expected_version}"
+        ));
+    }
+    let installed = install_package(&pkg, root).map_err(|e| format!("install: {e:#}"))?;
+    Ok(to_installed(&installed.manifest, &installed.install_dir))
+}
 
-    let tmp_path = std::env::temp_dir().join(format!("sidex-{}.vsix", uuid::Uuid::new_v4()));
-    fs::write(&tmp_path, &bytes).map_err(|e| format!("write tempfile: {e}"))?;
-
-    let result = (|| -> Result<InstalledExtension, String> {
-        let pkg = unpack_vsix(&tmp_path).map_err(|e| format!("unpack vsix: {e:#}"))?;
-        let validation = validate_vsix(&pkg);
-        if !validation.valid {
-            return Err(format!(
-                "vsix validation failed: {}",
-                validation.errors.join("; ")
-            ));
+#[tauri::command]
+pub async fn install_extension_from_url(
+    url: String,
+    expected_id: String,
+    expected_version: String,
+) -> Result<InstalledExtension, String> {
+    use super::proxy::is_host_allowed;
+    use std::io::Write;
+    let url = reqwest::Url::parse(&url).map_err(|e| e.to_string())?;
+    if url.scheme() != "https" || !is_host_allowed(&url) {
+        return Err("untrusted marketplace URL".into());
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() < 10
+                && attempt.url().scheme() == "https"
+                && is_host_allowed(attempt.url())
+            {
+                attempt.follow()
+            } else {
+                attempt.error("invalid marketplace redirect")
+            }
+        }))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| format!("download: {e}"))?;
+    let path = std::env::temp_dir().join(format!("sidex-{}.vsix", uuid::Uuid::new_v4()));
+    let mut file = fs::File::create_new(&path).map_err(|e| e.to_string())?;
+    let result = async {
+        let mut size = 0;
+        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+            size += chunk.len();
+            if size > 512 * 1024 * 1024 {
+                return Err("VSIX download too large".to_string());
+            }
+            file.write_all(&chunk).map_err(|e| e.to_string())?;
         }
-        let target_dir = user_extensions_dir();
-        let installed =
-            install_package(&pkg, &target_dir).map_err(|e| format!("install: {e:#}"))?;
-        log::info!(
-            "installed extension {} to {}",
-            installed.manifest.canonical_id(),
-            installed.install_dir.display()
-        );
-        Ok(to_installed(&installed.manifest, &installed.install_dir))
-    })();
-
-    let _ = fs::remove_file(&tmp_path);
+        drop(file);
+        install_extension(
+            path.to_string_lossy().into_owned(),
+            expected_id,
+            expected_version,
+        )
+        .await
+    }
+    .await;
+    let _ = fs::remove_file(path);
     result
 }
 
 #[tauri::command]
 pub async fn uninstall_extension(extension_id: String) -> Result<(), String> {
-    let safe_id = sanitize_ext_id(&extension_id).map_err(|e| format!("{e:#}"))?;
-    let target_dir = user_extensions_dir();
-    let ext_dir = target_dir.join(&safe_id);
-    if !ext_dir.exists() {
-        return Err(format!("not installed: {extension_id}"));
-    }
-    crate_uninstall(&safe_id, &target_dir).map_err(|e| format!("remove: {e:#}"))?;
+    crate_uninstall(&extension_id, &user_extensions_dir()).map_err(|e| format!("remove: {e:#}"))?;
     log::info!("uninstalled {extension_id}");
     Ok(())
 }
@@ -304,4 +342,65 @@ pub async fn extension_get_contributions(
 
     let points = parse_contributions(&value);
     Ok(points.iter().map(summarize_point).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn make_vsix(path: &Path, version: &str, entry: &str) {
+        let mut archive = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        archive
+            .start_file("extension/package.json", options)
+            .unwrap();
+        let manifest = serde_json::json!({
+            "publisher": "Probe", "name": "fixture", "version": version,
+            "main": "./main.js", "engines": { "vscode": "^1.90.0" },
+            "extensionDependencies": ["probe.dep"]
+        });
+        archive.write_all(manifest.to_string().as_bytes()).unwrap();
+        archive.start_file(entry, options).unwrap();
+        archive.write_all(version.as_bytes()).unwrap();
+        archive.finish().unwrap();
+    }
+
+    #[test]
+    fn vsix_install_update_and_uninstall_in_isolated_directory() {
+        let root = std::env::temp_dir().join(format!("sidex-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let vsix = root.join("fixture.vsix");
+        let extensions = root.join("extensions");
+        let install = |version| install_in_directory(&vsix, "probe.fixture", version, &extensions);
+
+        make_vsix(&vsix, "1.0.0", "extension/main.js");
+        let manifest = inspect_extension_vsix(vsix.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(manifest["extensionDependencies"][0], "probe.dep");
+        let one = install("1.0.0").unwrap();
+        let dir = Path::new(&one.path);
+        assert_eq!(dir.parent(), Some(extensions.as_path()));
+        fs::write(dir.join("obsolete"), b"old").unwrap();
+        assert!(install("2.0.0").is_err());
+        assert!(install_in_directory(&vsix, "other.id", "1.0.0", &extensions).is_err());
+        make_vsix(&vsix, "2.0.0", "extension/../escape.js");
+        assert!(install("2.0.0").is_err());
+        assert!(!extensions.join("escape.js").exists());
+        assert_eq!(fs::read_to_string(dir.join("main.js")).unwrap(), "1.0.0");
+
+        make_vsix(&vsix, "2.0.0", "extension/main.js");
+        let two = install("2.0.0").unwrap();
+        assert_eq!(one.path, two.path);
+        assert!(!dir.join("obsolete").exists());
+        assert_eq!(fs::read_to_string(dir.join("main.js")).unwrap(), "2.0.0");
+        let unrelated = extensions.join("unrelated.files");
+        fs::create_dir(&unrelated).unwrap();
+        for id in [".", "..", "probe/fixture", "unrelated.files"] {
+            assert!(crate_uninstall(id, &extensions).is_err());
+        }
+        crate_uninstall("probe.fixture", &extensions).unwrap();
+        assert!(!dir.exists());
+        assert!(unrelated.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

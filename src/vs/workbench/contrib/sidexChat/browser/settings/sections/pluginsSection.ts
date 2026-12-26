@@ -3,6 +3,7 @@
  *  Browser automation settings and installed MCP server management.
  *--------------------------------------------------------------------------------------------*/
 
+import { extensionMcpServers } from '../../../../extensions/browser/extensionMcpServers.js';
 import type { SettingsSection } from '../sidexSettingsPanel.js';
 import { createCustomDropdown } from '../sidexSettingsStyles.js';
 
@@ -20,6 +21,7 @@ export class PluginsSection implements SettingsSection {
 	private _invoke: TauriInvoke;
 	private _mcpListEl: HTMLElement | null = null;
 	private _addFormVisible = false;
+	private _mcpSubscription?: { dispose(): void };
 
 	constructor(invoke: TauriInvoke) {
 		this._invoke = invoke;
@@ -101,6 +103,23 @@ export class PluginsSection implements SettingsSection {
 		}
 
 		this._renderServerList(servers);
+		const provided = document.createElement('div');
+		container.appendChild(provided);
+		const renderDefinitions = () => {
+			provided.replaceChildren();
+			for (const [providerId, definitions] of extensionMcpServers.entries) {
+				for (const server of definitions) {
+					const row = document.createElement('div');
+					row.className = 'sidex-settings-row';
+					row.textContent = server.label + ' (' + server.transport + ') · Provided by ' + providerId;
+					provided.appendChild(row);
+				}
+			}
+		};
+		this._mcpSubscription?.dispose();
+		this._mcpSubscription = extensionMcpServers.onDidChange(renderDefinitions);
+		renderDefinitions();
+		extensionMcpServers.request();
 	}
 
 	private _renderServerList(servers: McpServer[]): void {
@@ -327,6 +346,7 @@ export class PluginsSection implements SettingsSection {
 	}
 
 	dispose(): void {
+		this._mcpSubscription?.dispose();
 		this._container = null;
 		this._mcpListEl = null;
 	}

@@ -34,31 +34,20 @@ fn main() {
         }
     }
 
-    let ext_host_src = Path::new("extension-host");
-    let ext_host_targets = [
-        Path::new("target/debug/extension-host"),
-        Path::new("target/release/extension-host"),
-    ];
-    if ext_host_src.exists() {
-        for ext_host_dst in &ext_host_targets {
-            fs::create_dir_all(ext_host_dst).ok();
-            for file in &["server.cjs", "host.cjs"] {
-                let src = ext_host_src.join(file);
-                let dst = ext_host_dst.join(file);
-                if src.exists() {
-                    let src_bytes = fs::read(&src).unwrap_or_default();
-                    let needs_copy =
-                        fs::read(&dst).map_or(true, |dst_bytes| dst_bytes != src_bytes);
-                    if needs_copy {
-                        let _ = fs::write(&dst, &src_bytes);
-                    }
-                }
-            }
+    let host = Path::new("extension-host");
+    for entry in fs::read_dir(host).expect("extension-host directory missing") {
+        let src = entry.expect("cannot read extension host file").path();
+        if src.extension().and_then(|s| s.to_str()) != Some("cjs") {
+            continue;
         }
-        for file in &["server.cjs", "host.cjs"] {
-            let src = ext_host_src.join(file);
-            if src.exists() {
-                println!("cargo:rerun-if-changed={}", src.display());
+        println!("cargo:rerun-if-changed={}", src.display());
+        let bytes = fs::read(&src).expect("cannot read host script");
+        for profile in ["debug", "release"] {
+            let dir = Path::new("target").join(profile).join("extension-host");
+            fs::create_dir_all(&dir).expect("cannot create extension-host directory");
+            let dst = dir.join(src.file_name().unwrap());
+            if fs::read(&dst).as_deref().ok() != Some(bytes.as_slice()) {
+                fs::write(dst, &bytes).expect("cannot copy extension host script");
             }
         }
     }

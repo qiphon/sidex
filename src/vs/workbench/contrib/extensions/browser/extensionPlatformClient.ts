@@ -42,6 +42,7 @@ export interface IExtensionPlatformBootstrap {
   paths: IExtensionPathsInfo;
   sessionKind: string;
   extensions: IExtensionManifestSummary[];
+  disabledExtensionIds?: string[];
   initDataJson: string;
 }
 

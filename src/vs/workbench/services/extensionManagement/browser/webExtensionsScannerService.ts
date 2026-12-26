@@ -968,14 +968,6 @@ export class WebExtensionsScannerService extends Disposable implements IWebExten
 			);
 		}
 
-		if (isSidexTauri && !this.extensionManifestPropertiesService.canExecuteOnWeb(manifest)) {
-			if (!manifest.browser && !manifest.main) {
-				(manifest as any).browser = '';
-			} else if (!manifest.browser && manifest.main) {
-				(manifest as any).browser = manifest.main;
-			}
-		}
-
 		if (fallbackPackageNLSUri === undefined) {
 			try {
 				const nlsUri = joinPath(extensionLocation, 'package.nls.json');

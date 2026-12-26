@@ -44,6 +44,10 @@ export class ExtensionRunningLocationTracker {
 	}
 
 	public readExtensionKinds(extensionDescription: IExtensionDescription): ExtensionKind[] {
+		if ((globalThis as any).__SIDEX_TAURI__ && extensionDescription.extensionLocation.scheme !== Schemas.vscodeRemote) {
+			if (extensionDescription.main) { return ['workspace']; }
+			if (extensionDescription.browser) { return ['web']; }
+		}
 		if (extensionDescription.isUnderDevelopment && this._environmentService.extensionDevelopmentKind) {
 			return this._environmentService.extensionDevelopmentKind;
 		}

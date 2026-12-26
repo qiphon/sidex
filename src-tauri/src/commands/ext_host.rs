@@ -4,13 +4,13 @@ use crate::commands::extension_platform::{
     user_extensions_dir, ExtensionHostInitData, ExtensionKind, ExtensionManifest, NodeRuntimeInfo,
 };
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -31,6 +31,7 @@ struct ExtHostSession {
     child: Child,
     port: u16,
     session_id: String,
+    access_token: String,
     started_at: Instant,
     #[allow(dead_code)]
     init_data: ExtensionHostInitData,
@@ -76,27 +77,28 @@ impl ExtensionPlatformSupervisor {
         app: &AppHandle,
         _init_data_json: &str,
         _extension_search_paths: &[String],
-    ) -> Result<u16, String> {
+    ) -> Result<String, String> {
         let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
         if let Some(ref mut session) = guard.session {
             if session.child.try_wait().ok().flatten().is_none() {
-                return Ok(session.port);
+                return Ok(format!("ws://127.0.0.1:{}/{}", session.port, session.access_token));
             }
             guard.total_crashes += 1;
             guard.session = None;
         }
         let started = spawn_host_process(app, &[])?;
-        let port = started.port;
+        let endpoint = format!("ws://127.0.0.1:{}/{}", started.port, started.access_token);
         guard.session = Some(ExtHostSession {
             child: started.child,
             port: started.port,
             session_id: started.session_id,
+            access_token: started.access_token,
             started_at: Instant::now(),
             init_data: started.init_data,
             manifests: started.manifests,
             restart_count: 1,
         });
-        Ok(port)
+        Ok(endpoint)
     }
 
     pub fn stop(&self) -> Result<(), String> {
@@ -114,7 +116,7 @@ impl ExtensionPlatformSupervisor {
         app: &AppHandle,
         init_data_json: &str,
         extension_search_paths: &[String],
-    ) -> Result<u16, String> {
+    ) -> Result<String, String> {
         self.stop()?;
         self.ensure_started(app, init_data_json, extension_search_paths)
     }
@@ -209,6 +211,7 @@ struct PortMessage {
 struct StartedSession {
     port: u16,
     session_id: String,
+    access_token: String,
     init_data: ExtensionHostInitData,
     manifests: Vec<ExtensionManifest>,
     child: Child,
@@ -237,6 +240,7 @@ fn spawn_host_process(
     let manifests = scan_extensions(app, &search_paths);
     let descriptions = build_extension_descriptions(&manifests);
     let init_data = build_init_data(&descriptions, workspace_folders);
+    let access_token = uuid::Uuid::new_v4().to_string();
     let session_id = uuid::Uuid::new_v4().to_string();
 
     log::info!("extensions directory: {}", user_ext_dir.display());
@@ -276,6 +280,7 @@ fn spawn_host_process(
         .env("SIDEX_EXTENSION_SEARCH_PATHS", &search_paths_json)
         .env("SIDEX_INIT_DATA_FILE", &init_data_file)
         .env("SIDEX_SESSION_ID", &session_id)
+        .env("SIDEX_HOST_TOKEN", &access_token)
         .env("NODE_ENV", "production")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -319,8 +324,8 @@ fn spawn_host_process(
         }
     };
 
+    let mut reader = BufReader::new(stdout);
     let port = {
-        let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         let bytes_read = reader
             .read_line(&mut line)
@@ -344,11 +349,40 @@ fn spawn_host_process(
         msg.port
     };
 
+    // A private pipe keeps key material out of WebSocket messages, logs and argv.
+    // Only consult the platform credential store when an extension uses secrets.
+    let secrets = app.try_state::<Arc<crate::commands::secrets::SecretsStore>>()
+        .map(|state| Arc::clone(state.inner()));
+    let mut input = child.stdin.take().ok_or("missing extension host stdin")?;
+    thread::spawn(move || {
+        for line in reader.lines().map_while(Result::ok) {
+            let Some(candidate) = line.strip_prefix("storage-key:") else { continue };
+            if candidate.len() != 64 || !candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let key = secrets.as_ref().and_then(|store| {
+                const NAME: &str = "sidex.extension-storage.key.v1";
+                match store.inner.get(NAME).ok()? {
+                    Some(value) => Some(value),
+                    None if !store.inner.has(NAME).ok()? => {
+                        store.inner.set(NAME, candidate).ok()?;
+                        Some(candidate.to_owned())
+                    }
+                    None => None,
+                }
+            });
+            if writeln!(input, "{}", key.as_deref().unwrap_or_default()).is_err() {
+                break;
+            }
+        }
+    });
+
     log::info!("extension host started on port {port} (session={session_id})");
 
     Ok(StartedSession {
         port,
         session_id,
+        access_token,
         init_data,
         manifests,
         child,
@@ -387,6 +421,7 @@ fn ensure_session(guard: &mut SupervisorState, app: &AppHandle) -> Result<(), St
         child: started.child,
         port: started.port,
         session_id: started.session_id,
+        access_token: started.access_token,
         started_at: Instant::now(),
         init_data: started.init_data,
         manifests: started.manifests,

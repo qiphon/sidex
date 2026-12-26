@@ -37,6 +37,13 @@ struct TerminalExitEvent {
     exit_code: i32,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum TerminalSpawnResult {
+    Terminal(u32),
+    Task { id: u32, pid: Option<u32> },
+}
+
 pub(crate) fn resolve_windows_shell() -> String {
     for candidate in ["pwsh.exe", "powershell.exe"] {
         if let Ok(path) = which::which(candidate) {
@@ -106,7 +113,8 @@ pub fn terminal_spawn(
     env: Option<HashMap<String, String>>,
     cols: Option<u16>,
     rows: Option<u16>,
-) -> Result<u32, String> {
+    task: Option<bool>,
+) -> Result<TerminalSpawnResult, String> {
     let pty_system = native_pty_system();
 
     let pty_cols = cols.unwrap_or(80);
@@ -142,7 +150,19 @@ pub fn terminal_spawn(
         }
     }
 
-    if !cfg!(target_os = "windows") {
+    if task == Some(true) {
+        // ProcessExecution often supplies a bare command. Never substitute an
+        // interactive shell for a missing task executable.
+        let search = env
+            .as_ref()
+            .and_then(|vars| vars.get("PATH").map(std::ffi::OsString::from))
+            .or_else(|| std::env::var_os("PATH"));
+        let directory = cwd.as_deref().unwrap_or(".");
+        shell_path = which::which_in(&shell_path, search, directory)
+            .map_err(|e| format!("Task executable '{shell_path}' not found: {e}"))?
+            .to_string_lossy()
+            .into_owned();
+    } else if !cfg!(target_os = "windows") {
         let path = std::path::Path::new(&shell_path);
         if !path.exists() {
             let fallbacks = ["/bin/zsh", "/bin/bash", "/bin/sh"];
@@ -157,6 +177,7 @@ pub fn terminal_spawn(
                         env,
                         cols,
                         rows,
+                        task,
                     );
                 }
             }
@@ -244,6 +265,7 @@ pub fn terminal_spawn(
         .slave
         .spawn_command(cmd)
         .map_err(|e| format!("Failed to spawn shell '{shell_path}': {e}"))?;
+    let pid = child.process_id();
 
     let writer = pair
         .master
@@ -305,16 +327,21 @@ pub fn terminal_spawn(
                 );
                 return;
             };
-            let code = if let Some(handle) = terminals.get_mut(&terminal_id) {
-                match handle.child.try_wait() {
+            let handle = terminals.remove(&terminal_id);
+            drop(terminals);
+            match handle {
+                None => 0,
+                Some(mut handle) if task == Some(true) => handle
+                    .child
+                    .wait()
+                    .ok()
+                    .and_then(|status| i32::try_from(status.exit_code()).ok())
+                    .unwrap_or(-1),
+                Some(mut handle) => match handle.child.try_wait() {
                     Ok(Some(status)) => i32::from(!status.success()),
                     _ => 0,
-                }
-            } else {
-                0
-            };
-            terminals.remove(&terminal_id);
-            code
+                },
+            }
         };
 
         let _ = app.emit(
@@ -326,7 +353,11 @@ pub fn terminal_spawn(
         );
     });
 
-    Ok(id)
+    Ok(if task == Some(true) {
+        TerminalSpawnResult::Task { id, pid }
+    } else {
+        TerminalSpawnResult::Terminal(id)
+    })
 }
 
 #[tauri::command]

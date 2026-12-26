@@ -54,7 +54,8 @@ export class WebWorkerService implements IWebWorkerService {
 	getWorkerUrl(descriptor: WebWorkerDescriptor): string {
 		const isTauriProduction =
 			(globalThis as typeof globalThis & { __SIDEX_TAURI__?: boolean }).__SIDEX_TAURI__ === true &&
-			globalThis.location?.protocol === 'tauri:';
+			// Windows WebView2 serves bundled resources from the Tauri virtual host.
+			(globalThis.location?.protocol === 'tauri:' || globalThis.location?.hostname === 'tauri.localhost');
 		if (isTauriProduction) {
 			if (descriptor.label === 'editorWorkerService') {
 				return `${globalThis.location.origin}/assets/editorWorker.js`;

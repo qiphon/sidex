@@ -215,6 +215,12 @@ class ExtensionHostManager {
     });
 
     child.on('message', (msg) => {
+      if (msg?.type === 'sidex:storage-key') {
+        getStorageKey().then(key => {
+          if (child.connected) child.send({ type: 'sidex:storage-key-result', key });
+        });
+        return;
+      }
       for (const listener of this._listeners) {
         try {
           listener(msg);
@@ -265,10 +271,29 @@ class ExtensionHostManager {
 // ── WebSocket Connection Handler ────────────────────────────────────────
 
 const hostManager = new ExtensionHostManager();
+const accessToken = process.env.SIDEX_HOST_TOKEN;
+delete process.env.SIDEX_HOST_TOKEN;
+
+let storageKey;
+function getStorageKey() {
+  if (!storageKey) {
+    storageKey = new Promise(resolve => {
+      const reader = require('node:readline').createInterface({ input: process.stdin });
+      reader.once('line', key => {
+        reader.close();
+        process.stdin.resume();
+        if (!key) storageKey = undefined;
+        resolve(key);
+      });
+      process.stdout.write('storage-key:' + crypto.randomBytes(32).toString('hex') + '\n');
+    });
+  }
+  return storageKey;
+}
 
 function handleUpgrade(req, socket) {
   const key = req.headers['sec-websocket-key'];
-  if (!key) {
+  if (!key || (accessToken && req.url !== '/' + accessToken)) {
     socket.destroy();
     return;
   }
@@ -347,7 +372,7 @@ class ClientConnection {
     const searchPaths = getExtensionSearchPaths();
     const extensions = scanExtensionsFallback(searchPaths);
     return {
-      version: '1.93.0',
+      version: '1.110.0',
       commit: undefined,
       parentPid: process.pid,
       environment: {
@@ -391,12 +416,9 @@ class ClientConnection {
 
       if (msg && msg.type === 'sidex:host-event') {
         const event = msg.event;
-        if (event && event.id !== undefined && this._pendingClientIds.has(event.id)) {
-          this._pendingClientIds.delete(event.id);
-          this._sendJson(event);
-        } else if (event && event.id === undefined) {
-          this._sendJson(event);
-        } else if (event && event.type) {
+        // Status items, prompts and other notifications have their own ids.
+        // Only untyped replies may consume a pending client request.
+        if (event && (event.type || event.id === undefined || this._pendingClientIds.delete(event.id))) {
           this._sendJson(event);
         }
         return;
@@ -451,6 +473,7 @@ class ClientConnection {
     const { id, type, method, params } = msg;
     const handler = type || method;
 
+    if (handler === 'sidex:storage-key-result') return;
     switch (handler) {
       case 'ping':
         this._sendJson({ id, type: 'pong' });
@@ -467,38 +490,14 @@ class ClientConnection {
   }
 
   _handleInitialize(id, params) {
-    this._forwardToExtHost(undefined, {
+    this._forwardToExtHost(id, {
+      id,
       type: 'initialize',
       params: {
         extensionPaths: getExtensionSearchPaths(),
         workspaceFolders: Array.isArray(params?.workspaceFolders) ? params.workspaceFolders : [],
-      },
-    });
-
-    this._sendJson({
-      id,
-      result: {
-        capabilities: [
-          'completionProvider',
-          'hoverProvider',
-          'definitionProvider',
-          'referencesProvider',
-          'documentSymbolProvider',
-          'diagnostics',
-          'commands',
-          'codeActionProvider',
-          'codeLensProvider',
-          'formattingProvider',
-          'signatureHelpProvider',
-          'renameProvider',
-          'documentHighlightProvider',
-          'typeDefinitionProvider',
-          'implementationProvider',
-          'foldingRangeProvider',
-          'inlayHintProvider',
-        ],
-        connectionToken: hostManager.connectionToken,
-        pid: process.pid,
+        workspaceId: params?.workspaceId,
+        isTrusted: params?.isTrusted === true,
       },
     });
   }
@@ -549,9 +548,9 @@ class ClientConnection {
 
 function scanExtensionsFallback(searchPaths) {
   const disableIds = new Set(
-    (process.env.SIDEX_DISABLE_EXTENSION_IDS || 'ms-python.vscode-pylance')
+    (process.env.SIDEX_DISABLE_EXTENSION_IDS || '')
       .split(',')
-      .map((s) => s.trim())
+      .map((s) => s.trim().toLowerCase())
       .filter(Boolean),
   );
   const byId = new Map();
@@ -598,18 +597,15 @@ function scanExtensionsFallback(searchPaths) {
         }
         try {
           const raw = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
-          const entryPoint = raw.main || raw.browser;
-          if (!entryPoint || typeof entryPoint !== 'string') {
-            continue;
-          }
-          const entryPath = path.resolve(extDir, entryPoint);
-          if (!fs.existsSync(entryPath) && !fs.existsSync(entryPath + '.js')) {
-            continue;
+          if (raw.main) {
+            const entryPath = path.resolve(extDir, raw.main);
+            if (!fs.existsSync(entryPath) && !fs.existsSync(entryPath + '.js')) continue;
           }
           const publisher = raw.publisher || 'unknown';
           const name = raw.name || entry.name;
           const id = `${publisher}.${name}`;
-          if (disableIds.has(id)) {
+          const key = id.toLowerCase();
+          if (disableIds.has(key)) {
             continue;
           }
           const candidate = {
@@ -620,9 +616,9 @@ function scanExtensionsFallback(searchPaths) {
             isUnderDevelopment: false,
             targetPlatform: 'undefined',
           };
-          const existing = byId.get(id);
+          const existing = byId.get(key);
           if (!existing || isVersionGreater(raw.version, existing.packageJSON?.version)) {
-            byId.set(id, candidate);
+            byId.set(key, candidate);
           }
         } catch (e) {
           log(`skip ${entry.name}: ${e.message}`);
@@ -661,7 +657,6 @@ async function main() {
       JSON.stringify({
         status: 'ok',
         pid: process.pid,
-        connectionToken: hostManager.connectionToken,
         sessionId: process.env.SIDEX_SESSION_ID || null,
         extensionCount: rustInitData ? (rustInitData.extensions || []).length : null,
       }),

@@ -123,10 +123,6 @@ export abstract class CommontExtensionManagementService extends Disposable imple
 		}
 
 		if (!(await this.isExtensionPlatformCompatible(extension))) {
-			// SideX with Node.js host supports all platforms
-			if ((globalThis as any).__SIDEX_TAURI__ === true) {
-				return true;
-			}
 			const learnLink = isWeb
 				? 'https://aka.ms/vscode-web-extensions-guide'
 				: 'https://aka.ms/vscode-platform-specific-extensions';
@@ -145,9 +141,6 @@ export abstract class CommontExtensionManagementService extends Disposable imple
 	}
 
 	protected async isExtensionPlatformCompatible(extension: IGalleryExtension): Promise<boolean> {
-		if ((globalThis as any).__SIDEX_TAURI__ === true) {
-			return true;
-		}
 		const currentTargetPlatform = await this.getTargetPlatform();
 		return extension.allTargetPlatforms.some(targetPlatform =>
 			isTargetPlatformCompatible(targetPlatform, extension.allTargetPlatforms, currentTargetPlatform)
@@ -1061,21 +1054,17 @@ export abstract class AbstractExtensionManagementService
 			}
 		} else {
 			if ((await this.canInstall(extension)) !== true) {
-				if ((globalThis as any).__SIDEX_TAURI__ === true) {
-					// SideX has a Node.js extension host — skip platform compatibility check
-				} else {
-					const targetPlatform = await this.getTargetPlatform();
-					throw new ExtensionManagementError(
-						nls.localize(
-							'incompatible platform',
-							"The '{0}' extension is not available in {1} for the {2} platform.",
-							extension.identifier.id,
-							this.productService.nameLong,
-							TargetPlatformToString(targetPlatform)
-						),
-						ExtensionManagementErrorCode.IncompatibleTargetPlatform
-					);
-				}
+				const targetPlatform = await this.getTargetPlatform();
+				throw new ExtensionManagementError(
+					nls.localize(
+						'incompatible platform',
+						"The '{0}' extension is not available in {1} for the {2} platform.",
+						extension.identifier.id,
+						this.productService.nameLong,
+						TargetPlatformToString(targetPlatform)
+					),
+					ExtensionManagementErrorCode.IncompatibleTargetPlatform
+				);
 			}
 
 			compatibleExtension = await this.getCompatibleVersion(extension, sameVersion, installPreRelease, productVersion);
@@ -1191,10 +1180,6 @@ export abstract class AbstractExtensionManagementService
 					productVersion
 				);
 			}
-		}
-
-		if (!compatibleExtension && (globalThis as any).__SIDEX_TAURI__ === true) {
-			compatibleExtension = extension;
 		}
 
 		return compatibleExtension;

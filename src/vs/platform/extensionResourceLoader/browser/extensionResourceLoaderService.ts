@@ -42,6 +42,11 @@ class ExtensionResourceLoaderService extends AbstractExtensionResourceLoaderServ
 	}
 
 	async readExtensionResource(uri: URI): Promise<string> {
+		// The Tauri file provider handles installed extensions directly. The
+		// sidex-asset URL produced for browser elements is not a file service URI.
+		if (uri.scheme === Schemas.file && (globalThis as any).__SIDEX_TAURI__) {
+			return (await this._fileService.readFile(uri)).value.toString();
+		}
 		uri = FileAccess.uriToBrowserUri(uri);
 
 		if (

@@ -25,6 +25,16 @@ export class ExtensionManagementServerService implements IExtensionManagementSer
 	constructor(@IInstantiationService instantiationService: IInstantiationService) {
 		if (isWeb) {
 			const extensionManagementService = instantiationService.createInstance(WebExtensionManagementService);
+			if ((globalThis as any).__SIDEX_TAURI__ === true) {
+				// Desktop installs live on disk. Use a single server so an extension is
+				// indexed only once, even when it also has a web worker entry point.
+				this.localExtensionManagementServer = {
+					id: 'local',
+					extensionManagementService,
+					label: localize('local', 'Local')
+				};
+				return;
+			}
 			this.webExtensionManagementServer = {
 				id: 'web',
 				extensionManagementService,
@@ -34,6 +44,9 @@ export class ExtensionManagementServerService implements IExtensionManagementSer
 	}
 
 	getExtensionManagementServer(extension: IExtension): IExtensionManagementServer {
+		if (this.localExtensionManagementServer) {
+			return this.localExtensionManagementServer;
+		}
 		if (this.webExtensionManagementServer) {
 			return this.webExtensionManagementServer;
 		}
@@ -41,7 +54,7 @@ export class ExtensionManagementServerService implements IExtensionManagementSer
 	}
 
 	getExtensionInstallLocation(_extension: IExtension): ExtensionInstallLocation | null {
-		return ExtensionInstallLocation.Web;
+		return this.localExtensionManagementServer ? ExtensionInstallLocation.Local : ExtensionInstallLocation.Web;
 	}
 }
 

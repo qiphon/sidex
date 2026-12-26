@@ -22,7 +22,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::encoding::decode_manifest_text;
-use crate::manifest::{parse_manifest_str, ExtensionManifest};
+use crate::manifest::{parse_manifest_str, sanitize_ext_id, ExtensionManifest};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -63,6 +63,82 @@ pub struct ValidationResult {
 // Unpack
 // ---------------------------------------------------------------------------
 
+const MAX_CONTENT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
+
+fn check_relative_path(path: &str) -> Result<()> {
+    anyhow::ensure!(
+        !path.is_empty()
+            && !path.contains(['\\', ':'])
+            && path
+                .split('/')
+                .all(|part| !part.is_empty() && part != ".." && part != "."),
+        "invalid VSIX path: {path}"
+    );
+    Ok(())
+}
+
+/// VSIX target names use Node platform/arch names, not Rust target triples.
+fn local_target() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        "linux" if cfg!(target_env = "musl") => "alpine",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "arm" => "armhf",
+        other => other,
+    };
+    format!("{os}-{arch}")
+}
+
+fn check_vsix_target(xml: &str) -> Result<()> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    loop {
+        match reader.read_event()? {
+            Event::Start(tag) | Event::Empty(tag) if tag.local_name().as_ref() == b"Identity" => {
+                if let Some(attr) = tag.try_get_attribute("TargetPlatform")? {
+                    let value = attr.decode_and_unescape_value(reader.decoder())?;
+                    let target = local_target();
+                    anyhow::ensure!(
+                        matches!(value.as_ref(), "" | "undefined" | "universal" | "web")
+                            || value == target,
+                        "VSIX targets {value}, expected {target}"
+                    );
+                }
+            }
+            Event::Eof => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+/// Inspect before asking the user to trust the extension or installing dependencies.
+pub fn inspect_manifest(vsix_path: &Path) -> Result<serde_json::Value> {
+    let file = std::fs::File::open(vsix_path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    if let Some(index) = archive.index_for_name("extension.vsixmanifest") {
+        let mut xml = String::new();
+        archive.by_index(index)?.take(MAX_MANIFEST_BYTES + 1).read_to_string(&mut xml)?;
+        anyhow::ensure!(xml.len() as u64 <= MAX_MANIFEST_BYTES, "VSIX metadata too large");
+        check_vsix_target(&xml)?;
+    }
+    let mut buf = Vec::new();
+    archive
+        .by_name("extension/package.json")?
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut buf)?;
+    anyhow::ensure!(
+        buf.len() as u64 <= MAX_MANIFEST_BYTES,
+        "VSIX manifest too large"
+    );
+    Ok(serde_json::from_str(&decode_manifest_text(&buf)?)?)
+}
+
 /// Unpacks a `.vsix` file into a `VsixPackage` in memory.
 pub fn unpack_vsix(vsix_path: &Path) -> Result<VsixPackage> {
     let file = std::fs::File::open(vsix_path)
@@ -78,16 +154,22 @@ pub fn unpack_vsix(vsix_path: &Path) -> Result<VsixPackage> {
     let mut contents: HashMap<String, Vec<u8>> = HashMap::new();
     let mut modes: HashMap<String, u32> = HashMap::new();
 
+    anyhow::ensure!(archive.len() <= 100_000, "too many VSIX entries");
+    let mut remaining = MAX_CONTENT_BYTES;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let Some(name) = entry.enclosed_name() else {
-            continue;
-        };
-        let name_str = name.to_string_lossy().to_string();
+        let entry = archive.by_index(i)?;
+        let name_str = entry.name().to_owned();
+        anyhow::ensure!(entry.enclosed_name().is_some(), "invalid VSIX entry");
 
         if name_str == "extension.vsixmanifest" {
             let mut buf = String::new();
-            entry.read_to_string(&mut buf)?;
+            entry
+                .take(MAX_MANIFEST_BYTES + 1)
+                .read_to_string(&mut buf)?;
+            anyhow::ensure!(
+                buf.len() as u64 <= MAX_MANIFEST_BYTES,
+                "VSIX metadata too large"
+            );
             vsix_manifest_xml = Some(buf);
             continue;
         }
@@ -99,9 +181,21 @@ pub fn unpack_vsix(vsix_path: &Path) -> Result<VsixPackage> {
             continue;
         }
 
+        check_relative_path(rel)?;
         let unix_mode = entry.unix_mode();
         let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
+        let limit = if rel.eq_ignore_ascii_case("package.json") {
+            anyhow::ensure!(
+                rel == "package.json" && manifest_json.is_none(),
+                "invalid VSIX manifest path"
+            );
+            remaining.min(MAX_MANIFEST_BYTES)
+        } else {
+            remaining
+        };
+        entry.take(limit + 1).read_to_end(&mut buf)?;
+        anyhow::ensure!(buf.len() as u64 <= limit, "VSIX contents too large");
+        remaining -= buf.len() as u64;
 
         let rel_lower = rel.to_lowercase();
         match rel_lower.as_str() {
@@ -142,6 +236,36 @@ pub fn unpack_vsix(vsix_path: &Path) -> Result<VsixPackage> {
 
     let json = manifest_json.context("missing extension/package.json in .vsix")?;
     let manifest = parse_manifest_str(&json)?;
+    anyhow::ensure!(
+        manifest
+            .publisher
+            .as_ref()
+            .is_some_and(|publisher| !publisher.is_empty()),
+        "missing VSIX publisher"
+    );
+    let expected_id = format!(
+        "{}.{}",
+        manifest.publisher.as_deref().unwrap_or("unknown"),
+        manifest.name
+    );
+    anyhow::ensure!(
+        expected_id.eq_ignore_ascii_case(&manifest.canonical_id())
+            && sanitize_ext_id(&expected_id)? == expected_id,
+        "invalid extension identity"
+    );
+    for entry in [manifest.main.as_ref(), manifest.browser.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        let rel = entry.trim_start_matches("./");
+        check_relative_path(rel)?;
+        anyhow::ensure!(
+            contents.contains_key(rel)
+                || contents.contains_key(&format!("{rel}.js"))
+                || contents.contains_key(&format!("{rel}/index.js")),
+            "missing extension entry point: {entry}"
+        );
+    }
 
     Ok(VsixPackage {
         manifest,
@@ -164,6 +288,11 @@ pub fn validate_vsix(pkg: &VsixPackage) -> ValidationResult {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
+    if let Some(xml) = &pkg.vsix_manifest_xml {
+        if let Err(error) = check_vsix_target(xml) {
+            errors.push(error.to_string());
+        }
+    }
     if pkg.manifest.name.is_empty() {
         errors.push("manifest is missing 'name'".to_string());
     }
@@ -217,20 +346,15 @@ pub fn validate_vsix_file(vsix_path: &Path) -> Result<ValidationResult> {
 /// Installs a VSIX package (already unpacked) to an extensions directory.
 pub fn install_package(pkg: &VsixPackage, extensions_dir: &Path) -> Result<InstalledExtension> {
     let ext_id = pkg.manifest.canonical_id();
-    let ext_dir = extensions_dir.join(&ext_id);
-
-    if ext_dir.exists() {
-        std::fs::remove_dir_all(&ext_dir).with_context(|| {
-            format!(
-                "failed to remove existing extension dir: {}",
-                ext_dir.display()
-            )
-        })?;
-    }
-    std::fs::create_dir_all(&ext_dir)?;
+    let ext_dir = crate::installer::install_dir(&ext_id, extensions_dir)?;
+    std::fs::create_dir_all(extensions_dir)?;
+    let staging = tempfile::tempdir_in(extensions_dir)?;
+    let new_dir = staging.path().join("new");
+    std::fs::create_dir(&new_dir)?;
 
     for (rel_path, data) in &pkg.contents {
-        let out_path = ext_dir.join(rel_path);
+        check_relative_path(rel_path)?;
+        let out_path = new_dir.join(rel_path);
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -238,6 +362,22 @@ pub fn install_package(pkg: &VsixPackage, extensions_dir: &Path) -> Result<Insta
         apply_file_mode(&out_path, pkg.modes.get(rel_path).copied(), rel_path);
     }
 
+    // Only replace the old version after every file has been written successfully.
+    let old = staging.path().join("old");
+    let replace = ext_dir.try_exists()?;
+    if replace {
+        std::fs::rename(&ext_dir, &old)?;
+    }
+    if let Err(error) = std::fs::rename(&new_dir, &ext_dir) {
+        if replace && std::fs::rename(&old, &ext_dir).is_err() {
+            let backup = staging.keep();
+            anyhow::bail!(
+                "installation failed: {error}. Previous version saved at {}",
+                backup.display()
+            );
+        }
+        return Err(error.into());
+    }
     Ok(InstalledExtension {
         manifest: pkg.manifest.clone(),
         install_dir: ext_dir,
@@ -263,7 +403,7 @@ fn apply_file_mode(path: &Path, mode: Option<u32>, rel: &str) {
         || rel.ends_with(".command");
 
     let target_mode = match mode {
-        Some(m) if m != 0 => m & 0o7777,
+        Some(m) if m != 0 => m & 0o777,
         _ if is_script_like => 0o755,
         _ => return,
     };
@@ -320,6 +460,16 @@ mod tests {
     }
 
     #[test]
+    fn vsix_checks_target_before_installation() {
+        for target in ["universal", "web", &local_target()] {
+            let xml = format!("<PackageManifest><Metadata><Identity TargetPlatform='{target}'/></Metadata></PackageManifest>");
+            check_vsix_target(&xml).unwrap();
+        }
+        check_vsix_target("<Identity Id='publisher.name'/>").unwrap();
+        assert!(check_vsix_target("<Identity TargetPlatform='other-cpu' />").is_err());
+    }
+
+    #[test]
     fn validation_warns_on_no_readme() {
         let pkg = VsixPackage {
             manifest: default_test_manifest(),
@@ -354,6 +504,62 @@ mod tests {
         let r = validate_vsix(&pkg);
         assert!(r.valid);
         assert!(r.errors.is_empty());
+    }
+
+    #[test]
+    fn install_preserves_previous_version_on_invalid_paths() {
+        let extensions = tempfile::tempdir().unwrap();
+        let old = extensions.path().join("test.ext");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("old"), b"old").unwrap();
+        std::fs::write(
+            old.join("package.json"),
+            br#"{"name":"ext","publisher":"test","version":"0.1.0"}"#,
+        )
+        .unwrap();
+        let mut pkg = VsixPackage {
+            manifest: default_test_manifest(),
+            readme: None,
+            changelog: None,
+            license_text: None,
+            icon: None,
+            contents: HashMap::from([("main.js".into(), b"new".to_vec())]),
+            modes: HashMap::new(),
+            vsix_manifest_xml: None,
+        };
+        for path in [
+            "../sibling",
+            "dir/../file",
+            "/absolute",
+            "C:/file",
+            "dir\\file",
+        ] {
+            pkg.contents.insert(path.to_string(), vec![]);
+            assert!(install_package(&pkg, extensions.path()).is_err());
+            assert!(old.join("old").exists());
+            pkg.contents.remove(path);
+        }
+        install_package(&pkg, extensions.path()).unwrap();
+        assert!(!old.join("old").exists());
+        assert_eq!(std::fs::read(old.join("main.js")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn vsix_inspection_keeps_dependencies_and_rejects_spoofed_id_on_install() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("example.vsix");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&file).unwrap());
+        zip.start_file(
+            "extension/package.json",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(br#"{"name":"one","publisher":"test","version":"1.0.0","id":"other.two","extensionDependencies":["test.dep"]}"#).unwrap();
+        zip.finish().unwrap();
+        let manifest = inspect_manifest(&file).unwrap();
+        assert_eq!(manifest["extensionDependencies"][0], "test.dep");
+        assert!(unpack_vsix(&file).is_err());
     }
 
     fn default_test_manifest() -> ExtensionManifest {

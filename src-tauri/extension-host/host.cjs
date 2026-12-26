@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const path = require('path');
 const { pathToFileURL } = require('url');
 const { EventEmitter } = require('events');
@@ -22,81 +23,21 @@ function uriPathToFsPath(uriPath) {
   return uriPath;
 }
 
-const VSCODE_RESOURCE_RE = /https:\/\/file\+[^.]*\.vscode-resource\.vscode-cdn\.net(\/[^"')\s]*)/g;
-
-function extractResourcePath(url) {
-  const m = /https:\/\/file\+[^.]*\.vscode-resource\.vscode-cdn\.net(\/[^"')\s]*)/.exec(url);
-  return m ? uriPathToFsPath(decodeURIComponent(m[1])) : null;
+// Keep resources in the workbench's normal root-checked webview loader.
+// Never inline extension files or rewrite an extension's content security policy.
+function asWebviewUri(resource) {
+  if (['http', 'https', 'tauri'].includes(resource.scheme)) return resource;
+  const authority = (resource.authority || '').replace(/[^a-zA-Z0-9]/g,
+    ch => '-' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
+  return VscUri.from({ ...resource, scheme: 'https',
+    authority: resource.scheme + '+' + authority + '.vscode-resource.vscode-cdn.net' });
 }
 
-function inlineWebviewResources(html) {
-  if (!html || typeof html !== 'string') return html;
-  let result = html;
-
-  result = result.replace(
-    /<link[^>]+href=["'](https:\/\/file\+[^.]*\.vscode-resource\.vscode-cdn\.net\/[^"']+\.css)["'][^>]*\/?>/gi,
-    (_match, url) => {
-      const p = extractResourcePath(url);
-      if (!p) return _match;
-      try {
-        let css = fs.readFileSync(p, 'utf8');
-        css = inlineCssUrls(css);
-        return `<style>${css}</style>`;
-      } catch { return _match; }
-    }
-  );
-
-  result = result.replace(
-    /<script[^>]+src=["'](https:\/\/file\+[^.]*\.vscode-resource\.vscode-cdn\.net\/[^"']+\.js)["'][^>]*><\/script>/gi,
-    (_match, url) => {
-      const p = extractResourcePath(url);
-      if (!p) return _match;
-      try {
-        const content = fs.readFileSync(p, 'utf8').replace(/<\/script/gi, '<\\/script');
-        return `<script>${content}<\/script>`;
-      } catch { return _match; }
-    }
-  );
-
-  const binaryMimes = {
-    '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
-    '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf',
-    '.otf': 'font/otf', '.eot': 'application/vnd.ms-fontobject',
-  };
-  result = result.replace(VSCODE_RESOURCE_RE, (_match, rawPath) => {
-    const p = decodeURIComponent(rawPath);
-    const ext = path.extname(p).toLowerCase();
-    const mime = binaryMimes[ext];
-    if (mime) {
-      try { return `data:${mime};base64,${fs.readFileSync(p).toString('base64')}`; } catch { return _match; }
-    }
-    try {
-      const content = fs.readFileSync(p, 'utf8');
-      const guessedMime = ext === '.css' ? 'text/css' : ext === '.js' ? 'text/javascript' : 'text/plain';
-      return `data:${guessedMime};base64,${Buffer.from(content).toString('base64')}`;
-    } catch { return _match; }
-  });
-
-  result = result.replace(/<meta[^>]+http-equiv=["']Content-Security-Policy["'][^>]*>/gi, '');
-
-  return result;
-}
-
-function inlineCssUrls(css) {
-  const binaryMimes = {
-    '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
-    '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf',
-    '.otf': 'font/otf', '.eot': 'application/vnd.ms-fontobject',
-  };
-  return css.replace(/url\(["']?(https:\/\/file\+[^.]*\.vscode-resource\.vscode-cdn\.net\/[^"')\s]+)["']?\)/gi, (_match, url) => {
-    const p = extractResourcePath(url);
-    if (!p) return _match;
-    const mime = binaryMimes[path.extname(p).toLowerCase()];
-    if (!mime) return _match;
-    try { return `url(data:${mime};base64,${fs.readFileSync(p).toString('base64')})`; } catch { return _match; }
-  });
+function webviewOptions(host, extensionPath, options = {}) {
+  const defaults = host._workspaceFolders.map(folder => VscUri.file(folder));
+  if (extensionPath) defaults.push(VscUri.file(extensionPath));
+  return { ...options, enableScripts: options.enableScripts === true,
+    localResourceRoots: options.localResourceRoots ?? defaults };
 }
 
 process.on('unhandledRejection', (reason) => {
@@ -112,6 +53,124 @@ process.env.VSCODE_NLS_CONFIG = JSON.stringify({
   locale: 'en',
   availableLanguages: {},
 });
+
+// Match both language API calls and provider dispatch with the same VS Code 0/5/10 scores.
+function scoreSelector(selector, doc) {
+  if (!selector || !doc) return 0;
+  if (Array.isArray(selector)) {
+    return selector.reduce((best, item) => Math.max(best, scoreSelector(item, doc)), 0);
+  }
+  const filter = typeof selector === 'string' ? { language: selector } : selector;
+  let score = 0;
+  for (const [expected, actual] of [
+    [filter.language, doc.languageId],
+    [filter.scheme, doc.uri?.scheme],
+    [filter.notebookType, doc.notebookType],
+  ]) {
+    if (!expected) continue;
+    if (expected === actual) score = 10;
+    else if (expected === '*' && actual) score = Math.max(score, 5);
+    else return 0;
+  }
+  if (filter.pattern) {
+    let file = doc.uri?.fsPath || doc.uri?.path;
+    if (!file) return 0;
+    let pattern = filter.pattern;
+    if (typeof pattern !== 'string') {
+      const base = pattern.base || pattern.baseUri?.fsPath;
+      if (!base) return 0;
+      file = path.relative(base, file);
+      if (file === '..' || file.startsWith('..' + path.sep) || path.isAbsolute(file)) return 0;
+      pattern = pattern.pattern;
+    }
+    if (file !== pattern && !matchesDocumentGlob(file, pattern)) return 0;
+    score = 10;
+  }
+  return score;
+}
+
+function matchesDocumentGlob(file, pattern) {
+  // Node 22.5+ has a built-in glob matcher. Older extension runtimes still
+  // need to handle the common **/*.ext and relative directory patterns.
+  if (path.matchesGlob) return path.matchesGlob(file, pattern);
+  const parts = file.split(path.sep);
+  const patterns = pattern.split('/');
+  const visit = (i, j) => {
+    if (j === patterns.length) return i === parts.length;
+    if (patterns[j] === '**') return visit(i, j + 1) || (i < parts.length && visit(i + 1, j));
+    if (i === parts.length) return false;
+    const regex = patterns[j].replace(/[.+^$(){}|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+    return new RegExp('^' + regex + '$').test(parts[i]) && visit(i + 1, j + 1);
+  };
+  return visit(0, 0);
+}
+
+async function workspaceContains(folder, pattern, isCurrent) {
+  // A directory walk also works on Node 20, where fs.promises.glob is
+  // unavailable. Check literal prefixes one component at a time so even
+  // "link/package.json" cannot follow a link outside the workspace.
+  const segments = pattern.split('/').filter(segment => segment && segment !== '.');
+  let directory = folder;
+  const missing = error => ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code);
+  try {
+    if (!(await fs.promises.lstat(directory)).isDirectory()) return false;
+    while (segments.length && !/[*?{[(]/.test(segments[0])) {
+      if (!isCurrent()) return false;
+      directory = path.join(directory, segments.shift());
+      const stat = await fs.promises.lstat(directory);
+      if (stat.isSymbolicLink() || (segments.length && !stat.isDirectory())) return false;
+    }
+  } catch (error) {
+    if (missing(error)) return false;
+    throw error;
+  }
+  if (!segments.length) return true;
+
+  const glob = segments.join('/');
+  const maxDepth = glob.includes('**') ? Infinity : segments.length;
+  const pending = [{ relative: '', depth: 1 }];
+  while (pending.length && isCurrent()) {
+    const { relative, depth } = pending.pop();
+    try {
+      const entries = await fs.promises.opendir(path.join(directory, relative));
+      for await (const entry of entries) {
+        if (!isCurrent()) return false;
+        if (entry.isSymbolicLink()) continue;
+        const name = path.join(relative, entry.name);
+        if (matchesDocumentGlob(name, glob)) return true;
+        if (entry.isDirectory() && depth < maxDepth) pending.push({ relative: name, depth: depth + 1 });
+      }
+    } catch (error) {
+      if (!missing(error)) throw error;
+    }
+  }
+  return false;
+}
+
+function reviveRange(range) {
+  return new VscRange(range.start.line, range.start.character, range.end.line, range.end.character);
+}
+
+function reviveTransfer(entries) {
+  const transfer = new _vscodeShim.DataTransfer();
+  for (const [mime, value, file] of entries) {
+    const item = new _vscodeShim.DataTransferItem(value);
+    if (file) {
+      item.asFile = () => ({
+        name: file.name,
+        uri: file.uri && VscUri.parse(file.uri),
+        data: async () => new Uint8Array(Buffer.from(file.data, 'base64')),
+      });
+    }
+    transfer.set(mime, item);
+  }
+  return transfer;
+}
+
+function asArray(value) {
+  return Array.isArray(value) ? value : value ? [value] : [];
+}
+
 
 class ExtensionHost extends EventEmitter {
   constructor() {
@@ -143,9 +202,21 @@ class ExtensionHost extends EventEmitter {
       onTypeFormatting: [],
       semanticTokens: [],
       workspaceSymbol: [],
+      linkedEditing: [],
+      rangeSemanticTokens: [],
+      callHierarchy: [],
+      typeHierarchy: [],
+      inlineCompletion: [],
+      evaluatableExpression: [],
+      inlineValues: [],
+      documentDrop: [],
+      documentPaste: [],
     };
+    this._providerRequests = new Map();
+    this._providerHandle = 0;
     this._reqId = 0;
     this._pendingRequests = new Map();
+    this._treeProviders = new Map();
     this._disposables = [];
     this._extensionPaths = [];
     this._outputChannels = new Map();
@@ -161,7 +232,11 @@ class ExtensionHost extends EventEmitter {
     this._fileWatchers = new Map();
     this._nextWatcherId = 1;
     this._activationPromises = new Map();
-    this._failedExtensions = new Set();
+    this._activationContext = new AsyncLocalStorage();
+    this._disabled = new Set();
+    this._events = new Set();
+    this._isTrusted = false;
+    this._initialized = false;
   }
 
   initialize() {
@@ -169,23 +244,16 @@ class ExtensionHost extends EventEmitter {
     log('host initialized');
   }
 
-  shutdown() {
-    for (const [id, ext] of this._extensions) {
-      try {
-        if (ext.exports && typeof ext.exports.deactivate === 'function') {
-          const result = ext.exports.deactivate();
-          if (result && typeof result.then === 'function') {
-            result.catch((e) => log(`deactivate error (${id}): ${e.message}`));
-          }
-        }
-      } catch (e) {
-        log(`deactivate error (${id}): ${e.message}`);
-      }
-    }
-    this._extensions.clear();
-    log('host shut down');
+  get _currentActivatingExtension() {
+    return this._activationContext.getStore();
   }
 
+  async shutdown() {
+    clearTimeout(this._startupTimer);
+    this._initialized = false;
+    await Promise.all([...this._extensions.values()].map(ext => this._deactivate(ext)));
+    this._extensions.clear();
+  }
 
   handleMessage(msg) {
     const { id, type, method, params } = msg;
@@ -195,6 +263,17 @@ class ExtensionHost extends EventEmitter {
         return { id, type: 'pong' };
       case 'initialize':
         return this._handleInitialize(id, params);
+      case 'workspaceTrustChanged': {
+        const granted = !this._isTrusted && params.isTrusted === true;
+        this._isTrusted = params.isTrusted === true;
+        if (granted) this._onDidGrantWorkspaceTrust.fire();
+        return this._refreshExtensions().then(() => ({ id, result: true }));
+      }
+      case 'setDisabledExtensions':
+        this._disabled = new Set(params.extensionIds.map(key => key.toLowerCase()));
+        return this._refreshExtensions().then(() => ({ id, result: true }));
+      case 'unloadExtension':
+        return this._handleDeactivateExtension(id, params, true);
       case 'discoverExtensions':
         return this._handleDiscoverExtensions(id, params);
       case 'loadExtension':
@@ -257,6 +336,11 @@ class ExtensionHost extends EventEmitter {
         return this._invokeProviders('semanticTokens', id, params);
       case 'provideWorkspaceSymbols':
         return this._invokeProviders('workspaceSymbol', id, params);
+      case 'languageProvider':
+        return this._invokeLanguageProvider(id, params);
+      case 'cancelLanguageProvider':
+        this._providerRequests.get(params.request)?.cancel();
+        return { id, result: true };
       case 'documentSaved':
         return this._handleDocumentSaved(id, params);
       case 'activeEditorChanged':
@@ -265,6 +349,21 @@ class ExtensionHost extends EventEmitter {
         return this._handleEditorsDelta(id, params);
       case 'editorPropertiesChanged':
         return this._handleEditorPropertiesChanged(id, params);
+      case 'treeChildren': {
+        const tree = this._treeProviders.get(params.viewId);
+        if (!tree) return { id, result: [] };
+        return tree.children(params.handle).then(result => ({ id, result }));
+      }
+      case 'treeEvent':
+        this._treeProviders.get(params.viewId)?.notify(params);
+        return { id, result: true };
+      case 'taskExit':
+        this.emit('taskExit', params);
+        return { id, result: true };
+      case 'runProvidedTask':
+        return this._runProvidedTask(params).then(result => ({ id, result }));
+      case 'getProvidedTasks':
+        return this._getProvidedTasks(params).then(result => ({ id, result }), error => ({ id, error: error.message }));
       case 'messageResponse':
         return this._handleMessageResponse(id, params);
       case 'setLanguageConfiguration':
@@ -279,22 +378,22 @@ class ExtensionHost extends EventEmitter {
         return this._handleSetConfiguration(id, params);
       case 'getProviderCapabilities':
         return this._handleGetProviderCapabilities(id);
+      case 'discoverMcpServers':
+        return this._discoverMcpServers().then(() => ({ id, result: true }));
       case 'getExtensionState':
         return this._handleGetExtensionState(id);
       case 'resetPanels':
         return this._handleResetPanels(id);
       case 'activateByEvent':
-        this._checkActivationEvents(params?.event || '');
-        return { id, result: true };
+        return this._checkActivationEvents(params?.event || '').then(() => ({ id, result: true }));
       case 'viewOpened':
         this._checkActivationEvents(`onView:${params?.viewId || ''}`);
         return { id, result: true };
       case 'handleUri':
-        this._checkActivationEvents('onUri');
-        if (this._uriHandler && typeof this._uriHandler.handleUri === 'function') {
-          try { this._uriHandler.handleUri(params?.uri); } catch {}
-        }
-        return { id, result: true };
+        return this._checkActivationEvents('onUri').then(async () => {
+          await this._uriHandler?.handleUri(params?.uri);
+          return { id, result: true };
+        });
       case 'debugStarted':
         this._checkActivationEvents('onDebug');
         if (params?.type) this._checkActivationEvents(`onDebugResolve:${params.type}`);
@@ -329,13 +428,17 @@ class ExtensionHost extends EventEmitter {
   }
 
 
-  _handleInitialize(id, params) {
-    if (params && params.extensionPaths) {
-      this._extensionPaths = params.extensionPaths;
-    }
-    if (params && params.workspaceFolders) {
-      this._workspaceFolders = params.workspaceFolders;
-    }
+  async _handleInitialize(id, params) {
+    this._extensionPaths = params?.extensionPaths || [];
+    this._workspaceFolders = params?.workspaceFolders || [];
+    this._workspaceId = params?.workspaceId;
+    this._isTrusted = params?.isTrusted === true;
+    this._initialized = true;
+    this._events.add('*');
+    await this._refreshExtensions();
+    clearTimeout(this._startupTimer);
+    this._startupTimer = setTimeout(() => this._checkActivationEvents('onStartupFinished'), 2500);
+    this._startupTimer.unref();
     return {
       id,
       result: {
@@ -393,79 +496,121 @@ class ExtensionHost extends EventEmitter {
     return { id, result: discovered };
   }
 
-  _handleLoadExtension(id, params) {
+  _manifestCommands(ext) {
+    if (!this._canRun(ext) || !ext.manifest.main) return [];
+    return ext.manifest.commands;
+  }
+
+  _refreshExtension(ext) {
+    ext.workspaceScan = undefined;
+    const { id, activationEvents } = ext.manifest;
+    this.emit('event', { type: 'manifestCommands', extensionId: id, commands: this._manifestCommands(ext) });
+    if (ext.activated || this._activationPromises.has(id.toLowerCase())) {
+      try { this._validateDependencies(id.toLowerCase()); }
+      catch { ext.restart = true; return this._deactivate(ext); }
+    }
+    if (!this._canRun(ext)) return;
+    if (!ext.manifest.main || ext.activated) return;
+    if (activationEvents.some(event => this._events.has(event)) || ext.restart) {
+      ext.restart = false;
+      this._activateExtension(id).catch(error => log('activation error: ' + error.message));
+    } else if (activationEvents.some(event => event.startsWith('workspaceContains:'))) {
+      this._checkWorkspaceContains(ext).catch(error => log('workspaceContains: ' + error.message));
+    }
+  }
+
+  async _checkWorkspaceContains(ext) {
+    const scan = ext.workspaceScan = Symbol();
+    const key = ext.manifest.id.toLowerCase();
+    const isCurrent = () => ext.workspaceScan === scan && this._extensions.get(key) === ext
+      && !ext.activated && !this._activationPromises.has(key) && this._canRun(ext);
+    for (const event of ext.manifest.activationEvents) {
+      if (!event.startsWith('workspaceContains:')) continue;
+      const pattern = event.slice('workspaceContains:'.length).replace(/\\/g, '/');
+      if (!pattern || path.isAbsolute(pattern) || pattern.split('/').includes('..')) continue;
+      for (const folder of this._workspaceFolders) {
+        if (!isCurrent()) return;
+        if (await workspaceContains(folder, pattern, isCurrent) && isCurrent()) {
+          await this._checkActivationEvents(event);
+          return;
+        }
+      }
+    }
+  }
+
+  async _refreshExtensions() {
+    if (!this._initialized) return;
+    await Promise.all([...this._extensions.values()].map(ext => this._refreshExtension(ext)));
+    this._onExtensionsChanged.fire();
+  }
+
+  async _handleLoadExtension(id, params) {
     try {
       const { extensionPath } = params;
       const manifest = this._readManifest(extensionPath);
-      const existing = this._extensions.get(manifest.id);
-      if (existing && existing.activated) {
-        return { id, result: { extensionId: manifest.id, name: manifest.name, alreadyActive: true } };
-      }
-      this._extensions.set(manifest.id, {
-        manifest,
-        extensionPath,
-        module: null,
-        context: null,
-        exports: null,
-        activated: false,
-      });
-      return { id, result: { extensionId: manifest.id, name: manifest.name } };
+      const key = manifest.id.toLowerCase();
+      const old = this._extensions.get(key);
+      const restart = old?.activated || this._activationPromises.has(key);
+      if (old) await this._unloadExtension(key);
+      const ext = this._registerManifest(manifest, extensionPath);
+      if (ext) ext.restart = restart;
+      await this._refreshExtensions();
+      return { id, result: { extensionId: manifest.id, alreadyActive: !!ext?.activated, commands: ext ? this._manifestCommands(ext) : [] } };
     } catch (e) {
       return { id, error: e.message };
     }
   }
 
-  _handleActivateExtension(id, params) {
+  async _unloadExtension(key) {
+    const ext = this._extensions.get(key);
+    if (!ext) return;
+    this._extensions.delete(key);
+    for (const dependent of this._extensions.values()) {
+      if (!dependent.activated) continue;
+      try { this._validateDependencies(dependent.manifest.id.toLowerCase()); }
+      catch { dependent.restart = true; await this._deactivate(dependent); }
+    }
+    await this._deactivate(ext);
+    const root = path.resolve(ext.extensionPath) + path.sep;
+    for (const file of Object.keys(require.cache)) {
+      if (file.startsWith(root)) delete require.cache[file];
+    }
+    this.emit('event', { type: 'manifestCommands', extensionId: ext.manifest.id, commands: [] });
+    this._onExtensionsChanged.fire();
+  }
+
+  async _handleActivateExtension(id, params) {
     try {
-      const { extensionId } = params;
-      const ext = this._extensions.get(extensionId);
-      if (ext && !ext.activated) {
-        const events = ext.manifest?.activationEvents || [];
-        const hasStar = events.includes('*') || events.length === 0;
-        const hasStartupFinished = events.includes('onStartupFinished');
-        if (!hasStar && hasStartupFinished && !this._initialEditorsReceived) {
-          if (!this._deferredStartupActivations) {
-            this._deferredStartupActivations = new Set();
-          }
-          this._deferredStartupActivations.add(extensionId);
-          return { id, result: { activated: false, deferred: true } };
-        }
-      }
-      this._activateExtension(extensionId).catch((e) => {
-        log(`activation error (${extensionId}): ${e.message}`);
-      });
+      await this._activateExtension(params.extensionId);
       return { id, result: { activated: true } };
     } catch (e) {
       return { id, error: e.message };
     }
   }
 
-  _handleDeactivateExtension(id, params) {
-    try {
-      const { extensionId } = params;
-      const ext = this._extensions.get(extensionId);
-      if (!ext) throw new Error(`extension not found: ${extensionId}`);
-      if (ext.exports && typeof ext.exports.deactivate === 'function') {
-        ext.exports.deactivate();
-      }
-      ext.activated = false;
-      return { id, result: { deactivated: true } };
-    } catch (e) {
-      return { id, error: e.message };
-    }
+  async _handleDeactivateExtension(id, params, unload = false) {
+    const key = params.extensionId.toLowerCase();
+    const ext = this._extensions.get(key);
+    if (unload) {
+      await this._unloadExtension(key);
+      await this._refreshExtensions();
+    } else if (ext) await this._deactivate(ext);
+    return { id, result: { deactivated: !!ext } };
   }
 
   async _handleExecuteCommand(id, params) {
     const { command, args } = params;
     let handler = this._commands.get(command);
     if (!handler) {
-      this._checkActivationEvents(`onCommand:${command}`);
-      await new Promise((r) => setTimeout(r, 100));
+      await this._checkActivationEvents(`onCommand:${command}`);
       handler = this._commands.get(command);
     }
     if (!handler) return { id, error: `unknown command: ${command}` };
     try {
-      const result = handler(...(args || []));
+      const result = handler(...(args || []).map(arg => {
+        if (arg?.$treeViewId && arg.$treeItemHandle) return this._treeProviders.get(arg.$treeViewId)?.element(arg.$treeItemHandle);
+        return reviveCommandUris(arg);
+      }));
       if (result && typeof result.then === 'function') {
         result
           .then((r) => this.emit('event', { id, result: r ?? null }))
@@ -482,6 +627,7 @@ class ExtensionHost extends EventEmitter {
     const { uri, languageId, version, text } = params;
     this._textDocuments.set(uri, { uri, languageId, version, text: text || '' });
     this._onDocumentEvent.fire(this._makeDocumentProxy(uri));
+    this._events.add('onLanguage');
     this._checkActivationEvents(`onLanguage:${languageId}`);
     return { id, result: true };
   }
@@ -553,10 +699,9 @@ class ExtensionHost extends EventEmitter {
 
   _handleEditorsDelta(id, params) {
     const { removedEditors, addedEditors, newActiveEditor } = params || {};
-    const wasInitialized = this._initialEditorsReceived;
-    this._initialEditorsReceived = true;
-    if (this._pendingStartupFinished) {
-      this._pendingStartupFinished = false;
+    if (!this._initialEditorsReceived) {
+      this._initialEditorsReceived = true;
+      clearTimeout(this._startupTimer);
       queueMicrotask(() => this._checkActivationEvents('onStartupFinished'));
     }
 
@@ -595,16 +740,6 @@ class ExtensionHost extends EventEmitter {
       this._activeEditorId = newActiveEditor;
       if (oldActiveId !== newActiveEditor) {
         this._onActiveEditorChangeEvent?.fire(newActiveEditor ? this._editorValues.get(newActiveEditor) : undefined);
-      }
-    }
-
-    if (!wasInitialized && this._deferredStartupActivations && this._deferredStartupActivations.size) {
-      const pending = [...this._deferredStartupActivations];
-      this._deferredStartupActivations.clear();
-      for (const extId of pending) {
-        this._activateExtension(extId).catch((e) =>
-          log(`deferred activation error (${extId}): ${e.message}`)
-        );
       }
     }
 
@@ -986,6 +1121,8 @@ class ExtensionHost extends EventEmitter {
     for (const [kind, providers] of Object.entries(this._providers)) {
       if (providers.length > 0) {
         capabilities[kind] = providers.map((p) => ({
+          handle: p.handle,
+          metadata: p.metadata,
           selector: p.selector,
           extensionId: p.extensionId,
           displayName: p.displayName,
@@ -1001,7 +1138,14 @@ class ExtensionHost extends EventEmitter {
     const customEditorProviders = this._customEditorProviders ? [...this._customEditorProviders.keys()] : [];
     return {
       id,
-      result: { commands, webviewViewProviders, customEditorProviders },
+      result: { commands, webviewViewProviders, customEditorProviders,
+        treeViews: [...this._treeProviders.values()].map(tree => tree.descriptor),
+        taskTypes: [...new Set([
+          ...this._taskProviders.keys(),
+          ...[...this._extensions.values()].flatMap(ext =>
+            (ext.manifest.contributes?.taskDefinitions || []).map(definition => definition.type)),
+        ])],
+      },
     };
   }
 
@@ -1026,9 +1170,10 @@ class ExtensionHost extends EventEmitter {
     return { id, result: true };
   }
 
-  _handleResolveWebviewView(id, params) {
+  async _handleResolveWebviewView(id, params) {
     const { viewId, webviewHandle } = params;
-    const provider = this._webviewViewProviders?.get(viewId);
+    const { provider, owner } = this._webviewViewProviders?.get(viewId) || {};
+    const extensionPath = owner?.extensionPath;
     if (!provider) return { id, error: `no provider for ${viewId}` };
 
     const messageEmitter = new (require('events').EventEmitter)();
@@ -1036,23 +1181,22 @@ class ExtensionHost extends EventEmitter {
     const visibilityEmitter = new (require('events').EventEmitter)();
     let _html = '';
     let _visible = true;
-    let _options = { enableScripts: true, enableForms: false, localResourceRoots: [] };
+    visibilityEmitter.on('change', visible => { _visible = visible; });
+    let _options = webviewOptions(this, extensionPath);
     const host = this;
-    const RESOURCE_AUTHORITY = 'vscode-resource.vscode-cdn.net';
+    const updateOptions = () => host.emit('event', { type: 'webviewOptions', webviewHandle, options: _options });
+    updateOptions();
 
     const webviewView = {
       get viewType() { return viewId; },
       _handle: webviewHandle,
-      title: params.title || '',
-      description: '',
-      badge: undefined,
       webview: {
         get options() { return _options; },
-        set options(v) { _options = { ..._options, ...v }; },
+        set options(v) { _options = webviewOptions(host, extensionPath, v); updateOptions(); },
         get html() { return _html; },
         set html(v) {
           _html = v;
-          host.emit('event', { type: 'webviewViewHtmlUpdate', webviewHandle, html: inlineWebviewResources(v) });
+          host.emit('event', { type: 'webviewViewHtmlUpdate', webviewHandle, html: v });
         },
         onDidReceiveMessage: (listener) => {
           messageEmitter.on('message', listener);
@@ -1062,58 +1206,43 @@ class ExtensionHost extends EventEmitter {
           host.emit('event', { type: 'webviewViewPostMessage', webviewHandle, message: msg });
           return Promise.resolve(true);
         },
-        asWebviewUri(localUri) {
-          if (!localUri) return localUri;
-          const u = typeof localUri === 'string' ? localUri : (localUri.toString ? localUri.toString() : String(localUri));
-          const scheme = localUri.scheme || 'file';
-          const authority = localUri.authority || '';
-          const uriPath = localUri.path || '';
-          const nativePath = localUri.fsPath || uriPathToFsPath(uriPath) || '';
-          if (scheme === 'http' || scheme === 'https') return localUri;
-          const imgMimes = { '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.ico': 'image/x-icon' };
-          const ext = path.extname(nativePath).toLowerCase();
-          if (imgMimes[ext]) {
-            try {
-              const dataUri = `data:${imgMimes[ext]};base64,${fs.readFileSync(nativePath).toString('base64')}`;
-              return { scheme: 'data', authority: '', path: dataUri.slice(5), query: '', fragment: '', fsPath: nativePath, toString() { return dataUri; }, with(change) { return { ...this, ...change }; }, toJSON() { return { $mid: 1, scheme: 'data', path: this.path }; } };
-            } catch {}
-          }
-          return {
-            scheme: 'https',
-            authority: `${scheme}+${authority}.${RESOURCE_AUTHORITY}`,
-            path: uriPath,
-            query: localUri.query || '',
-            fragment: localUri.fragment || '',
-            fsPath: nativePath,
-            toString() { return `https://${this.authority}${this.path}`; },
-            with(change) { return { ...this, ...change }; },
-            toJSON() { return { scheme: this.scheme, authority: this.authority, path: this.path }; },
-          };
-        },
-        cspSource: `https://*.${RESOURCE_AUTHORITY} 'self' http://localhost:* *`,
+        asWebviewUri,
+        cspSource: "'self' https://*.vscode-cdn.net",
       },
       get visible() { return _visible; },
       onDidChangeVisibility: (listener) => {
         visibilityEmitter.on('change', listener);
         return { dispose() { visibilityEmitter.removeListener('change', listener); } };
       },
-      onDispose: (listener) => {
+      onDidDispose: (listener) => {
         disposeEmitter.on('dispose', listener);
         return { dispose() { disposeEmitter.removeListener('dispose', listener); } };
       },
-      dispose() { disposeEmitter.emit('dispose'); },
+      dispose() { host._handleWebviewViewDispose(undefined, { webviewHandle }); },
       show(preserveFocus) {
         host.emit('event', { type: 'webviewViewShow', webviewHandle, preserveFocus });
       },
     };
 
+    for (const key of ['title', 'description', 'badge']) {
+      let current = params[key];
+      Object.defineProperty(webviewView, key, {
+        get: () => current,
+        set(value) {
+          current = value;
+          host.emit('event', { type: 'webviewViewUpdate', webviewHandle, [key]: value ?? null });
+        },
+      });
+    }
     if (!this._webviewViews) this._webviewViews = new Map();
     this._webviewViews.set(webviewHandle, { view: webviewView, messageEmitter, disposeEmitter, visibilityEmitter });
-
     try {
-      provider.resolveWebviewView(webviewView, { state: params.state }, { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) });
-    } catch (e) {
-      log(`resolveWebviewView error (${viewId}): ${e.message}`);
+      await this._activationContext.run(owner, () => provider.resolveWebviewView(
+        webviewView, { state: params.state }, { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) }
+      ));
+    } catch (error) {
+      this._handleWebviewViewDispose(id, params);
+      return { id, error: error.message };
     }
     return { id, result: { resolved: true } };
   }
@@ -1133,8 +1262,8 @@ class ExtensionHost extends EventEmitter {
   _handleWebviewViewDispose(id, params) {
     const entry = this._webviewViews?.get(params.webviewHandle);
     if (entry) {
-      entry.disposeEmitter.emit('dispose');
       this._webviewViews.delete(params.webviewHandle);
+      entry.disposeEmitter.emit('dispose');
     }
     return { id, result: true };
   }
@@ -1157,6 +1286,145 @@ class ExtensionHost extends EventEmitter {
       this._webviewPanels.delete(params.panelId);
     }
     return { id, result: true };
+  }
+
+  // Each registration has its own handle so the caller can preserve selector,
+  // legend, and hierarchy item identity instead of merging unrelated results.
+  async _invokeLanguageProvider(id, params) {
+    const { kind, handle, request, uri, position, context, action } = params;
+    const entry = this._providers[kind]?.find(p => p.handle === handle);
+    if (!entry) return { id, result: null };
+    const doc = uri && this._makeDocumentProxy(uri, params.languageId, params.version);
+    if (doc && !this._matchSelector(entry.selector, doc)) return { id, result: null };
+    const pos = position && new VscPosition(position.line, position.character);
+    const provider = entry.provider;
+    const source = new _vscodeShim.CancellationTokenSource();
+    const token = source.token;
+    this._providerRequests.set(request, source);
+    try {
+      let result;
+      switch (kind) {
+        case 'inlineCompletion': {
+          const info = context.selectedCompletionInfo;
+          const items = await provider.provideInlineCompletionItems(doc, pos, {
+            triggerKind: context.triggerKind,
+            selectedCompletionInfo: info && { text: info.text, range: reviveRange(info.range) },
+          }, token);
+          result = Array.isArray(items) ? items : items?.items;
+          break;
+        }
+        case 'linkedEditing': {
+          const edit = await provider.provideLinkedEditingRanges(doc, pos, token);
+          result = edit && { ranges: edit.ranges, pattern: edit.wordPattern?.source, flags: edit.wordPattern?.flags };
+          break;
+        }
+        case 'rangeSemanticTokens':
+        case 'semanticTokens': {
+          const tokens = kind === 'semanticTokens'
+            ? await provider.provideDocumentSemanticTokens(doc, token)
+            : await provider.provideDocumentRangeSemanticTokens(doc, reviveRange(params.range), token);
+          result = tokens && { data: Array.from(tokens.data), resultId: tokens.resultId };
+          break;
+        }
+        case 'evaluatableExpression':
+          result = await provider.provideEvaluatableExpression(doc, pos, token);
+          break;
+        case 'inlineValues':
+          result = await provider.provideInlineValues(doc, reviveRange(params.range), {
+            frameId: context.frameId, stoppedLocation: reviveRange(context.stoppedLocation),
+          }, token);
+          break;
+        case 'onTypeFormatting':
+          result = await provider.provideOnTypeFormattingEdits(doc, pos, params.ch, params.options, token);
+          break;
+        case 'callHierarchy':
+        case 'typeHierarchy':
+          result = await this._provideHierarchy(entry, params, doc, pos, token);
+          break;
+        case 'documentDrop':
+        case 'documentPaste': {
+          const transfer = reviveTransfer(params.transfer);
+          const ranges = params.ranges?.map(reviveRange);
+          if (action === 'prepare') {
+            const original = new Map(transfer);
+            await provider.prepareDocumentPaste(doc, ranges, transfer, token);
+            result = await Promise.all([...transfer].filter(([mime, item]) => item !== original.get(mime))
+              .map(async ([mime, item]) => [mime, await item.asString()]));
+            break;
+          }
+          const paste = kind === 'documentPaste';
+          const edits = paste
+            ? await provider.provideDocumentPasteEdits(doc, ranges, transfer, {
+              triggerKind: context.triggerKind,
+              only: context.only == null ? undefined : new _vscodeShim.DocumentDropOrPasteEditKind(context.only),
+            }, token)
+            : await provider.provideDocumentDropEdits(doc, pos, transfer, token);
+          const resolve = paste ? provider.resolveDocumentPasteEdit : provider.resolveDocumentDropEdit;
+          result = await Promise.all(asArray(edits).map(async edit => {
+            const item = (await resolve?.call(provider, edit, token)) || edit;
+            return {
+              title: item.title, kind: item.kind?.value, insertText: item.insertText,
+              yieldTo: item.yieldTo?.map(k => k.value),
+              edits: item.additionalEdit?._edits?.filter(e => e.range).map(e => ({
+                uri: e.uri.toString(), range: e.range, text: e.newText,
+              })),
+            };
+          }));
+          break;
+        }
+        default:
+          throw new Error('Unsupported language provider: ' + kind);
+      }
+      return { id, result: token.isCancellationRequested ? null : result ?? null };
+    } catch (error) {
+      return { id, error: error.message || String(error) };
+    } finally {
+      this._providerRequests.delete(request);
+      source.dispose();
+    }
+  }
+
+  async _provideHierarchy(entry, params, doc, pos, token) {
+    const { provider } = entry;
+    const { kind, action, sessionId, itemId } = params;
+    const sessions = entry.sessions ??= new Map();
+    if (action === 'release') {
+      sessions.delete(sessionId);
+      return;
+    }
+    let items = sessions.get(sessionId);
+    if (action === 'prepare') {
+      const roots = kind === 'callHierarchy'
+        ? await provider.prepareCallHierarchy(doc, pos, token)
+        : await provider.prepareTypeHierarchy(doc, pos, token);
+      if (!asArray(roots).length || token.isCancellationRequested) return [];
+      items = [];
+      sessions.set(sessionId, items);
+      if (sessions.size > 20) sessions.delete(sessions.keys().next().value);
+      return asArray(roots).map(store);
+    }
+    const item = items?.[itemId];
+    if (!item) return [];
+    switch (action) {
+      case 'incoming':
+        return asArray(await provider.provideCallHierarchyIncomingCalls(item, token))
+          .map(call => ({ from: store(call.from), fromRanges: call.fromRanges }));
+      case 'outgoing':
+        return asArray(await provider.provideCallHierarchyOutgoingCalls(item, token))
+          .map(call => ({ to: store(call.to), fromRanges: call.fromRanges }));
+      case 'super':
+        return asArray(await provider.provideTypeHierarchySupertypes(item, token)).map(store);
+      case 'sub':
+        return asArray(await provider.provideTypeHierarchySubtypes(item, token)).map(store);
+    }
+
+    function store(value) {
+      return {
+        name: value.name, detail: value.detail, kind: value.kind, tags: value.tags,
+        uri: value.uri.toString(), range: value.range, selectionRange: value.selectionRange,
+        _sessionId: sessionId, _itemId: String(items.push(value) - 1),
+      };
+    }
   }
 
   _invokeProviders(kind, id, params) {
@@ -1411,17 +1679,7 @@ class ExtensionHost extends EventEmitter {
   }
 
   _matchSelector(selector, doc) {
-    if (!selector) return true;
-    const sel =
-      typeof selector === 'string' ? [{ language: selector }] : Array.isArray(selector) ? selector : [selector];
-    const docScheme = doc.uri?.scheme || 'file';
-    return sel.some((s) => {
-      if (typeof s === 'string') return s === doc.languageId || s === '*';
-      if (s.notebookType) return false;
-      const langMatch = !s.language || s.language === doc.languageId || s.language === '*';
-      const schemeMatch = !s.scheme || s.scheme === docScheme || s.scheme === '*';
-      return langMatch && schemeMatch;
-    });
+    return !selector || scoreSelector(selector, doc) > 0;
   }
 
   _makeDocumentProxy(uri, fallbackLanguageId, fallbackVersion) {
@@ -1487,122 +1745,206 @@ class ExtensionHost extends EventEmitter {
       isUntitled: false,
       isClosed: false,
       eol: 1,
-      save: () => Promise.resolve(true),
+      save: async () => !!await globalThis.__sidex_vscode_shim__.workspace.save(parsedUri),
     };
   }
 
-  _checkActivationEvents(event) {
-    for (const [extId, ext] of this._extensions) {
-      if (ext.activated) continue;
-      const events = ext.manifest.activationEvents || [];
-      if (events.includes(event) || events.includes('*') || events.includes('onStartupFinished')) {
-        this._activateExtension(extId).catch((e) => log(`activation error (${extId}): ${e.message}`));
-      }
-    }
-  }
-
   _readManifest(extensionPath) {
-    const pkgPath = path.join(extensionPath, 'package.json');
-    if (!fs.existsSync(pkgPath)) throw new Error(`no package.json at ${extensionPath}`);
-    const raw = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+    const raw = JSON.parse(fs.readFileSync(path.join(extensionPath, 'package.json'), 'utf-8'));
     const publisher = raw.publisher || 'unknown';
     const name = raw.name || path.basename(extensionPath);
+    const contributes = raw.contributes || {};
+    const events = new Set(Array.isArray(raw.activationEvents) ? raw.activationEvents : []);
+    const commands = new Set();
+    for (const { command } of contributes.commands || []) {
+      if (command) events.add('onCommand:' + command);
+    }
+    for (const notebook of contributes.notebooks || []) {
+      if (notebook.type) events.add('onNotebook:' + notebook.type);
+    }
+    for (const [property, key, event] of [
+      ['authentication', 'id', 'onAuthenticationRequest'],
+      ['languageModelTools', 'name', 'onLanguageModelTool'],
+      ['languageModelChatProviders', 'vendor', 'onLanguageModelChatProvider'],
+      ['mcpServerDefinitionProviders', 'id', 'onMcpServerDefinitionProvider'],
+      ['taskDefinitions', 'type', 'onTaskType'],
+    ]) {
+      for (const item of contributes[property] || []) {
+        if (item[key]) events.add(event + ':' + item[key]);
+      }
+    }
+    for (const language of contributes.languages || []) {
+      if (language.id) events.add('onLanguage:' + language.id);
+    }
+    for (const views of Object.values(contributes.views || {})) {
+      for (const view of views) if (view.id) events.add('onView:' + view.id);
+    }
+    for (const event of events) {
+      if (typeof event === 'string' && event.startsWith('onCommand:')) commands.add(event.slice('onCommand:'.length));
+    }
     return {
-      id: `${publisher}.${name}`,
+      id: publisher + '.' + name,
       name: raw.displayName || name,
       version: raw.version || '0.0.0',
-      main: raw.main || raw.browser,
-      activationEvents: raw.activationEvents || [],
-      contributes: raw.contributes || {},
+      main: raw.main,
+      browser: raw.browser,
+      activationEvents: [...events].filter(event => typeof event === 'string'),
+      commands: [...commands],
+      contributes,
       extensionDependencies: raw.extensionDependencies || [],
       packageJSON: raw,
     };
   }
 
-  async _activateExtension(extensionId) {
-    const ext = this._extensions.get(extensionId);
-    if (!ext) return null;
-    if (ext.activated) return ext.exports;
-    if (this._activationPromises.has(extensionId)) return this._activationPromises.get(extensionId);
-    if (this._failedExtensions.has(extensionId)) return null;
-    if (!ext.manifest.main) {
-      ext.activated = true;
-      return;
-    }
-
-    const mainPath = path.resolve(ext.extensionPath, ext.manifest.main);
-    if (!fs.existsSync(mainPath) && !fs.existsSync(mainPath + '.js')) {
-      log(`main not found: ${mainPath}`);
-      ext.activated = true;
-      return;
-    }
-
-    const context = this._createExtensionContext(extensionId, ext);
-    const activationPromise = (async () => {
-      try {
-        const mod = await this._loadExtensionModule(mainPath);
-        ext.module = mod;
-        ext.context = context;
-        if (typeof mod.activate === 'function') {
-          this._currentActivatingExtension = { id: extensionId, displayName: ext.manifest?.displayName || ext.manifest?.name || extensionId };
-          try {
-            const result = await Promise.resolve(mod.activate(context));
-            ext.exports = result || mod;
-          } finally {
-            this._currentActivatingExtension = null;
-          }
-        } else {
-          ext.exports = mod;
+  _registerManifest(manifest, extensionPath) {
+    if (manifest.browser && !manifest.main) return; // handled by the web worker
+    const ext = { manifest, extensionPath, activated: false, registrations: new Set() };
+    this._extensions.set(manifest.id.toLowerCase(), ext);
+    const config = manifest.contributes.configuration || [];
+    for (const section of Array.isArray(config) ? config : [config]) {
+      for (const [key, schema] of Object.entries(section.properties || {})) {
+        if (schema && 'default' in schema && !this._configuration.has(key)) {
+          this._configuration.set(key, schema.default);
         }
-        ext.activated = true;
-        this._failedExtensions.delete(extensionId);
-        log(`activated ${extensionId}`);
-        this.emit('event', { type: 'extensionActivated', extensionId });
-        return ext.exports;
-      } catch (e) {
-        this._failedExtensions.add(extensionId);
-        log(`activate error (${extensionId}): ${e.stack || e.message}`);
-        throw e;
-      } finally {
-        this._activationPromises.delete(extensionId);
       }
-    })();
-    this._activationPromises.set(extensionId, activationPromise);
-    return activationPromise;
+    }
+    return ext;
   }
 
-  async _loadExtensionModule(mainPath) {
-    try {
-      return require(mainPath);
-    } catch (e) {
-      if (e && e.code === 'ERR_REQUIRE_ESM') {
-        const withExt = fs.existsSync(mainPath) ? mainPath : `${mainPath}.js`;
-        const mod = await import(pathToFileURL(withExt).href);
-        return mod && mod.default && typeof mod.activate === 'undefined' ? mod.default : mod;
+  _canRun(ext) {
+    if (!this._initialized || this._disabled.has(ext.manifest.id.toLowerCase())) return false;
+    if (!ext.manifest.main || this._isTrusted) return true;
+    const support = ext.manifest.packageJSON.capabilities?.untrustedWorkspaces?.supported;
+    return support === true || support === 'limited';
+  }
+
+  _checkActivationEvents(event) {
+    this._events.add(event);
+    const matches = [];
+    for (const ext of this._extensions.values()) {
+      if (ext.activated || !this._canRun(ext) || !ext.manifest.main) continue;
+      const events = ext.manifest.activationEvents;
+      if (events.includes(event) || (event.startsWith('onLanguage:') && events.includes('onLanguage'))) {
+        matches.push(this._activateExtension(ext.manifest.id).catch(error => log('activation error: ' + error.message)));
       }
-      throw e;
     }
+    return Promise.all(matches);
+  }
+
+  _validateDependencies(key, ancestors = new Set(), visited = new Set()) {
+    if (visited.has(key)) return;
+    if (ancestors.has(key)) throw new Error('Circular extension dependency: ' + [...ancestors, key].join(' -> '));
+    const ext = this._extensions.get(key);
+    if (!ext) throw new Error('Missing extension dependency: ' + key);
+    if (!this._canRun(ext)) throw new Error('Extension unavailable in this workspace: ' + key);
+    ancestors.add(key);
+    for (const dep of ext.manifest.extensionDependencies) {
+      this._validateDependencies(dep.toLowerCase(), ancestors, visited);
+    }
+    ancestors.delete(key);
+    visited.add(key);
+  }
+
+  async _activateExtension(extensionId) {
+    const key = extensionId.toLowerCase();
+    const ext = this._extensions.get(key);
+    // Preflight before waiting on in-flight promises. Two independently
+    // triggered members of a cycle must never wait on each other.
+    this._validateDependencies(key);
+    if (ext.activated) return ext.exports;
+    if (this._activationPromises.has(key)) return this._activationPromises.get(key);
+    const activation = (async () => {
+      for (const dep of ext.manifest.extensionDependencies) await this._activateExtension(dep);
+      if (!ext.manifest.main) {
+        ext.activated = true;
+        return;
+      }
+      if (!this._canRun(ext)) throw new Error('Extension disabled: ' + extensionId);
+      const info = { id: ext.manifest.id, extensionPath: ext.extensionPath, displayName: ext.manifest.name, registrations: ext.registrations };
+      await this._activationContext.run(info, async () => {
+        ext.context = this._createExtensionContext(info.id, ext);
+        ext.module = await this._loadExtensionModule(ext);
+        ext.exports = typeof ext.module.activate === 'function' ? await ext.module.activate(ext.context) : ext.module;
+      });
+      ext.activated = true;
+      this.emit('event', { type: 'extensionActivated', extensionId: ext.manifest.id });
+      return ext.exports;
+    })();
+    this._activationPromises.set(key, activation);
+    try {
+      return await activation;
+    } catch (error) {
+      this._disposeExtension(ext);
+      this.emit('event', { type: 'extensionActivationFailed', extensionId: ext.manifest.id, error: error.message });
+      throw error;
+    } finally {
+      this._activationPromises.delete(key);
+    }
+  }
+
+  _disposeExtension(ext) {
+    for (const item of new Set([...(ext.context?.subscriptions || []), ...ext.registrations])) {
+      try { item.dispose(); } catch (error) { log('dispose error: ' + error.message); }
+    }
+    ext.registrations.clear();
+    ext.context = ext.module = ext.exports = undefined;
+    ext.activated = false;
+  }
+
+  async _deactivate(ext) {
+    const key = ext.manifest.id.toLowerCase();
+    if (this._activationPromises.has(key)) await this._activationPromises.get(key).catch(() => {});
+    if (!ext.activated) return;
+    ext.activated = false;
+    try {
+      await ext.module?.deactivate?.();
+    } catch (error) {
+      log('deactivate error (' + key + '): ' + error.message);
+    } finally {
+      this._disposeExtension(ext);
+      this.emit('event', { type: 'extensionDeactivated', extensionId: ext.manifest.id });
+    }
+  }
+
+  _getExtension(id) {
+    const ext = this._extensions.get(id.toLowerCase());
+    if (!ext || !this._canRun(ext)) return;
+    return {
+      id: ext.manifest.id,
+      extensionPath: ext.extensionPath,
+      extensionUri: VscUri.file(ext.extensionPath),
+      get exports() { return ext.exports; },
+      get isActive() { return ext.activated; },
+      packageJSON: ext.manifest.packageJSON,
+      extensionKind: 2,
+      activate: () => this._activateExtension(id),
+    };
+  }
+
+  async _loadExtensionModule(ext) {
+    const entry = require.resolve(path.resolve(ext.extensionPath, ext.manifest.main));
+    const esm = entry.endsWith('.mjs') || (entry.endsWith('.js') && ext.manifest.packageJSON.type === 'module');
+    if (!esm) {
+      try {
+        return require(entry);
+      } catch (error) {
+        if (!['ERR_REQUIRE_ESM', 'ERR_REQUIRE_ASYNC_MODULE'].includes(error.code)) throw error;
+      }
+    }
+    // The ESM cache is keyed by URL and independent of require.cache.
+    const url = pathToFileURL(entry);
+    ext.moduleGeneration ??= crypto.randomUUID();
+    url.searchParams.set('sidex', ext.moduleGeneration);
+    const mod = await import(url.href);
+    return mod.default && typeof mod.activate === 'undefined' ? mod.default : mod;
   }
 
   _createExtensionContext(extensionId, ext) {
     const extensionPath = ext.extensionPath;
     const subscriptions = [];
-    const storagePath = path.join(extensionPath, '.storage');
-    const globalStoragePath = path.join(extensionPath, '.global-storage');
-    try {
-      fs.mkdirSync(storagePath, { recursive: true });
-    } catch {}
-    try {
-      fs.mkdirSync(globalStoragePath, { recursive: true });
-    } catch {}
-
-    const secrets = new Map();
-    const workspaceState = createMemento();
-    const globalState = createMemento();
-    globalState.update('PYTHON_GLOBAL_STORAGE_KEYS', []);
-    globalState.update('PYTHON_EXTENSION_GLOBAL_STORAGE_KEYS', []);
-    workspaceState.update('PYTHON_WORKSPACE_STORAGE_KEYS', []);
-    workspaceState.update('PYTHON_EXTENSION_WORKSPACE_STORAGE_KEYS', []);
+    const { createStorage } = require('./storage.cjs');
+    const { storagePath, globalStoragePath, workspaceState, globalState, secrets } =
+      createStorage(extensionId, this._workspaceId, this._workspaceFolders);
     return {
       extensionPath,
       extensionUri: VscUri.file(extensionPath),
@@ -1612,23 +1954,12 @@ class ExtensionHost extends EventEmitter {
       storageUri: VscUri.file(storagePath),
       globalStorageUri: VscUri.file(globalStoragePath),
       logUri: VscUri.file(storagePath),
-      extensionMode: 3, // Production
+      extensionMode: 1, // Installed extensions run in production mode.
       subscriptions,
       asAbsolutePath: (rel) => path.join(extensionPath, rel),
       workspaceState,
       globalState,
-      secrets: {
-        get: (key) => Promise.resolve(secrets.get(key)),
-        store: (key, value) => {
-          secrets.set(key, value);
-          return Promise.resolve();
-        },
-        delete: (key) => {
-          secrets.delete(key);
-          return Promise.resolve();
-        },
-        onDidChange: noopEvent,
-      },
+      secrets,
       environmentVariableCollection: {
         persistent: true,
         description: '',
@@ -1655,22 +1986,13 @@ class ExtensionHost extends EventEmitter {
           };
         },
       },
-      extension: {
-        id: extensionId,
-        extensionUri: VscUri.file(extensionPath),
-        extensionPath,
-        isActive: true,
-        packageJSON: ext.manifest.packageJSON || ext.manifest,
-        extensionKind: 1,
-        exports: undefined,
-      },
+      extension: this._getExtension(extensionId),
       languageModelAccessInformation: { onDidChange: noopEvent, canSendRequest: () => undefined },
     };
   }
 
   _registerBuiltinCommands() {
     this._commands.set('sidex.extHost.ping', () => 'pong');
-    this._commands.set('setContext', () => undefined);
     this._commands.set('sidex.extHost.listLoaded', () => {
       const list = [];
       for (const [id, ext] of this._extensions) list.push({ id, activated: ext.activated });
@@ -1686,23 +2008,6 @@ function log(msg) {
 
 const noopDisposable = { dispose() {} };
 const noopEvent = (_listener) => noopDisposable;
-
-function createMemento() {
-  const store = new Map();
-  return {
-    keys: () => [...store.keys()],
-    get: (key, defaultValue) => {
-      if (!store.has(key)) return defaultValue;
-      const v = store.get(key);
-      return v === undefined || v === null ? defaultValue : v;
-    },
-    update: (key, value) => {
-      store.set(key, value);
-      return Promise.resolve();
-    },
-    setKeysForSync: () => {},
-  };
-}
 
 function serializeCompletionItem(item) {
   return {
@@ -1837,6 +2142,16 @@ class VscSelection extends VscRange {
   }
 }
 
+// MarshalledId.Uri, shared with vs/base/common/marshalling.ts. Only convert
+// marked URIs so extension-defined data objects retain their original shape.
+const URI_MARSHALLED_ID = 1;
+function reviveCommandUris(value, depth = 0) {
+  if (!value || typeof value !== 'object' || depth > 200) return value;
+  if (value.$mid === URI_MARSHALLED_ID) return VscUri.from(value);
+  for (const key of Object.keys(value)) value[key] = reviveCommandUris(value[key], depth + 1);
+  return value;
+}
+
 class VscUri {
   constructor(scheme, authority, p, query, fragment) {
     this.scheme = scheme || 'file';
@@ -1887,6 +2202,7 @@ class VscUri {
   }
   toJSON() {
     return {
+      $mid: URI_MARSHALLED_ID,
       scheme: this.scheme,
       authority: this.authority,
       path: this.path,
@@ -2243,6 +2559,35 @@ function createVscodeShim() {
       this.selectionRange = selectionRange;
     }
   }
+  class CallHierarchyIncomingCall {
+    constructor(from, fromRanges) {
+      this.from = from;
+      this.fromRanges = fromRanges;
+    }
+  }
+  class CallHierarchyOutgoingCall {
+    constructor(to, fromRanges) {
+      this.to = to;
+      this.fromRanges = fromRanges;
+    }
+  }
+  class DocumentDropOrPasteEditKind {
+    static Empty = new DocumentDropOrPasteEditKind('');
+    static Text = new DocumentDropOrPasteEditKind('text');
+    static TextUpdateImports = new DocumentDropOrPasteEditKind('text.updateImports');
+    constructor(value) { this.value = value; }
+    append(...parts) { return new DocumentDropOrPasteEditKind([this.value, ...parts].filter(Boolean).join('.')); }
+    contains(other) { return !this.value || other.value === this.value || other.value.startsWith(this.value + '.'); }
+    intersects(other) { return this.contains(other) || other.contains(this); }
+  }
+  class DocumentDropEdit {
+    constructor(insertText, title, kind) {
+      this.insertText = insertText;
+      this.title = title;
+      this.kind = kind;
+    }
+  }
+  class DocumentPasteEdit extends DocumentDropEdit {}
   class TypeHierarchyItem {
     constructor(kind, name, detail, uri, range, selectionRange) {
       this.kind = kind;
@@ -2433,6 +2778,8 @@ function createVscodeShim() {
     }
   }
 
+  host._onExtensionsChanged = new VscEventEmitter();
+  host._onDidGrantWorkspaceTrust = new VscEventEmitter();
   host._onDocumentEvent = new VscEventEmitter();
   host._onDocumentChangeEvent = new VscEventEmitter();
   host._onDocumentCloseEvent = new VscEventEmitter();
@@ -2508,21 +2855,45 @@ function createVscodeShim() {
     }
   }
 
-  function registerProvider(kind, selector, provider) {
+  function registerProvider(kind, selector, provider, metadata) {
     const activating = host._currentActivatingExtension;
     const entry = {
+      handle: ++host._providerHandle,
+      metadata,
       selector,
       provider,
       extensionId: activating?.id,
       displayName: activating?.displayName || activating?.id,
     };
     host._providers[kind].push(entry);
-    return {
+    host.emit('event', { type: 'languageProvidersChanged' });
+    const registration = {
       dispose() {
+        activating?.registrations.delete(registration);
         const i = host._providers[kind].indexOf(entry);
-        if (i >= 0) host._providers[kind].splice(i, 1);
+        if (i < 0) return;
+        host._providers[kind].splice(i, 1);
+        host.emit('event', { type: 'languageProvidersChanged' });
       },
     };
+    activating?.registrations.add(registration);
+    return registration;
+  }
+
+  function workbenchRequest(type, args, timeout = 30000) {
+    return new Promise((resolve, reject) => {
+      const requestId = ++host._reqId;
+      const timer = setTimeout(() => {
+        host._pendingRequests.delete(requestId);
+        reject(new Error(type + ' timed out'));
+      }, timeout);
+      host._pendingRequests.set(requestId, response => {
+        clearTimeout(timer);
+        if (response?.error) reject(new Error(response.error));
+        else resolve(response?.result);
+      });
+      host.emit('event', { type, requestId, ...args });
+    });
   }
 
   const languagesBase = {
@@ -2532,7 +2903,7 @@ function createVscodeShim() {
       return col;
     },
     registerCompletionItemProvider(selector, provider, ...triggerChars) {
-      return registerProvider('completion', selector, provider);
+      return registerProvider('completion', selector, provider, { triggerCharacters: triggerChars });
     },
     registerHoverProvider(selector, provider) {
       return registerProvider('hover', selector, provider);
@@ -2571,10 +2942,11 @@ function createVscodeShim() {
       return registerProvider('rangeFormatting', selector, provider);
     },
     registerOnTypeFormattingEditProvider(selector, provider, firstChar, ...moreChars) {
-      return registerProvider('onTypeFormatting', selector, provider);
+      return registerProvider('onTypeFormatting', selector, provider, { triggerCharacters: [firstChar, ...moreChars] });
     },
     registerSignatureHelpProvider(selector, provider, ...triggerCharsOrMeta) {
-      return registerProvider('signatureHelp', selector, provider);
+      const metadata = typeof triggerCharsOrMeta[0] === 'object' ? triggerCharsOrMeta[0] : { triggerCharacters: triggerCharsOrMeta };
+      return registerProvider('signatureHelp', selector, provider, metadata);
     },
     registerDocumentHighlightProvider(selector, provider) {
       return registerProvider('documentHighlight', selector, provider);
@@ -2598,37 +2970,41 @@ function createVscodeShim() {
       return registerProvider('selectionRange', selector, provider);
     },
     registerLinkedEditingRangeProvider(selector, provider) {
-      return noopDisposable;
+      return registerProvider('linkedEditing', selector, provider);
     },
     registerDocumentSemanticTokensProvider(selector, provider, legend) {
-      return registerProvider('semanticTokens', selector, provider);
+      return registerProvider('semanticTokens', selector, provider, { legend });
     },
     registerDocumentRangeSemanticTokensProvider(selector, provider, legend) {
-      return noopDisposable;
+      return registerProvider('rangeSemanticTokens', selector, provider, { legend });
     },
     registerInlayHintsProvider(selector, provider) {
       return registerProvider('inlayHint', selector, provider);
     },
     registerCallHierarchyProvider(selector, provider) {
-      return noopDisposable;
+      return registerProvider('callHierarchy', selector, provider);
     },
     registerTypeHierarchyProvider(selector, provider) {
-      return noopDisposable;
+      return registerProvider('typeHierarchy', selector, provider);
     },
     registerInlineCompletionItemProvider(selector, provider) {
-      return noopDisposable;
+      return registerProvider('inlineCompletion', selector, provider);
     },
     registerEvaluatableExpressionProvider(selector, provider) {
-      return noopDisposable;
+      return registerProvider('evaluatableExpression', selector, provider);
     },
     registerInlineValuesProvider(selector, provider) {
-      return noopDisposable;
+      return registerProvider('inlineValues', selector, provider);
     },
-    registerDocumentDropEditProvider(selector, provider) {
-      return noopDisposable;
+    registerDocumentDropEditProvider(selector, provider, metadata) {
+      return registerProvider('documentDrop', selector, provider, metadata);
     },
     registerDocumentPasteEditProvider(selector, provider, metadata) {
-      return noopDisposable;
+      return registerProvider('documentPaste', selector, provider, {
+        ...metadata,
+        canPrepare: !!provider.prepareDocumentPaste,
+        canPaste: !!provider.provideDocumentPasteEdits,
+      });
     },
     setLanguageConfiguration(language, config) {
       host._languageConfigurations.set(language, config);
@@ -2666,7 +3042,13 @@ function createVscodeShim() {
       };
     },
     getLanguages() {
-      return Promise.resolve([]);
+      return workbenchRequest('getLanguages');
+    },
+    async setTextDocumentLanguage(document, languageId) {
+      const uri = document.uri.toString();
+      await workbenchRequest('setTextDocumentLanguage', { uri, languageId });
+      // The workbench sends documentClosed/documentOpened before acknowledging a change.
+      return host._makeDocumentProxy(uri, languageId, document.version);
     },
     getDiagnostics(uri) {
       if (uri) return host._diagnostics.get(uri?.toString()) || [];
@@ -2677,24 +3059,7 @@ function createVscodeShim() {
     onDidChangeDiagnostics: (listener, thisArg, disposables) =>
       host._onDiagnosticsChangeEvent.event(listener, thisArg, disposables),
     match(selector, document) {
-      if (!selector || !document) return 0;
-      const sels =
-        typeof selector === 'string' ? [{ language: selector }] : Array.isArray(selector) ? selector : [selector];
-      let best = 0;
-      const docScheme = document.uri?.scheme || 'file';
-      for (const s of sels) {
-        const sl = typeof s === 'string' ? { language: s } : s;
-        if (sl.notebookType) continue;
-        let score = 0;
-        if (sl.language && (sl.language === document.languageId || sl.language === '*')) score += 10;
-        if (sl.scheme) {
-          if (sl.scheme === docScheme || sl.scheme === '*') score += 10;
-          else continue;
-        }
-        if (sl.pattern) score += 5;
-        if (score > best) best = score;
-      }
-      return best;
+      return scoreSelector(selector, document);
     },
     createLanguageStatusItem() {
       return { id: '', severity: 0, name: '', text: '', detail: '', dispose() {} };
@@ -2715,51 +3080,93 @@ function createVscodeShim() {
     },
   });
 
+  function reviveCommandResult(command, result) {
+    if (!Array.isArray(result)) return reviveCommandUris(result);
+    function item(ctor, data) {
+      const value = new ctor(data.kind, data.name, data.detail, typeof data.uri === 'string' ? VscUri.parse(data.uri) : VscUri.from(data.uri),
+        reviveRange(data.range), reviveRange(data.selectionRange));
+      return Object.assign(value, { tags: data.tags, _itemId: data._itemId, _sessionId: data._sessionId });
+    }
+    switch (command) {
+      case 'vscode.prepareCallHierarchy':
+        return result.map(value => item(CallHierarchyItem, value));
+      case 'vscode.prepareTypeHierarchy':
+      case 'vscode.provideSupertypes':
+      case 'vscode.provideSubtypes':
+        return result.map(value => item(TypeHierarchyItem, value));
+      case 'vscode.provideIncomingCalls':
+        return result.map(call => new CallHierarchyIncomingCall(item(CallHierarchyItem, call.from), call.fromRanges.map(reviveRange)));
+      case 'vscode.provideOutgoingCalls':
+        return result.map(call => new CallHierarchyOutgoingCall(item(CallHierarchyItem, call.to), call.fromRanges.map(reviveRange)));
+      default:
+        return reviveCommandUris(result);
+    }
+  }
+
   const commands = {
     registerCommand(id, handler, thisArg) {
-      host._commands.set(id, thisArg ? handler.bind(thisArg) : handler);
+      if (!id?.trim() || typeof handler !== 'function') throw new Error('Invalid command: ' + id);
+      if (host._commands.has(id)) throw new Error('Command already registered: ' + id);
+      const owner = host._currentActivatingExtension;
+      const fn = (...args) => host._activationContext.run(owner, () => handler.apply(thisArg, args));
+      host._commands.set(id, fn);
       host.emit('event', { type: 'commandRegistered', commandId: id });
-      return {
+      const registration = {
         dispose() {
+          owner?.registrations.delete(registration);
+          if (host._commands.get(id) !== fn) return;
           host._commands.delete(id);
+          host.emit('event', { type: 'commandUnregistered', commandId: id });
         },
       };
+      owner?.registrations.add(registration);
+      return registration;
     },
-    registerTextEditorCommand(id, handler) {
-      host._commands.set(id, handler);
-      return {
-        dispose() {
-          host._commands.delete(id);
-        },
-      };
+    registerTextEditorCommand(id, handler, thisArg) {
+      return commands.registerCommand(id, (...args) => {
+        const editor = host._editorValues.get(host._activeEditorId);
+        if (editor) return editor.edit(edit => handler.call(thisArg, editor, edit, ...args));
+      });
     },
     async executeCommand(id, ...args) {
       let fn = host._commands.get(id);
       if (!fn) {
-        host._checkActivationEvents(`onCommand:${id}`);
-        await new Promise((r) => setTimeout(r, 100));
+        await host._checkActivationEvents(`onCommand:${id}`);
         fn = host._commands.get(id);
       }
       if (fn) return fn(...args);
       return new Promise((resolve, reject) => {
         const reqId = ++host._reqId;
-        host.emit('event', { type: 'executeWorkbenchCommand', reqId, command: id, args });
-        const timeout = setTimeout(() => reject(new Error(`command timed out: ${id}`)), 10000);
+        const timeout = setTimeout(() => {
+          host.removeListener('inbound', handler);
+          reject(new Error(`command timed out: ${id}`));
+        }, 30000);
         const handler = (event) => {
           if (event && event.type === 'workbenchCommandResult' && event.reqId === reqId) {
             clearTimeout(timeout);
             host.removeListener('inbound', handler);
             if (event.error) reject(new Error(event.error));
-            else resolve(event.result);
+            else {
+              try { resolve(reviveCommandResult(id, event.result)); }
+              catch (error) { reject(error); }
+            }
           }
         };
         host.on('inbound', handler);
+        host.emit('event', { type: 'executeWorkbenchCommand', reqId, command: id, args });
       });
     },
     getCommands(filterInternal) {
       return Promise.resolve([...host._commands.keys()]);
     },
   };
+
+  async function saveDocument(uri, saveAs) {
+    const notebook = workspace.notebookDocuments.find(doc => doc.uri.toString() === uri.toString());
+    if (notebook) return notebook._saveAs(saveAs);
+    const saved = await workbenchRequest('saveDocument', { uri, saveAs }, 120000);
+    return saved ? VscUri.from(saved) : undefined;
+  }
 
   const workspace = {
     get workspaceFolders() {
@@ -2776,9 +3183,6 @@ function createVscodeShim() {
     },
     get textDocuments() {
       return [...host._textDocuments.values()].map((d) => host._makeDocumentProxy(d.uri));
-    },
-    get notebookDocuments() {
-      return [];
     },
     getWorkspaceFolder(uri) {
       const uriStr = typeof uri === 'string' ? uri : uri.fsPath || uri.path || uri.toString();
@@ -2888,10 +3292,6 @@ function createVscodeShim() {
       host._onDocumentCloseEvent.event(listener, thisArg, disposables),
     onDidChangeTextDocument: (listener, thisArg, disposables) =>
       host._onDocumentChangeEvent.event(listener, thisArg, disposables),
-    onDidOpenNotebookDocument: noopEvent,
-    onDidCloseNotebookDocument: noopEvent,
-    onDidChangeNotebookDocument: noopEvent,
-    onDidSaveNotebookDocument: noopEvent,
     onDidSaveTextDocument: (listener, thisArg, disposables) =>
       host._onDocumentSaveEvent.event(listener, thisArg, disposables),
     onWillSaveTextDocument: noopEvent,
@@ -3043,7 +3443,23 @@ function createVscodeShim() {
       }
       return Promise.resolve(true);
     },
-    saveAll: () => Promise.resolve(true),
+    save: uri => saveDocument(uri, false),
+    saveAs: uri => saveDocument(uri, true),
+    saveAll: (includeUntitled = false) => workbenchRequest('saveAllDocuments', { includeUntitled }, 120000),
+    async decode(content, options) {
+      const enc = options?.encoding || workspace.getConfiguration('files').get('encoding', 'utf8');
+      const bom = content[0] === 0xff && content[1] === 0xfe ? 'utf-16le' :
+        content[0] === 0xfe && content[1] === 0xff ? 'utf-16be' :
+        content[0] === 0xef && content[1] === 0xbb && content[2] === 0xbf ? 'utf8' : undefined;
+      const encoding = options?.encoding ?? bom ?? enc;
+      if (/^utf-?8(bom)?$/i.test(encoding)) return new TextDecoder().decode(content);
+      return workbenchRequest('transcode', { encoding, bytes: Array.from(content) });
+    },
+    async encode(text, options) {
+      const encoding = options?.encoding || workspace.getConfiguration('files').get('encoding', 'utf8');
+      if (/^utf-?8(bom)?$/i.test(encoding)) return new TextEncoder().encode(/bom$/i.test(encoding) ? '\uFEFF' + text : text);
+      return Uint8Array.from(await workbenchRequest('transcode', { encoding, text }));
+    },
     updateWorkspaceFolders: () => false,
     registerTextDocumentContentProvider: (scheme, provider) => {
       if (!host._textContentProviders) host._textContentProviders = new Map();
@@ -3058,11 +3474,23 @@ function createVscodeShim() {
       host._fsProviders.set(scheme, provider);
       return { dispose() { host._fsProviders?.delete(scheme); } };
     },
-    isTrusted: true,
-    onDidGrantWorkspaceTrust: noopEvent,
+    get isTrusted() { return host._isTrusted === true; },
+    get onDidGrantWorkspaceTrust() { return host._onDidGrantWorkspaceTrust.event; },
     registerRemoteAuthorityResolver: (authorityPrefix, resolver) => noopDisposable,
     registerTunnelProvider: (tunnelProvider, features) => noopDisposable,
   };
+
+  function prompt(type, payload, timeout) {
+    return new Promise(resolve => {
+      const id = ++host._reqId;
+      const timer = setTimeout(() => {
+        host._pendingRequests.delete(id);
+        resolve(undefined);
+      }, timeout);
+      host._pendingRequests.set(id, value => { clearTimeout(timer); resolve(value); });
+      host.emit('event', { type, id, ...payload });
+    });
+  }
 
   const window = {
     showInformationMessage(msg, ...rest) {
@@ -3255,58 +3683,24 @@ function createVscodeShim() {
       };
       return item;
     },
-    showQuickPick(items, options) {
-      return new Promise((resolve) => {
-        const reqId = ++host._reqId;
-        host._pendingRequests.set(reqId, resolve);
-        const labels = Array.isArray(items) ? items.map((i) => (typeof i === 'string' ? i : i.label)) : [];
-        host.emit('event', { type: 'showQuickPick', id: reqId, items: labels, options: options || {} });
-        setTimeout(() => {
-          if (host._pendingRequests.has(reqId)) {
-            host._pendingRequests.delete(reqId);
-            resolve(undefined);
-          }
-        }, 60000);
-      });
+    async showQuickPick(items, options = {}) {
+      items = await items;
+      const labels = items.map(item => typeof item === 'string' ? item : item.label);
+      const selection = await prompt('showQuickPick', { items: labels, options }, 60000);
+      if (selection === undefined) return undefined;
+      const item = label => items[labels.indexOf(label)];
+      return Array.isArray(selection) ? selection.map(item) : item(selection);
     },
-    showInputBox(options) {
-      return new Promise((resolve) => {
-        const reqId = ++host._reqId;
-        host._pendingRequests.set(reqId, resolve);
-        host.emit('event', { type: 'showInputBox', id: reqId, options: options || {} });
-        setTimeout(() => {
-          if (host._pendingRequests.has(reqId)) {
-            host._pendingRequests.delete(reqId);
-            resolve(undefined);
-          }
-        }, 60000);
-      });
+    showInputBox(options = {}) {
+      return prompt('showInputBox', { options }, 60000);
     },
-    showOpenDialog: (options) => {
-      return new Promise((resolve) => {
-        const reqId = ++host._reqId;
-        host._pendingRequests.set(reqId, resolve);
-        host.emit('event', { type: 'showOpenDialog', id: reqId, options: options || {} });
-        setTimeout(() => {
-          if (host._pendingRequests.has(reqId)) {
-            host._pendingRequests.delete(reqId);
-            resolve(undefined);
-          }
-        }, 120000);
-      });
+    async showOpenDialog(options = {}) {
+      const uris = await workbenchRequest('showOpenDialog', { options }, 120000);
+      return uris?.map(uri => VscUri.from(uri));
     },
-    showSaveDialog: (options) => {
-      return new Promise((resolve) => {
-        const reqId = ++host._reqId;
-        host._pendingRequests.set(reqId, resolve);
-        host.emit('event', { type: 'showSaveDialog', id: reqId, options: options || {} });
-        setTimeout(() => {
-          if (host._pendingRequests.has(reqId)) {
-            host._pendingRequests.delete(reqId);
-            resolve(undefined);
-          }
-        }, 120000);
-      });
+    async showSaveDialog(options = {}) {
+      const uri = await workbenchRequest('showSaveDialog', { options }, 120000);
+      return uri ? VscUri.from(uri) : undefined;
     },
     get activeTextEditor() {
       return host._activeEditorId ? host._editorValues.get(host._activeEditorId) : undefined;
@@ -3326,8 +3720,6 @@ function createVscodeShim() {
       host._onVisibleRangesChangeEvent.event(listener, thisArg, disposables),
     onDidChangeTextEditorViewColumn: noopEvent,
     onDidChangeWindowState: noopEvent,
-    onDidChangeVisibleNotebookEditors: noopEvent,
-    onDidChangeActiveNotebookEditor: noopEvent,
     onDidWriteTerminalData: noopEvent,
     createTextEditorDecorationType(options) {
       const key = `deco-${++host._nextDecorationTypeId}`;
@@ -3439,58 +3831,8 @@ function createVscodeShim() {
     onDidCloseTerminal: noopEvent,
     onDidChangeActiveTerminal: noopEvent,
     onDidChangeTerminalState: noopEvent,
-    registerTreeDataProvider: (viewId, provider) => {
-      host.emit('event', { type: 'registerTreeDataProvider', viewId });
-      if (!host._treeProviders) host._treeProviders = new Map();
-      host._treeProviders.set(viewId, provider);
-      return { dispose() { host._treeProviders?.delete(viewId); } };
-    },
-    createTreeView: (viewId, options) => {
-      const provider = options.treeDataProvider;
-      if (!host._treeProviders) host._treeProviders = new Map();
-      host._treeProviders.set(viewId, provider);
-      const selectionEmitter = new VscEventEmitter();
-      const visibilityEmitter = new VscEventEmitter();
-      const expandEmitter = new VscEventEmitter();
-      const collapseEmitter = new VscEventEmitter();
-      const checkboxEmitter = new VscEventEmitter();
-      let _visible = true;
-      let _selection = [];
-      let _message = '';
-      let _title = viewId;
-      let _description = '';
-      let _badge = undefined;
-      host.emit('event', { type: 'createTreeView', viewId, canSelectMany: options.canSelectMany });
-      return {
-        onDidExpandElement: expandEmitter.event,
-        onDidCollapseElement: collapseEmitter.event,
-        get selection() { return _selection; },
-        onDidChangeSelection: selectionEmitter.event,
-        get visible() { return _visible; },
-        onDidChangeVisibility: visibilityEmitter.event,
-        onDidChangeCheckboxState: checkboxEmitter.event,
-        get message() { return _message; },
-        set message(v) { _message = v; host.emit('event', { type: 'treeViewUpdate', viewId, message: v }); },
-        get title() { return _title; },
-        set title(v) { _title = v; host.emit('event', { type: 'treeViewUpdate', viewId, title: v }); },
-        get description() { return _description; },
-        set description(v) { _description = v; host.emit('event', { type: 'treeViewUpdate', viewId, description: v }); },
-        get badge() { return _badge; },
-        set badge(v) { _badge = v; },
-        reveal(element, opts) {
-          host.emit('event', { type: 'treeViewReveal', viewId, options: opts });
-          return Promise.resolve();
-        },
-        dispose() {
-          host._treeProviders?.delete(viewId);
-          selectionEmitter.dispose();
-          visibilityEmitter.dispose();
-          expandEmitter.dispose();
-          collapseEmitter.dispose();
-          checkboxEmitter.dispose();
-        },
-      };
-    },
+    registerTreeDataProvider: (viewId, treeDataProvider) => window.createTreeView(viewId, { treeDataProvider }),
+    createTreeView: (viewId, options) => require('./trees.cjs').createTreeView(host, VscEventEmitter, workbenchRequest, viewId, options),
     registerWebviewPanelSerializer: (viewType, serializer) => {
       if (!host._webviewSerializers) host._webviewSerializers = new Map();
       host._webviewSerializers.set(viewType, serializer);
@@ -3498,9 +3840,22 @@ function createVscodeShim() {
     },
     registerWebviewViewProvider: (viewId, provider) => {
       if (!host._webviewViewProviders) host._webviewViewProviders = new Map();
-      host._webviewViewProviders.set(viewId, provider);
+      if (host._webviewViewProviders.has(viewId)) throw new Error('Duplicate webview provider: ' + viewId);
+      const owner = host._currentActivatingExtension;
+      const entry = { provider, owner };
+      host._webviewViewProviders.set(viewId, entry);
       host.emit('event', { type: 'registerWebviewViewProvider', viewId });
-      return { dispose() { host._webviewViewProviders?.delete(viewId); } };
+      const registration = { dispose() {
+        owner?.registrations?.delete(registration);
+        if (host._webviewViewProviders.get(viewId) !== entry) return;
+        host._webviewViewProviders.delete(viewId);
+        for (const [webviewHandle, item] of host._webviewViews || []) {
+          if (item.view.viewType === viewId) host._handleWebviewViewDispose(undefined, { webviewHandle });
+        }
+        host.emit('event', { type: 'unregisterWebviewViewProvider', viewId });
+      } };
+      owner?.registrations?.add(registration);
+      return registration;
     },
     registerCustomEditorProvider: (viewType, provider) => {
       if (!host._customEditorProviders) host._customEditorProviders = new Map();
@@ -3691,6 +4046,9 @@ function createVscodeShim() {
       let _active = true;
       let _visible = true;
       const column = typeof showOptions === 'number' ? showOptions : showOptions?.viewColumn || 1;
+      const owner = host._currentActivatingExtension;
+      const extensionPath = owner?.extensionPath;
+      options = webviewOptions(host, extensionPath, options);
       host.emit('event', { type: 'createWebviewPanel', panelId, viewType, title, column, options });
       const panel = {
         viewType,
@@ -3714,42 +4072,19 @@ function createVscodeShim() {
         },
         webview: {
           get options() { return options || {}; },
-          set options(v) { options = { ...options, ...v }; },
+          set options(v) {
+            options = webviewOptions(host, extensionPath, v);
+            host.emit('event', { type: 'webviewOptions', panelId, options });
+          },
           get html() { return _html; },
-          set html(v) { _html = v; host.emit('event', { type: 'webviewHtmlUpdate', panelId, html: inlineWebviewResources(v) }); },
+          set html(v) { _html = v; host.emit('event', { type: 'webviewHtmlUpdate', panelId, html: v }); },
           onDidReceiveMessage: messageEmitter.event,
           postMessage(msg) {
             host.emit('event', { type: 'webviewPostMessage', panelId, message: msg });
             return Promise.resolve(true);
           },
-          asWebviewUri(localUri) {
-            if (!localUri) return localUri;
-            const scheme = localUri.scheme || 'file';
-            const uriPath = localUri.path || '';
-            const nativePath = localUri.fsPath || uriPathToFsPath(uriPath) || '';
-            if (scheme === 'http' || scheme === 'https') return localUri;
-            const imgMimes = { '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.ico': 'image/x-icon' };
-            const ext = path.extname(nativePath).toLowerCase();
-            if (imgMimes[ext]) {
-              try {
-                const dataUri = `data:${imgMimes[ext]};base64,${fs.readFileSync(nativePath).toString('base64')}`;
-                return { scheme: 'data', authority: '', path: dataUri.slice(5), query: '', fragment: '', fsPath: nativePath, toString() { return dataUri; }, with(change) { return { ...this, ...change }; }, toJSON() { return { $mid: 1, scheme: 'data', path: this.path }; } };
-              } catch {}
-            }
-            const RESOURCE_AUTHORITY = 'vscode-resource.vscode-cdn.net';
-            return {
-              scheme: 'https',
-              authority: `${scheme}+${localUri.authority || ''}.${RESOURCE_AUTHORITY}`,
-              path: uriPath,
-              query: localUri.query || '',
-              fragment: localUri.fragment || '',
-              fsPath: nativePath,
-              toString() { return `https://${this.authority}${this.path}`; },
-              with(change) { return { ...this, ...change }; },
-              toJSON() { return { scheme: this.scheme, authority: this.authority, path: this.path }; },
-            };
-          },
-          cspSource: "https://*.vscode-resource.vscode-cdn.net 'self' http://localhost:* *",
+          asWebviewUri,
+          cspSource: "'self' https://*.vscode-cdn.net",
         },
         get options() { return options || {}; },
         get viewColumn() { return column; },
@@ -3761,6 +4096,7 @@ function createVscodeShim() {
           host.emit('event', { type: 'webviewPanelReveal', panelId, viewColumn, preserveFocus });
         },
         dispose() {
+          if (!host._webviewPanels.has(panelId)) return;
           host.emit('event', { type: 'webviewPanelDispose', panelId });
           disposeEmitter.fire();
           disposeEmitter.dispose();
@@ -3774,7 +4110,11 @@ function createVscodeShim() {
       };
       if (!host._webviewPanels) host._webviewPanels = new Map();
       host._webviewPanels.set(panelId, panel);
-      disposeEmitter.event(() => { host._webviewPanels?.delete(panelId); });
+      owner?.registrations?.add(panel);
+      disposeEmitter.event(() => {
+        owner?.registrations?.delete(panel);
+        host._webviewPanels.delete(panelId);
+      });
       return panel;
     },
     get state() {
@@ -3793,39 +4133,42 @@ function createVscodeShim() {
         close: () => Promise.resolve(),
       };
     },
-    setStatusBarMessage: () => noopDisposable,
+    setStatusBarMessage(text, hide) {
+      const item = window.createStatusBarItem(1, -1000);
+      const stack = host._statusStack ??= [];
+      stack.at(-1)?.hide();
+      stack.push(item);
+      item.text = text;
+      item.show();
+      let timer;
+      const dispose = () => {
+        const index = stack.indexOf(item);
+        if (index < 0) return;
+        clearTimeout(timer);
+        stack.splice(index, 1);
+        item.dispose();
+        if (index === stack.length) stack.at(-1)?.show();
+      };
+      if (typeof hide === 'number') timer = setTimeout(dispose, hide);
+      else hide?.then(dispose, dispose);
+      return { dispose };
+    },
+    async showWorkspaceFolderPick(options, token) {
+      const folders = workspace.workspaceFolders;
+      if (!folders.length || token?.isCancellationRequested) return undefined;
+      const labels = folders.map(f => f.name + ' — ' + f.uri.fsPath);
+      const picked = await window.showQuickPick(labels, options);
+      return token?.isCancellationRequested ? undefined : folders[labels.indexOf(picked)];
+    },
+    withScmProgress: task => window.withProgress({ location: 1 }, task),
   };
 
   const extensions = {
-    getExtension(id) {
-      const ext = host._extensions.get(id);
-      if (!ext) return undefined;
-      return {
-        id,
-        extensionPath: ext.extensionPath,
-        extensionUri: VscUri.file(ext.extensionPath),
-        exports: ext.exports,
-        isActive: ext.activated,
-        packageJSON: ext.manifest.packageJSON || ext.manifest,
-        extensionKind: ExtensionKind.Workspace,
-        activate: () => Promise.resolve(ext.exports),
-      };
-    },
+    getExtension: id => host._getExtension(id),
     get all() {
-      const arr = [];
-      for (const [id, ext] of host._extensions)
-        arr.push({
-          id,
-          extensionPath: ext.extensionPath,
-          extensionUri: VscUri.file(ext.extensionPath),
-          exports: ext.exports,
-          isActive: ext.activated,
-          packageJSON: ext.manifest.packageJSON || ext.manifest,
-          extensionKind: ExtensionKind.Workspace,
-        });
-      return arr;
+      return [...host._extensions.keys()].map(id => host._getExtension(id)).filter(Boolean);
     },
-    onDidChange: noopEvent,
+    onDidChange: host._onExtensionsChanged.event,
   };
 
   const env = (() => {
@@ -3915,60 +4258,27 @@ function createVscodeShim() {
     };
   })();
 
-  const tasks = (() => {
-    const _taskProviders = new Map();
-    const _executions = [];
-    const startEmitter = new VscEventEmitter();
-    const endEmitter = new VscEventEmitter();
-    const processStartEmitter = new VscEventEmitter();
-    const processEndEmitter = new VscEventEmitter();
-    return {
-      registerTaskProvider: (type, provider) => {
-        _taskProviders.set(type, provider);
-        host.emit('event', { type: 'registerTaskProvider', taskType: type });
-        return { dispose() { _taskProviders.delete(type); } };
-      },
-      fetchTasks: (filter) => {
-        const promises = [];
-        for (const [type, provider] of _taskProviders) {
-          if (!filter || !filter.type || filter.type === type) {
-            try {
-              const result = provider.provideTasks(
-                { isCancellationRequested: false, onCancellationRequested: noopEvent }
-              );
-              if (result && typeof result.then === 'function') {
-                promises.push(result.then((t) => t || []));
-              } else {
-                promises.push(Promise.resolve(result || []));
-              }
-            } catch {
-              promises.push(Promise.resolve([]));
-            }
-          }
-        }
-        return Promise.all(promises).then((arrays) => arrays.flat());
-      },
-      executeTask: (task) => {
-        const execId = `sidex-taskexec-${++host._reqId}`;
-        host.emit('event', {
-          type: 'executeTask',
-          id: execId,
-          name: task.name,
-          source: task.source,
-          definition: task.definition,
-        });
-        const execution = { task, terminate() { host.emit('event', { type: 'terminateTask', id: execId }); } };
-        _executions.push(execution);
-        startEmitter.fire({ execution });
-        return Promise.resolve(execution);
-      },
-      get taskExecutions() { return [..._executions]; },
-      onDidStartTask: startEmitter.event,
-      onDidEndTask: endEmitter.event,
-      onDidStartTaskProcess: processStartEmitter.event,
-      onDidEndTaskProcess: processEndEmitter.event,
-    };
-  })();
+  const tasks = require('./tasks.cjs').createTasks(host, VscEventEmitter, workbenchRequest);
+  host._getProvidedTasks = async ({ taskType, definition, name }) => {
+    if (!host._isTrusted) return [];
+    await host._checkActivationEvents('onTaskType:' + taskType);
+    if (!definition) return tasks.fetchTasks({ type: taskType });
+    const provider = host._taskProviders.get(taskType);
+    const task = new api.Task(definition, workspace.workspaceFolders[0] || api.TaskScope.Workspace, name, taskType);
+    const resolved = await provider?.resolveTask?.(task, { isCancellationRequested: false, onCancellationRequested: noopEvent });
+    return resolved ? [resolved] : [];
+  };
+  host._runProvidedTask = async ({ taskType }) => {
+    if (!host._isTrusted) throw new Error('Tasks require a trusted workspace');
+    await host._checkActivationEvents('onTaskType:' + taskType);
+    const available = await tasks.fetchTasks({ type: taskType });
+    const labels = available.map(t => t.name);
+    if (!labels.length) return false;
+    const name = await window.showQuickPick(labels, { placeHolder: 'Select task to run' });
+    if (name === undefined) return false;
+    await tasks.executeTask(available[labels.indexOf(name)]);
+    return true;
+  };
 
   const debug = (() => {
     const _configProviders = new Map();
@@ -4187,47 +4497,6 @@ function createVscodeShim() {
     },
   };
 
-  const authentication = (() => {
-    const _providers = new Map();
-    const _sessions = new Map();
-    const sessionsEmitter = new VscEventEmitter();
-    return {
-      getSession: (providerId, scopes, options) => {
-        const key = `${providerId}:${(scopes || []).join(',')}`;
-        const existing = _sessions.get(key);
-        if (existing) return Promise.resolve(existing);
-        const provider = _providers.get(providerId);
-        if (provider) {
-          return provider.getSessions(scopes).then((sessions) => {
-            if (sessions && sessions.length > 0) {
-              _sessions.set(key, sessions[0]);
-              return sessions[0];
-            }
-            if (options && options.createIfNone) {
-              return provider.createSession(scopes).then((session) => {
-                _sessions.set(key, session);
-                return session;
-              });
-            }
-            return undefined;
-          }).catch(() => undefined);
-        }
-        return Promise.resolve(undefined);
-      },
-      registerAuthenticationProvider: (id, label, provider, options) => {
-        _providers.set(id, provider);
-        host.emit('event', { type: 'registerAuthenticationProvider', id, label });
-        if (provider.onDidChangeSessions) {
-          provider.onDidChangeSessions((e) => {
-            sessionsEmitter.fire({ provider: { id, label }, ...e });
-          });
-        }
-        return { dispose() { _providers.delete(id); } };
-      },
-      onDidChangeSessions: sessionsEmitter.event,
-    };
-  })();
-
   const tests = {
     createTestController: (id, label) => {
       const items = new Map();
@@ -4313,6 +4582,11 @@ function createVscodeShim() {
     FoldingRangeKind,
     SelectionRange,
     CallHierarchyItem,
+    CallHierarchyIncomingCall,
+    CallHierarchyOutgoingCall,
+    DocumentDropOrPasteEditKind,
+    DocumentDropEdit,
+    DocumentPasteEdit,
     TypeHierarchyItem,
     DocumentLink,
     Color,
@@ -4403,16 +4677,21 @@ function createVscodeShim() {
     },
     ShellExecution: class {
       constructor(commandLine, args, options) {
-        this.commandLine = commandLine;
-        this.args = args;
-        this.options = options;
+        if (Array.isArray(args)) {
+          this.command = commandLine;
+          this.args = args;
+          this.options = options;
+        } else {
+          this.commandLine = commandLine;
+          this.options = args ?? options;
+        }
       }
     },
     ProcessExecution: class {
       constructor(process, args, options) {
         this.process = process;
-        this.args = args;
-        this.options = options;
+        this.args = Array.isArray(args) ? args : [];
+        this.options = Array.isArray(args) ? options : args ?? options;
       }
     },
     CustomExecution: class {
@@ -4422,6 +4701,9 @@ function createVscodeShim() {
     },
     Task: class {
       constructor(definition, scope, name, source, execution, problemMatchers) {
+        if (typeof scope === 'string') {
+          [scope, name, source, execution, problemMatchers] = [undefined, scope, name, source, execution];
+        }
         this.definition = definition;
         this.scope = scope;
         this.name = name;
@@ -4893,7 +5175,6 @@ function createVscodeShim() {
     notebooks,
     scm,
     comments,
-    authentication,
     tests,
     version: '1.110.0',
     l10n: {
@@ -4932,19 +5213,30 @@ function createVscodeShim() {
       registerChatOutputRenderer: (mimeType, renderer) => noopDisposable,
       registerChatSessionItemProvider: (id, provider) => noopDisposable,
     },
-    lm: {
-      selectChatModels: (selector) => Promise.resolve([]),
-      registerChatModelProvider: () => noopDisposable,
-      get languageModels() { return []; },
-      onDidChangeChatModels: noopEvent,
-      registerTool: (name, tool) => {
-        host.emit('event', { type: 'registerLanguageModelTool', name });
-        return noopDisposable;
-      },
-      get tools() { return []; },
+    LanguageModelChatToolMode: { Auto: 1, Required: 2 },
+    LanguageModelToolResult: class {
+      constructor(content) { this.content = content; }
+    },
+    LanguageModelDataPart: class {
+      constructor(data, mimeType) { this.data = data; this.mimeType = mimeType; }
+      static image(data, mime) { return new this(data, mime); }
+      static json(value, mime = 'application/json') { return this.text(JSON.stringify(value), mime); }
+      static text(value, mime = 'text/plain') { return new this(new TextEncoder().encode(value), mime); }
+    },
+    McpStdioServerDefinition: class {
+      constructor(label, command, args = [], env = {}, version) {
+        Object.assign(this, { label, command, args, env, version });
+      }
+    },
+    McpHttpServerDefinition: class {
+      constructor(label, uri, headers = {}, version) {
+        Object.assign(this, { label, uri, headers, version });
+      }
     },
   };
 
+  Object.assign(api, require('./models.cjs').createExtensionServices(host, api, workbenchRequest));
+  require('./notebooks.cjs').installNotebookApi(api, host, matchesDocumentGlob);
   const unknownApiCache = new Map();
   function createUnknownApi(name) {
     if (unknownApiCache.has(name)) return unknownApiCache.get(name);
@@ -5062,108 +5354,41 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
   }
 
   if (initData && initData.extensions) {
-    const skipPrefixes = [
-      'anysphere.cursor',
-      'cursor.',
-      'GitHub.copilot',
-      'sswg.swift-lang',
-      'vscode.github-authentication',
-      'vscode.microsoft-authentication',
-    ];
     for (const ext of initData.extensions) {
       const extPath = uriPathToFsPath(ext.extensionLocation?.path || ext.location?.path);
       if (!extPath) continue;
       try {
         const manifest = host._readManifest(extPath);
-        if (skipPrefixes.some(p => manifest.id.startsWith(p))) continue;
-        const configs = manifest.contributes?.configuration;
-        if (configs) {
-          const sections = Array.isArray(configs) ? configs : [configs];
-          for (const section of sections) {
-            const props = section.properties;
-            if (!props) continue;
-            for (const [key, schema] of Object.entries(props)) {
-              if (schema && 'default' in schema && !host._configuration.has(key)) {
-                host._configuration.set(key, schema.default);
-              }
-            }
-          }
-        }
-        host._extensions.set(manifest.id, {
-          manifest,
-          extensionPath: extPath,
-          module: null,
-          context: null,
-          exports: null,
-          activated: false,
-        });
-        const activationEvents = manifest.activationEvents || [];
-        if (
-          activationEvents.includes('*') ||
-          activationEvents.length === 0
-        ) {
-          host._activateExtension(manifest.id).catch((e) => {
-            log(`auto-activate failed ${manifest.id}: ${e.message}`);
-          });
-        }
+        host._registerManifest(manifest, extPath);
       } catch (e) {
         log(`load extension failed ${extPath}: ${e.message}`);
       }
     }
   }
 
-  setTimeout(() => {
-    if (!host._initialEditorsReceived) {
-      host._pendingStartupFinished = true;
-      setTimeout(() => {
-        if (host._pendingStartupFinished) {
-          host._pendingStartupFinished = false;
-          host._checkActivationEvents('onStartupFinished');
-        }
-      }, 2000);
-      return;
-    }
-    host._checkActivationEvents('onStartupFinished');
-    for (const [extId, ext] of host._extensions) {
-      if (ext.activated) continue;
-      const events = ext.manifest.activationEvents || [];
-      for (const ev of events) {
-        if (!ev.startsWith('workspaceContains:')) continue;
-        const pattern = ev.substring('workspaceContains:'.length);
-        for (const folder of host._workspaceFolders) {
-          try {
-            const entries = fs.readdirSync(folder);
-            const match = entries.some((e) => {
-              if (pattern.includes('*')) {
-                const re = new RegExp('^' + pattern.replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
-                return re.test(e);
-              }
-              return e === pattern;
-            });
-            if (match) {
-              host._activateExtension(extId).catch((e) => log(`workspaceContains activate error (${extId}): ${e.message}`));
-              break;
-            }
-          } catch {}
-        }
-      }
-    }
-  }, 500);
+  const stopHost = () => {
+    setTimeout(() => process.exit(1), 5000).unref();
+    host.shutdown().finally(() => process.exit(0));
+  };
+  process.once('disconnect', stopHost);
+  process.once('SIGTERM', stopHost);
 
   host.on('event', (event) => {
-    if (process.send) {
+    if (process.connected) {
       process.send({ type: 'sidex:host-event', event });
     }
   });
 
   process.on('message', (msg) => {
-    if (!msg || typeof msg !== 'object') return;
+    if (!msg || typeof msg !== 'object' || msg.type === 'sidex:storage-key-result') return;
     host.emit('inbound', msg);
     const reply = host.handleMessage(msg);
     if (reply && typeof reply.then === 'function') {
       reply.then((r) => {
         if (r && process.send) process.send({ type: 'sidex:host-reply', reply: r });
-      }).catch(() => {});
+      }).catch(error => {
+        if (process.connected) process.send({ type: 'sidex:host-reply', reply: { id: msg.id, error: error.message } });
+      });
     } else if (reply && process.send) {
       process.send({ type: 'sidex:host-reply', reply });
     }

@@ -1,0 +1,21 @@
+{
+  "publisher": "check",
+  "name": "browser",
+  "displayName": "Browser Test",
+  "version": "1.0.0",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "browser": "./index.js",
+  "activationEvents": [
+    "*"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "check.browser.info",
+        "title": "Browser Test"
+      }
+    ]
+  }
+}
