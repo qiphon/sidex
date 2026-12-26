@@ -205,6 +205,7 @@ fn build_ws_options(options: Option<&WorkspaceSearchOptions>) -> CrateSearchOpti
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn search_workspace(
     root: String,
     query: String,
@@ -230,6 +231,7 @@ pub fn search_workspace(
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn search_workspace_grouped(
     root: String,
     query: String,
@@ -278,6 +280,7 @@ pub fn search_workspace_grouped(
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn search_workspace_replace_preview(
     root: String,
     query: String,
@@ -310,6 +313,7 @@ pub fn search_workspace_replace_preview(
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn search_workspace_replace_apply(
     root: String,
     query: String,

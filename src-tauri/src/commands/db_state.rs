@@ -39,6 +39,7 @@ pub struct RecentWorkspaceEntry {
 
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn db_get_recent_files(
     state: State<'_, Arc<SidexDbState>>,
     limit: u32,
@@ -58,6 +59,7 @@ pub fn db_get_recent_files(
 
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn db_get_recent_workspaces(
     state: State<'_, Arc<SidexDbState>>,
     limit: u32,
@@ -77,6 +79,7 @@ pub fn db_get_recent_workspaces(
 
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn db_save_workspace_state(
     state: State<'_, Arc<SidexDbState>>,
     workspace: String,
@@ -90,6 +93,7 @@ pub fn db_save_workspace_state(
 
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn db_get_workspace_state(
     state: State<'_, Arc<SidexDbState>>,
     workspace: String,

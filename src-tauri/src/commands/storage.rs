@@ -155,6 +155,7 @@ pub fn storage_set(
 
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn storage_list(
     state: State<'_, Arc<StorageDb>>,
     prefix: String,

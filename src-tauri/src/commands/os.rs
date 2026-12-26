@@ -66,6 +66,7 @@ pub fn get_all_env() -> std::collections::HashMap<String, String> {
 }
 
 #[tauri::command]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn get_shell() -> String {
     env::var("SHELL").unwrap_or_else(|_| {
         if cfg!(target_os = "windows") {

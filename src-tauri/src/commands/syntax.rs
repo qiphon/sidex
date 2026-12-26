@@ -229,6 +229,7 @@ pub struct TextMateToken {
 
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn textmate_tokenize_lines(
     grammar_json: String,
     source: String,

@@ -716,6 +716,7 @@ pub fn index_build(
 /// Search the index
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn index_search(
     state: State<'_, Arc<IndexStore>>,
     query: String,
@@ -740,6 +741,7 @@ pub fn index_search(
 /// Update index for changed files
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn index_update(
     state: State<'_, Arc<IndexStore>>,
     changes: Vec<FileChange>,

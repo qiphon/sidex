@@ -81,7 +81,10 @@ impl ExtensionPlatformSupervisor {
         let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
         if let Some(ref mut session) = guard.session {
             if session.child.try_wait().ok().flatten().is_none() {
-                return Ok(format!("ws://127.0.0.1:{}/{}", session.port, session.access_token));
+                return Ok(format!(
+                    "ws://127.0.0.1:{}/{}",
+                    session.port, session.access_token
+                ));
             }
             guard.total_crashes += 1;
             guard.session = None;
@@ -266,7 +269,7 @@ fn spawn_host_process(
     )
     .map_err(|e| format!("failed to encode search paths: {e}"))?;
 
-    let init_data_file = std::env::temp_dir().join(format!("sidex-init-{}.json", &session_id));
+    let init_data_file = std::env::temp_dir().join(format!("sidex-init-{session_id}.json"));
     std::fs::write(&init_data_file, &init_data_json)
         .map_err(|e| format!("failed to write init data file: {e}"))?;
 
@@ -351,12 +354,15 @@ fn spawn_host_process(
 
     // A private pipe keeps key material out of WebSocket messages, logs and argv.
     // Only consult the platform credential store when an extension uses secrets.
-    let secrets = app.try_state::<Arc<crate::commands::secrets::SecretsStore>>()
+    let secrets = app
+        .try_state::<Arc<crate::commands::secrets::SecretsStore>>()
         .map(|state| Arc::clone(state.inner()));
     let mut input = child.stdin.take().ok_or("missing extension host stdin")?;
     thread::spawn(move || {
         for line in reader.lines().map_while(Result::ok) {
-            let Some(candidate) = line.strip_prefix("storage-key:") else { continue };
+            let Some(candidate) = line.strip_prefix("storage-key:") else {
+                continue;
+            };
             if candidate.len() != 64 || !candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
                 continue;
             }

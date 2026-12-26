@@ -94,6 +94,42 @@ struct OrchRun {
     cancelled: bool,
 }
 
+impl OrchRun {
+    fn prepare_task(
+        &mut self,
+        task_id: &str,
+        cancel_tx: mpsc::Sender<()>,
+    ) -> Result<(OrchTask, String), String> {
+        let task = self
+            .plan
+            .tasks
+            .iter_mut()
+            .find(|task| task.id == task_id)
+            .ok_or("Task not found")?;
+        if task.status != "pending" && task.status != "queued" {
+            return Err(format!(
+                "Task {task_id} is in state {}, cannot spawn",
+                task.status
+            ));
+        }
+        let model = match task.task_type.as_str() {
+            "planner" | "subplanner" => &self.config.planner_model,
+            "verifier" => &self.config.verifier_model,
+            _ => &self.config.worker_model,
+        };
+
+        // Publish the cancellation handle under the same lock as the state transition.
+        task.status = "running".into();
+        task.attempts += 1;
+        task.branch = Some(format!("orch/{}/{}", self.plan.id, task.name));
+        self.running.push(RunningTask {
+            task_id: task.id.clone(),
+            cancel_tx,
+        });
+        Ok((task.clone(), model.clone()))
+    }
+}
+
 pub struct OrchestrationStore {
     runs: Mutex<HashMap<String, Arc<Mutex<OrchRun>>>>,
 }
@@ -110,7 +146,9 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as u64
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 fn build_system_prompt(task: &OrchTask) -> String {
@@ -244,57 +282,12 @@ pub async fn orch_spawn_task(
     let run_arc = runs.get(&plan_id).ok_or("Plan not found")?.clone();
     drop(runs);
 
-    let (task, model, _cwd) = {
-        let mut run = run_arc.lock().map_err(|e| e.to_string())?;
-
-        let task_idx = run
-            .plan
-            .tasks
-            .iter()
-            .position(|t| t.id == task_id)
-            .ok_or("Task not found")?;
-
-        {
-            let task = &run.plan.tasks[task_idx];
-            if task.status != "pending" && task.status != "queued" {
-                return Err(format!(
-                    "Task {} is in state {}, cannot spawn",
-                    task_id, task.status
-                ));
-            }
-        }
-
-        run.plan.tasks[task_idx].status = "running".into();
-        run.plan.tasks[task_idx].attempts += 1;
-        run.plan.tasks[task_idx].branch = Some(format!(
-            "orch/{}/{}",
-            plan_id, run.plan.tasks[task_idx].name
-        ));
-
-        let task_type = run.plan.tasks[task_idx].task_type.clone();
-        let model = match task_type.as_str() {
-            "planner" | "subplanner" => run.config.planner_model.clone(),
-            "verifier" => run.config.verifier_model.clone(),
-            _ => run.config.worker_model.clone(),
-        };
-
-        let task = run.plan.tasks[task_idx].clone();
-        let base = run.plan.base_branch.clone();
-        (task, model, base)
-    };
-
-    let system_prompt = build_system_prompt(&task);
-    let run_id = format!("run-{}-{}", task_id, now_ms());
-
-    let (cancel_tx, mut cancel_rx) = mpsc::channel::<()>(1);
-
-    {
-        let mut run = run_arc.lock().map_err(|e| e.to_string())?;
-        run.running.push(RunningTask {
-            task_id: task_id.clone(),
-            cancel_tx,
-        });
-    }
+    let (cancel_tx, mut cancel_rx) = mpsc::channel(1);
+    let (task, model) = run_arc
+        .lock()
+        .map_err(|e| e.to_string())?
+        .prepare_task(&task_id, cancel_tx)?;
+    let run_id = format!("run-{task_id}-{}", now_ms());
 
     let _ = app.emit(
         "orch-event",
@@ -310,47 +303,26 @@ pub async fn orch_spawn_task(
         },
     );
 
-    // Spawn the agent session in background
-    let app_clone = app.clone();
-    let plan_id_clone = plan_id.clone();
-    let task_id_clone = task_id.clone();
-    let run_arc_clone = run_arc.clone();
-
     tokio::spawn(async move {
-        let result = run_agent_session(
-            &server_url,
-            &system_prompt,
-            &task.scoped_goal,
-            &model,
-            &app_clone,
-            &plan_id_clone,
-            &task_id_clone,
-            &mut cancel_rx,
-        )
-        .await;
+        let result =
+            run_agent_session(&server_url, &task, &model, &app, &plan_id, &mut cancel_rx).await;
 
-        let mut run = match run_arc_clone.lock() {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-
-        run.running.retain(|r| r.task_id != task_id_clone);
-
-        let task = match run.plan.tasks.iter_mut().find(|t| t.id == task_id_clone) {
-            Some(t) => t,
-            None => return,
+        let Ok(mut run) = run_arc.lock() else { return };
+        run.running.retain(|r| r.task_id != task_id);
+        let Some(task) = run.plan.tasks.iter_mut().find(|t| t.id == task_id) else {
+            return;
         };
 
         match result {
             Ok(handoff) => {
                 task.status = "completed".into();
-                run.handoffs.insert(task_id_clone.clone(), handoff.clone());
-                let _ = app_clone.emit(
+                run.handoffs.insert(task_id.clone(), handoff.clone());
+                let _ = app.emit(
                     "orch-event",
                     OrchEvent {
                         event_type: "task_complete".into(),
-                        plan_id: plan_id_clone.clone(),
-                        task_id: Some(task_id_clone.clone()),
+                        plan_id,
+                        task_id: Some(task_id),
                         data: serde_json::to_value(&handoff).unwrap_or_default(),
                     },
                 );
@@ -361,12 +333,12 @@ pub async fn orch_spawn_task(
                 } else {
                     task.status = "failed".into();
                 }
-                let _ = app_clone.emit(
+                let _ = app.emit(
                     "orch-event",
                     OrchEvent {
                         event_type: "task_error".into(),
-                        plan_id: plan_id_clone,
-                        task_id: Some(task_id_clone),
+                        plan_id,
+                        task_id: Some(task_id),
                         data: serde_json::json!({ "error": err }),
                     },
                 );
@@ -377,30 +349,62 @@ pub async fn orch_spawn_task(
     Ok(run_id)
 }
 
-async fn run_agent_session(
-    server_url: &str,
-    system_prompt: &str,
-    goal: &str,
-    model: &str,
+fn report_tool_calls(
+    calls: &[serde_json::Value],
     app: &AppHandle,
     plan_id: &str,
     task_id: &str,
+    files_changed: &mut Vec<String>,
+) {
+    for call in calls {
+        let function = &call["function"];
+        let name = function["name"].as_str().unwrap_or("unknown");
+        let _ = app.emit(
+            "orch-event",
+            OrchEvent {
+                event_type: "task_tool_call".into(),
+                plan_id: plan_id.into(),
+                task_id: Some(task_id.into()),
+                data: serde_json::json!({ "tool_name": name, "status": "running" }),
+            },
+        );
+        if name.contains("edit") || name.contains("write") {
+            let Some(args) = function["arguments"].as_str() else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(args) else {
+                continue;
+            };
+            if let Some(path) = parsed["path"].as_str() {
+                files_changed.push(path.to_owned());
+            }
+        }
+    }
+}
+
+async fn run_agent_session(
+    server_url: &str,
+    task: &OrchTask,
+    model: &str,
+    app: &AppHandle,
+    plan_id: &str,
     cancel_rx: &mut mpsc::Receiver<()>,
 ) -> Result<OrchHandoff, String> {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-    let ws_url = format!("{}/v1/stream", server_url.replace("ws://", "ws://"));
+    let ws_url = format!("{server_url}/v1/stream");
     let (ws_stream, _) = connect_async(&ws_url)
         .await
         .map_err(|e| format!("WebSocket connect failed: {e}"))?;
 
     let (mut write, mut read) = ws_stream.split();
 
-    let session_id = format!("orch-session-{}-{}", task_id, now_ms());
+    let task_id = task.id.as_str();
+    let session_id = format!("orch-session-{task_id}-{}", now_ms());
     let payload = serde_json::json!({
         "session_id": session_id,
-        "message": format!("{}\n\nGoal: {}", system_prompt, goal),
+        "message": format!("{}\n\nGoal: {}", build_system_prompt(task), task.scoped_goal),
         "mode": "agent",
         "model": model,
         "permission_mode": "auto_all",
@@ -425,20 +429,11 @@ async fn run_agent_session(
             msg = read.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        let chunk: serde_json::Value = match serde_json::from_str(&text) {
-                            Ok(v) => v,
-                            Err(_) => continue,
-                        };
-
-                        let chunk_type = chunk.get("type")
-                            .and_then(|t| t.as_str())
-                            .unwrap_or("");
-
+                        let Ok(chunk) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                        let chunk_type = chunk["type"].as_str().unwrap_or("");
                         match chunk_type {
                             "text" => {
-                                let c = chunk.get("content")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
+                                let c = chunk["content"].as_str().unwrap_or("");
                                 content.push_str(c);
                                 let _ = app.emit("orch-event", OrchEvent {
                                     event_type: "task_text".into(),
@@ -448,34 +443,8 @@ async fn run_agent_session(
                                 });
                             }
                             "tool_call" => {
-                                if let Some(calls) = chunk.get("tool_calls").and_then(|v| v.as_array()) {
-                                    for tc in calls {
-                                        let name = tc.get("function")
-                                            .and_then(|f| f.get("name"))
-                                            .and_then(|n| n.as_str())
-                                            .unwrap_or("unknown");
-                                        let _ = app.emit("orch-event", OrchEvent {
-                                            event_type: "task_tool_call".into(),
-                                            plan_id: plan_id.into(),
-                                            task_id: Some(task_id.into()),
-                                            data: serde_json::json!({
-                                                "tool_name": name,
-                                                "status": "running",
-                                            }),
-                                        });
-                                        if name.contains("edit") || name.contains("write") {
-                                            if let Some(args) = tc.get("function")
-                                                .and_then(|f| f.get("arguments"))
-                                                .and_then(|a| a.as_str())
-                                            {
-                                                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(args) {
-                                                    if let Some(path) = parsed.get("path").and_then(|p| p.as_str()) {
-                                                        files_changed.push(path.to_string());
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                                if let Some(calls) = chunk["tool_calls"].as_array() {
+                                    report_tool_calls(calls, app, plan_id, task_id, &mut files_changed);
                                 }
                             }
                             "done" | "error" => {
@@ -485,7 +454,7 @@ async fn run_agent_session(
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
-                    _ => continue,
+                    _ => {},
                 }
             }
         }
@@ -511,6 +480,10 @@ async fn run_agent_session(
 }
 
 #[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects State and deserializes command arguments by value"
+)]
 pub fn orch_cancel(
     app: AppHandle,
     state: State<'_, Arc<OrchestrationStore>>,
@@ -543,6 +516,10 @@ pub fn orch_cancel(
 }
 
 #[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects State and deserializes command arguments by value"
+)]
 pub fn orch_status(
     state: State<'_, Arc<OrchestrationStore>>,
     plan_id: String,
@@ -556,6 +533,10 @@ pub fn orch_status(
 }
 
 #[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects State and deserializes command arguments by value"
+)]
 pub fn orch_get_ready_tasks(
     state: State<'_, Arc<OrchestrationStore>>,
     plan_id: String,
@@ -585,6 +566,10 @@ pub fn orch_get_ready_tasks(
 }
 
 #[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects State and deserializes command arguments by value"
+)]
 pub fn orch_get_handoffs(
     state: State<'_, Arc<OrchestrationStore>>,
     plan_id: String,
@@ -598,6 +583,10 @@ pub fn orch_get_handoffs(
 }
 
 #[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects State and deserializes command arguments by value"
+)]
 pub fn orch_list(state: State<'_, Arc<OrchestrationStore>>) -> Result<Vec<OrchPlan>, String> {
     let runs = state.runs.lock().map_err(|e| e.to_string())?;
     let plans: Vec<OrchPlan> = runs

@@ -5,6 +5,13 @@ use tauri::State;
 
 use super::db_state::SidexDbState;
 
+fn current_timestamp() -> Result<i64, String> {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?;
+    i64::try_from(elapsed.as_secs()).map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSessionInfo {
     pub id: String,
@@ -72,10 +79,7 @@ pub fn session_create(
     workspace: String,
 ) -> Result<(), String> {
     let db = state.lock_db().map_err(|e| e.to_string())?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_secs() as i64;
+    let now = current_timestamp()?;
 
     sidex_db::create_session(
         &db,
@@ -121,6 +125,10 @@ pub fn session_load(
 }
 
 #[allow(clippy::needless_pass_by_value)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The Tauri caller sends each message field as a separate named argument"
+)]
 #[tauri::command]
 pub fn session_save_message(
     state: State<'_, Arc<SidexDbState>>,
@@ -133,12 +141,7 @@ pub fn session_save_message(
     created_at: Option<i64>,
 ) -> Result<(), String> {
     let db = state.lock_db().map_err(|e| e.to_string())?;
-    let ts = created_at.unwrap_or_else(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64
-    });
+    let ts = created_at.unwrap_or_else(|| current_timestamp().unwrap_or_default());
 
     sidex_db::save_message(
         &db,

@@ -302,24 +302,13 @@ impl Terminal {
 // ============================================================================
 
 /// Store for managing all terminal instances
+#[derive(Default)]
 pub struct ProcessStore {
     terminals: Mutex<HashMap<TermHandle, Terminal>>,
     output_receivers: Mutex<HashMap<TermHandle, Receiver<OutputMessage>>>,
 }
 
 impl ProcessStore {
-    pub fn new() -> Self {
-        Self {
-            terminals: Mutex::new(HashMap::new()),
-            output_receivers: Mutex::new(HashMap::new()),
-        }
-    }
-
-    #[allow(clippy::unused_self)]
-    pub fn set_app_handle(&self, _handle: AppHandle) {
-        // Intentionally empty — kept for API compatibility
-    }
-
     fn insert(&self, handle: TermHandle, terminal: Terminal, receiver: Receiver<OutputMessage>) {
         self.terminals.lock().unwrap().insert(handle, terminal);
         self.output_receivers
@@ -339,6 +328,7 @@ impl ProcessStore {
 
     /// Drain pending output and return the full buffer text for a terminal.
     /// Used by `sidex_terminal` find-in-buffer integration.
+    #[expect(dead_code, reason = "Used by the unregistered terminal search command")]
     pub fn buffer_text(&self, handle: TermHandle) -> Result<String, String> {
         let mut terminals = self.terminals.lock().map_err(|e| e.to_string())?;
         let terminal = terminals
@@ -555,6 +545,7 @@ fn kill_process_tree(pid: u32) -> Result<(), String> {
 /// Spawn a new terminal/shell
 #[tauri::command]
 #[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn term_spawn(
     app: AppHandle,
     state: State<'_, Arc<ProcessStore>>,
@@ -723,6 +714,7 @@ struct TermStartedEvent {
 /// Write input to terminal
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn term_write(
     state: State<'_, Arc<ProcessStore>>,
     handle: TermHandle,
@@ -739,6 +731,7 @@ pub fn term_write(
 /// Resize terminal (PTY)
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn term_resize(
     state: State<'_, Arc<ProcessStore>>,
     handle: TermHandle,
@@ -756,6 +749,7 @@ pub fn term_resize(
 /// Read terminal output (poll-based)
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn term_read(
     state: State<'_, Arc<ProcessStore>>,
     handle: TermHandle,
@@ -809,6 +803,7 @@ pub struct TermReadResult {
 /// Kill terminal and all child processes
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn term_kill(state: State<'_, Arc<ProcessStore>>, handle: TermHandle) -> Result<(), String> {
     let pid = {
         let mut terminals = state.terminals.lock().map_err(|e| e.to_string())?;
@@ -835,6 +830,7 @@ pub fn term_kill(state: State<'_, Arc<ProcessStore>>, handle: TermHandle) -> Res
 /// Get terminal info
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn term_info(
     state: State<'_, Arc<ProcessStore>>,
     handle: TermHandle,
@@ -862,6 +858,7 @@ pub fn term_info(
 /// List active terminals
 #[tauri::command]
 #[allow(clippy::unnecessary_wraps, clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn term_list(state: State<'_, Arc<ProcessStore>>) -> Result<Vec<TermHandle>, String> {
     Ok(state.handles())
 }
@@ -869,6 +866,7 @@ pub fn term_list(state: State<'_, Arc<ProcessStore>>) -> Result<Vec<TermHandle>,
 /// Get available shells
 #[tauri::command]
 #[allow(clippy::unnecessary_wraps)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn term_get_shells() -> Result<Vec<ShellInfo>, String> {
     Ok(detect_shells())
 }
@@ -876,6 +874,7 @@ pub fn term_get_shells() -> Result<Vec<ShellInfo>, String> {
 /// Check if a terminal is alive
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn term_is_alive(
     state: State<'_, Arc<ProcessStore>>,
     handle: TermHandle,
@@ -1006,6 +1005,7 @@ pub async fn exec(
 /// Clear terminal output buffer
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn term_clear_buffer(
     state: State<'_, Arc<ProcessStore>>,
     handle: TermHandle,
@@ -1034,6 +1034,7 @@ const ALLOWED_SIGNALS: &[i32] = &[
 #[cfg(unix)]
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn term_signal(
     state: State<'_, Arc<ProcessStore>>,
     handle: TermHandle,
@@ -1066,6 +1067,7 @@ pub fn term_signal(
 
 #[cfg(not(unix))]
 #[tauri::command]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn term_signal(
     _state: State<'_, Arc<ProcessStore>>,
     _handle: TermHandle,
@@ -1077,6 +1079,7 @@ pub fn term_signal(
 /// Change terminal working directory (via shell command)
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub fn term_set_cwd(
     state: State<'_, Arc<ProcessStore>>,
     handle: TermHandle,

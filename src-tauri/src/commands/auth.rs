@@ -1,6 +1,6 @@
 //! Local account.
 //!
-//! SideX has no sign-in. There is no identity provider, no token exchange and
+//! `SideX` has no sign-in. There is no identity provider, no token exchange and
 //! no remote profile — the "account" is just the person at the keyboard, and
 //! every model call is made with credentials they supplied themselves (see
 //! `commands::providers`).
@@ -65,12 +65,11 @@ fn computer_display_name() -> String {
     }
     #[cfg(unix)]
     if let Some(name) = env_nonempty("HOSTNAME") {
-        return strip_local_suffix(name);
+        return strip_local_suffix(&name);
     }
     hostname::get()
         .ok()
-        .map(|h| h.to_string_lossy().into_owned())
-        .map(strip_local_suffix)
+        .map(|h| strip_local_suffix(&h.to_string_lossy()))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "You".to_string())
 }
@@ -82,9 +81,9 @@ fn env_nonempty(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn strip_local_suffix(name: String) -> String {
+fn strip_local_suffix(name: &str) -> String {
     name.strip_suffix(".local")
-        .unwrap_or(name.as_str())
+        .unwrap_or(name)
         .trim()
         .to_string()
 }
@@ -145,8 +144,8 @@ impl AuthState {
 
 /// Always returns the local session.
 #[tauri::command]
-pub fn auth_get_session() -> Result<Option<AuthSession>, String> {
-    Ok(Some(AuthSession::local()))
+pub fn auth_get_session() -> AuthSession {
+    AuthSession::local()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,12 +241,11 @@ pub async fn auth_get_usage(
     }
 
     let url = format!("{}/v1/usage/summary", server.http_url());
-    let client = match reqwest::Client::builder()
+    let Ok(client) = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
-    {
-        Ok(c) => c,
-        Err(_) => return Ok(empty),
+    else {
+        return Ok(empty);
     };
 
     match client.get(&url).send().await {
@@ -280,13 +278,13 @@ mod tests {
 
     #[test]
     fn profile_always_has_a_display_name() {
-        assert!(!UserProfile::local().name.trim().is_empty());
-        assert!(!computer_display_name().trim().is_empty());
+        assert_ne!(UserProfile::local().name.trim(), "");
+        assert_ne!(computer_display_name().trim(), "");
     }
 
     #[test]
     fn strip_local_suffix_drops_mdns_tail() {
-        assert_eq!(strip_local_suffix("Office-PC.local".into()), "Office-PC");
-        assert_eq!(strip_local_suffix("devbox".into()), "devbox");
+        assert_eq!(strip_local_suffix("Office-PC.local"), "Office-PC");
+        assert_eq!(strip_local_suffix("devbox"), "devbox");
     }
 }

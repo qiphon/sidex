@@ -58,8 +58,8 @@ fn to_installed(
 }
 
 #[tauri::command]
-pub fn inspect_extension_vsix(vsix_path: String) -> Result<serde_json::Value, String> {
-    inspect_manifest(Path::new(&vsix_path)).map_err(|e| format!("read VSIX: {e:#}"))
+pub fn inspect_extension_vsix(vsix_path: &str) -> Result<serde_json::Value, String> {
+    inspect_manifest(Path::new(vsix_path)).map_err(|e| format!("read VSIX: {e:#}"))
 }
 
 #[tauri::command]
@@ -375,7 +375,7 @@ mod tests {
         let install = |version| install_in_directory(&vsix, "probe.fixture", version, &extensions);
 
         make_vsix(&vsix, "1.0.0", "extension/main.js");
-        let manifest = inspect_extension_vsix(vsix.to_string_lossy().into_owned()).unwrap();
+        let manifest = inspect_extension_vsix(&vsix.to_string_lossy()).unwrap();
         assert_eq!(manifest["extensionDependencies"][0], "probe.dep");
         let one = install("1.0.0").unwrap();
         let dir = Path::new(&one.path);

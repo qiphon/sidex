@@ -137,6 +137,7 @@ async fn read_body_limited(response: reqwest::Response) -> Result<Vec<u8>, Strin
 
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub async fn fetch_url(url: String) -> Result<Vec<u8>, String> {
     let parsed = validate_url(&url)?;
     let client = get_client();
@@ -150,6 +151,7 @@ pub async fn fetch_url(url: String) -> Result<Vec<u8>, String> {
 
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
+#[expect(dead_code, reason = "Unregistered desktop command")]
 pub async fn fetch_url_text(url: String) -> Result<String, String> {
     let parsed = validate_url(&url)?;
     let client = get_client();

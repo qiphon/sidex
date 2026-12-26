@@ -2743,6 +2743,11 @@ pub async fn wasm_provide_formatting_all(
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_on_document_opened(
     uri: String,
     language_id: String,
@@ -2761,6 +2766,11 @@ pub async fn wasm_on_document_opened(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_on_document_closed(
     uri: String,
     language_id: String,
@@ -2779,6 +2789,11 @@ pub async fn wasm_on_document_closed(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_on_document_saved(
     uri: String,
     language_id: String,
@@ -2798,6 +2813,11 @@ pub async fn wasm_on_document_saved(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_on_document_changed(
     uri: String,
     language_id: String,
@@ -2816,6 +2836,11 @@ pub async fn wasm_on_document_changed(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_on_configuration_changed(
     section: String,
     state: State<'_, Arc<WasmExtensionRuntime>>,
@@ -2831,6 +2856,11 @@ pub async fn wasm_on_configuration_changed(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_on_active_editor_changed(
     uri: Option<String>,
     state: State<'_, Arc<WasmExtensionRuntime>>,
@@ -2852,6 +2882,11 @@ pub async fn wasm_on_active_editor_changed(
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_provide_type_definition_all(
     uri: String,
     language_id: String,
@@ -2882,6 +2917,11 @@ pub async fn wasm_provide_type_definition_all(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_provide_implementation_all(
     uri: String,
     language_id: String,
@@ -2912,6 +2952,11 @@ pub async fn wasm_provide_implementation_all(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_provide_declaration_all(
     uri: String,
     language_id: String,
@@ -2943,6 +2988,11 @@ pub async fn wasm_provide_declaration_all(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_provide_code_actions_all(
     uri: String,
     language_id: String,
@@ -2982,6 +3032,11 @@ pub async fn wasm_provide_code_actions_all(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_provide_code_lenses_all(
     uri: String,
     language_id: String,
@@ -3012,6 +3067,11 @@ pub async fn wasm_provide_code_lenses_all(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_provide_signature_help_all(
     uri: String,
     language_id: String,
@@ -3047,6 +3107,11 @@ pub async fn wasm_provide_signature_help_all(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_provide_document_highlights_all(
     uri: String,
     language_id: String,
@@ -3079,6 +3144,11 @@ pub async fn wasm_provide_document_highlights_all(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_provide_rename_all(
     uri: String,
     language_id: String,
@@ -3112,6 +3182,11 @@ pub async fn wasm_provide_rename_all(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_provide_folding_ranges_all(
     uri: String,
     language_id: String,
@@ -3140,6 +3215,11 @@ pub async fn wasm_provide_folding_ranges_all(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_provide_inlay_hints_all(
     uri: String,
     language_id: String,
@@ -3181,6 +3261,11 @@ pub async fn wasm_provide_inlay_hints_all(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_provide_document_links_all(
     uri: String,
     language_id: String,
@@ -3208,6 +3293,11 @@ pub async fn wasm_provide_document_links_all(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_provide_selection_ranges_all(
     uri: String,
     language_id: String,
@@ -3240,6 +3330,11 @@ pub async fn wasm_provide_selection_ranges_all(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_provide_semantic_tokens_all(
     uri: String,
     language_id: String,
@@ -3266,6 +3361,11 @@ pub async fn wasm_provide_semantic_tokens_all(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_provide_document_colors_all(
     uri: String,
     language_id: String,
@@ -3296,6 +3396,11 @@ pub async fn wasm_provide_document_colors_all(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_provide_workspace_symbols_all(
     query: String,
     state: State<'_, Arc<WasmExtensionRuntime>>,
@@ -3327,6 +3432,11 @@ pub async fn wasm_provide_workspace_symbols_all(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_provide_range_formatting_all(
     uri: String,
     language_id: String,
@@ -3371,6 +3481,11 @@ pub async fn wasm_provide_range_formatting_all(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_execute_command_all(
     command_id: String,
     args: String,
@@ -3398,6 +3513,11 @@ pub async fn wasm_execute_command_all(
 }
 
 #[tauri::command]
+#[expect(
+    dead_code,
+    clippy::unused_async,
+    reason = "Unregistered async WASM command"
+)]
 pub async fn wasm_get_extension_metadata(
     extension_id: String,
     state: State<'_, Arc<WasmExtensionRuntime>>,

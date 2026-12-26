@@ -1,4 +1,4 @@
-//! Centralized application directory resolution for SideX.
+//! Centralized application directory resolution for `SideX`.
 //!
 //! On Linux, follows the XDG Base Directory Specification:
 //!   - Config/user data: `$XDG_CONFIG_HOME/SideX` (default `~/.config/SideX`)
@@ -9,27 +9,28 @@
 //! On Windows:
 //!   - `%APPDATA%/SideX`
 //!
-//! This matches the convention used by VSCode (`~/.config/Code`),
-//! Cursor (`~/.config/Cursor`), and VSCodium (`~/.config/VSCodium`).
+//! This matches the convention used by `VSCode` (`~/.config/Code`),
+//! Cursor (`~/.config/Cursor`), and `VSCodium` (`~/.config/VSCodium`).
 
 use std::path::PathBuf;
 
 const APP_NAME: &str = "SideX";
 
-/// Returns the primary application data directory for SideX.
+/// Returns the primary application data directory for `SideX`.
 ///
 /// This is where settings.json, databases, and other user data live.
 /// The path follows platform conventions and respects XDG on Linux.
 pub fn app_data_dir() -> PathBuf {
     #[cfg(target_os = "linux")]
     {
-        let base = std::env::var("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
+        let base = std::env::var("XDG_CONFIG_HOME").map_or_else(
+            |_| {
                 dirs::home_dir()
                     .unwrap_or_else(|| PathBuf::from("."))
                     .join(".config")
-            });
+            },
+            PathBuf::from,
+        );
         base.join(APP_NAME)
     }
 
@@ -64,38 +65,29 @@ pub fn app_data_dir() -> PathBuf {
 /// On Windows this was `%LOCALAPPDATA%/com.siden.sidex`.
 fn legacy_app_data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
-    {
-        let base = std::env::var("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                dirs::home_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join(".local")
-                    .join("share")
-            });
-        Some(base.join("com.siden.sidex"))
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        Some(
+    let base = Some(std::env::var("XDG_DATA_HOME").map_or_else(
+        |_| {
             dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
-                .join("Library")
-                .join("Application Support")
-                .join("com.siden.sidex"),
-        )
-    }
+                .join(".local/share")
+        },
+        PathBuf::from,
+    ));
+
+    #[cfg(target_os = "macos")]
+    let base = Some(
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Library/Application Support"),
+    );
 
     #[cfg(target_os = "windows")]
-    {
-        dirs::data_local_dir().map(|d| d.join("com.siden.sidex"))
-    }
+    let base = dirs::data_local_dir();
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        None
-    }
+    let base: Option<PathBuf> = None;
+
+    base.map(|dir| dir.join("com.siden.sidex"))
 }
 
 /// Resolves the app data directory, migrating from legacy locations
