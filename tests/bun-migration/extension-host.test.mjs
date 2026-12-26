@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import readline from 'node:readline';
+import { URI } from '../../src/vs/base/common/uri.ts';
 import { fixture, runtimes, deadline } from './helpers.mjs';
 
 // Exercise the actual SideX server -> WebSocket -> fork -> host -> extension
@@ -181,7 +182,8 @@ for (const runtime of runtimes) for (const shutdownMode of ['graceful', 'forced'
           await rpc('getExtensionState');
           await receive(m => m.type === 'extensionActivated' && m.extensionId === 'fixture.cjs', 'reactivation');
           const history = await rpc('executeCommand', { command: 'office.gitHistory.view' });
-          assert.equal(history.result?.folder, f.root, JSON.stringify(history));
+          // VS Code's fsPath lowercases Windows drive letters, even when realpath returns an uppercase drive.
+          assert.equal(history.result?.folder, URI.file(f.root).fsPath, JSON.stringify(history));
           assert.notEqual(history.result.pid, pid);
         });
       }
