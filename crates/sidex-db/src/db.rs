@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 /// Current schema version. Bump when adding migrations.
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 /// Wraps a `SQLite` connection and ensures schema migrations run on open.
 pub struct Database {
@@ -91,23 +91,31 @@ impl Database {
             return Ok(());
         }
 
-        if current < 1 {
+        if current < 1 && target_version >= 1 {
             self.migration_v1()?;
         }
-        if current < 2 {
+        if current < 2 && target_version >= 2 {
             self.migration_v2()?;
         }
-        if current < 3 {
+        if current < 3 && target_version >= 3 {
             self.migration_v3()?;
         }
-        if current < 4 {
+        if current < 4 && target_version >= 4 {
             self.migration_v4()?;
         }
 
-        self.conn
-            .execute_batch(&format!("PRAGMA user_version = {target_version}"))
-            .context("set user_version")?;
-        Ok(())
+        // Commit the new columns and version together so a failed upgrade can be retried.
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version < 5 && target_version >= 5 {
+            Self::migration_v5(&tx)?;
+        }
+        if version < target_version {
+            tx.pragma_update(None, "user_version", target_version)?;
+        }
+        tx.commit().context("commit schema version")
     }
 
     /// V1: original tables.
@@ -356,6 +364,45 @@ impl Database {
         Ok(())
     }
 
+    /// V5: persist chat history and the layout fields exposed by `WindowState`.
+    fn migration_v5(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "
+            ALTER TABLE window_state ADD COLUMN sidebar_width REAL NOT NULL DEFAULT 260;
+            ALTER TABLE window_state ADD COLUMN panel_height REAL NOT NULL DEFAULT 200;
+            ALTER TABLE window_state ADD COLUMN active_editor TEXT;
+
+            CREATE TABLE IF NOT EXISTS chat_sessions (
+                id            TEXT PRIMARY KEY NOT NULL,
+                title         TEXT NOT NULL,
+                created_at    INTEGER NOT NULL,
+                updated_at    INTEGER NOT NULL,
+                model         TEXT NOT NULL,
+                mode          TEXT NOT NULL,
+                workspace     TEXT NOT NULL,
+                message_count INTEGER NOT NULL DEFAULT 0,
+                pinned        INTEGER NOT NULL DEFAULT 0,
+                archived      INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_sessions_workspace
+                ON chat_sessions(workspace, pinned DESC, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id           TEXT PRIMARY KEY NOT NULL,
+                session_id   TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+                role         TEXT NOT NULL,
+                content      TEXT NOT NULL,
+                tool_calls   TEXT,
+                tool_call_id TEXT,
+                created_at   INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_session
+                ON chat_messages(session_id, created_at);
+            ",
+        )
+        .context("migration v5")
+    }
+
     fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
         let count: i64 = conn
             .query_row(
@@ -447,6 +494,40 @@ mod tests {
             .unwrap();
         assert_eq!((x, width), (10, 800));
         assert!(!Database::table_exists(db.conn(), "window_state_v4").unwrap());
+    }
+
+    #[test]
+    fn upgrade_v4_preserves_window_geometry_and_initializes_chat() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("test.db");
+        let mut old = Database {
+            conn: Connection::open(&path).unwrap(),
+            path: path.clone(),
+        };
+        old.migrate(4).unwrap();
+        old.conn()
+            .execute_batch("INSERT INTO window_state VALUES (1, 12, 34, 900, 640, 1);")
+            .unwrap();
+        drop(old);
+
+        let db = Database::open(&path).unwrap();
+        let window = crate::load_window_state(&db).unwrap().unwrap();
+        assert_eq!(
+            (window.x, window.y, window.width, window.height),
+            (12, 34, 900, 640)
+        );
+        assert!(window.is_maximized);
+        assert_eq!(
+            window.sidebar_width,
+            crate::WindowState::default().sidebar_width
+        );
+        assert_eq!(
+            window.panel_height,
+            crate::WindowState::default().panel_height
+        );
+        assert_eq!(window.active_editor, None);
+        assert!(crate::list_sessions(&db, "test", 10).unwrap().is_empty());
+        assert!(crate::load_messages(&db, "missing").unwrap().is_empty());
     }
 
     #[test]
