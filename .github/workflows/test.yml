@@ -1,6 +1,12 @@
 name: Tests
 
 on:
+  workflow_dispatch:
+    inputs:
+      macos_arm64:
+        description: "Run macOS tests natively on Apple Silicon"
+        type: boolean
+        default: true
   push:
     branches: [main]
     paths:
@@ -25,7 +31,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
 
 concurrency:
-  group: test-${{ github.ref }}
+  group: test-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -36,7 +42,8 @@ jobs:
       matrix:
         include:
           - os: ubuntu-22.04
-          - os: macos-latest
+          # Use Intel for automatic runs while hosted ARM64 capacity is limited.
+          - os: ${{ inputs.macos_arm64 && 'macos-26' || 'macos-26-intel' }}
           - os: windows-latest
 
     runs-on: ${{ matrix.os }}

@@ -37,7 +37,8 @@ jobs:
         include:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-          - os: macos-latest
+          # Cross-check Apple Silicon with Xcode without waiting for an ARM64 host.
+          - os: macos-26-intel
             target: aarch64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
