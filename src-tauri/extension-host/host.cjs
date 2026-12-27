@@ -177,6 +177,7 @@ class ExtensionHost extends EventEmitter {
     };
     this._reqId = 0;
     this._pendingRequests = new Map();
+    this._quickInputs = new Map();
     this._disposables = [];
     this._extensionPaths = [];
     this._outputChannels = new Map();
@@ -191,6 +192,7 @@ class ExtensionHost extends EventEmitter {
     this._textContentProviders = new Map();
     this._activationContext = new AsyncLocalStorage();
     this._configuration = new Map();
+    this._configurationScopes = new Map();
     this._languageConfigurations = new Map();
     this._fileWatchers = new Map();
     this._nextWatcherId = 1;
@@ -323,6 +325,9 @@ class ExtensionHost extends EventEmitter {
         return this._handleEditorPropertiesChanged(id, params);
       case 'messageResponse':
         return this._handleMessageResponse(id, params);
+      case 'quickInputEvent':
+        this._quickInputs.get(params.sessionId)?.(params);
+        return;
       case 'setLanguageConfiguration':
         return this._handleSetLanguageConfiguration(id, params);
       case 'fileWatchEvent':
@@ -981,6 +986,22 @@ class ExtensionHost extends EventEmitter {
   }
 
   _handleSetConfiguration(id, params) {
+    if (Array.isArray(params?.scopes)) {
+      // Replace the snapshot so removing a folder override restores the inherited value.
+      const next = new Map(params.scopes.map(({ folder, settings }) => [folder, settings]));
+      const changed = new Set();
+      for (const folder of new Set([...this._configurationScopes.keys(), ...next.keys()])) {
+        const before = this._configurationScopes.get(folder) ?? {};
+        const after = next.get(folder) ?? {};
+        for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+          if (JSON.stringify(before[key]) !== JSON.stringify(after[key])) changed.add(key);
+        }
+      }
+      this._configurationScopes = next;
+      if (changed.size) this._onConfigChangeEvent.fire({
+        affectsConfiguration: section => [...changed].some(key => key === section || key.startsWith(section + '.')),
+      });
+    }
     if (params && params.settings) {
       for (const [k, v] of Object.entries(params.settings)) {
         this._configuration.set(k, v);
@@ -3677,12 +3698,20 @@ function createVscodeShim() {
       return includeWorkspaceFolder ? path.basename(match.folder) + '/' + relative : relative;
     },
     getConfiguration(section, scope) {
+      const scopedSettings = () => {
+        if (!host._configurationScopes.size) return;
+        const folder = containingFolder(scope?.uri ?? scope)?.folder;
+        return host._configurationScopes.get(folder) ?? host._configurationScopes.get(undefined);
+      };
       const getVal = (key) => {
         if (key === undefined || key === null || key === '') {
           if (!section) {
             const all = Object.create(null);
             for (const [cfgKey, cfgValue] of host._configuration.entries()) {
               all[cfgKey] = cfgValue;
+            }
+            for (const [cfgKey, entry] of Object.entries(scopedSettings() ?? {})) {
+              if (entry.value !== undefined) all[cfgKey] = entry.value;
             }
             return all;
           }
@@ -3699,9 +3728,16 @@ function createVscodeShim() {
               sectionObj[cfgKey.slice(sectionPrefix.length)] = cfgValue;
             }
           }
+          for (const [cfgKey, entry] of Object.entries(scopedSettings() ?? {})) {
+            if (cfgKey.startsWith(sectionPrefix) && entry.value !== undefined) {
+              sectionObj[cfgKey.slice(sectionPrefix.length)] = entry.value;
+            }
+          }
           return sectionObj;
         }
         const full = section ? `${section}.${key}` : key;
+        const scoped = scopedSettings()?.[full];
+        if (scoped?.value !== undefined) return scoped.value;
         if (host._configuration.has(full)) return host._configuration.get(full);
         if (full === 'typescript.tsdk') {
           return host._configuration.get('typescript')?.tsdk ?? bundledTsdk;
@@ -3722,7 +3758,20 @@ function createVscodeShim() {
         },
         update(key, value, target, overrideInLanguage) {
           const full = section ? `${section}.${key}` : key;
-          host._configuration.set(full, value);
+          const settings = scopedSettings();
+          if (settings && (full.startsWith('python.') || full.startsWith('python-envs.'))) {
+            // Keep session updates in their requested scope until the next workbench snapshot.
+            const level = target === 3 ? 'workspaceFolderValue'
+              : target === true || target === 1 ? 'globalValue' : 'workspaceValue';
+            for (const current of host._configurationScopes.values()) {
+              if (target === 3 && current !== settings) continue;
+              const entry = current[full] ??= {};
+              entry[level] = value;
+              entry.value = entry.workspaceFolderValue ?? entry.workspaceValue ?? entry.globalValue ?? entry.defaultValue;
+            }
+          } else {
+            host._configuration.set(full, value);
+          }
           host._onConfigChangeEvent?.fire({ affectsConfiguration: (s) => full === s || full.startsWith(s + '.') });
           return Promise.resolve();
         },
@@ -3738,6 +3787,11 @@ function createVscodeShim() {
             };
           }
           const full = section ? `${section}.${key}` : key;
+          const scoped = scopedSettings()?.[full];
+          if (scoped && Object.hasOwn(scopedSettings(), full)) {
+            const { defaultValue, globalValue, workspaceValue, workspaceFolderValue } = scoped;
+            return { key: full, defaultValue, globalValue, workspaceValue, workspaceFolderValue };
+          }
           const v = host._configuration.get(full);
           return {
             key: full,
@@ -4021,6 +4075,168 @@ function createVscodeShim() {
     windowState = Object.freeze({ focused, active });
     windowStateChanged.fire(windowState);
   };
+  const backButton = { iconPath: new ThemeIcon('arrow-left'), tooltip: 'Back' };
+  function transferButton(button, handle) {
+    return {
+      handle: button === backButton ? -1 : handle,
+      iconPathDto: button.iconPath, tooltip: button.tooltip, toggle: button.toggle,
+    };
+  }
+
+  // A live input has one workbench session per show. Only display properties
+  // travel over IPC; interpreter objects and callbacks stay in the extension.
+  function createQuickInput(type) {
+    const pick = type === 'quickPick';
+    const state = {
+      title: undefined, step: undefined, totalSteps: undefined, enabled: true, busy: false,
+      ignoreFocusOut: false, value: '', valueSelection: undefined, placeholder: undefined, buttons: [],
+      ...(pick ? {
+        items: [], activeItems: [], selectedItems: [], matchOnDescription: false, matchOnDetail: false,
+        canSelectMany: false, keepScrollPosition: false, sortByLabel: true,
+      } : { prompt: undefined, password: false, validationMessage: undefined }),
+    };
+    const events = {
+      Accept: new VscEventEmitter(), Hide: new VscEventEmitter(),
+      ChangeValue: new VscEventEmitter(), TriggerButton: new VscEventEmitter(),
+      ...(pick ? {
+        ChangeActive: new VscEventEmitter(), ChangeSelection: new VscEventEmitter(),
+        TriggerItemButton: new VscEventEmitter(),
+      } : {}),
+    };
+    let session;
+    let disposed = false;
+    let nextHandle = 0;
+    const items = new Map();
+    const handles = new Map();
+    const dirty = new Set();
+
+    function transfer(key) {
+      const value = state[key];
+      switch (key) {
+        case 'items':
+          return value.map(item => item.kind === -1 ? { type: 'separator', label: item.label } : {
+            handle: handles.get(item), label: typeof item === 'string' ? item : item.label,
+            description: item.description, detail: item.detail, alwaysShow: item.alwaysShow,
+            picked: item.picked, iconPathDto: item.iconPath, resourceUri: item.resourceUri,
+            buttons: item.buttons?.map(transferButton),
+          });
+        case 'activeItems':
+        case 'selectedItems':
+          return value.filter(item => handles.has(item)).map(item => handles.get(item));
+        case 'buttons': return value.map(transferButton);
+        default: return value ?? null;
+      }
+    }
+
+    function send(keys, show = false) {
+      if (!session) return;
+      const update = { id: session.id, type };
+      for (const key of keys) {
+        if (key === 'validationMessage') {
+          const message = state.validationMessage;
+          update.validationMessage = typeof message === 'string' ? message : message?.message ?? null;
+          update.severity = message ? message.severity ?? 3 : 0;
+        } else if (!show || state[key] !== undefined) {
+          update[key] = transfer(key);
+        }
+      }
+      if (show) update.visible = true;
+      host.emit('event', { type: 'quickInput', windowId: session.windowId, update });
+    }
+
+    function change(key, value) {
+      if (disposed) return;
+      if (key === 'items') {
+        // Never interpret a click on the previous environment list as a new item at the same index.
+        items.clear();
+        handles.clear();
+        for (const item of value) {
+          if (item.kind === -1) continue;
+          items.set(++nextHandle, item);
+          handles.set(item, nextHandle);
+        }
+        state.activeItems = state.activeItems.filter(item => handles.has(item));
+        state.selectedItems = state.selectedItems.filter(item => handles.has(item));
+      }
+      state[key] = value;
+      if (!session) return;
+      if (!dirty.size) {
+        queueMicrotask(() => {
+          if (!dirty.size) return;
+          const keys = [...dirty];
+          dirty.clear();
+          send(keys);
+        });
+      }
+      dirty.add(key);
+      if (key === 'items') {
+        dirty.add('activeItems');
+        dirty.add('selectedItems');
+      }
+    }
+
+    function hide() {
+      if (!session) return;
+      const { id, windowId } = session;
+      session = undefined;
+      host._quickInputs.delete(id);
+      dirty.clear();
+      host.emit('event', { type: 'quickInput', windowId, dispose: id });
+      events.Hide.fire();
+    }
+
+    function receive({ event, value, handle, button, checked }) {
+      switch (event) {
+        case 'hide': hide(); break;
+        case 'accept': events.Accept.fire(); break;
+        case 'value':
+          state.value = value;
+          events.ChangeValue.fire(value);
+          break;
+        case 'active':
+        case 'selection': {
+          if (!pick || value.some(id => !items.has(id))) return;
+          const selected = value.map(id => items.get(id));
+          const active = event === 'active';
+          state[active ? 'activeItems' : 'selectedItems'] = selected;
+          events[active ? 'ChangeActive' : 'ChangeSelection'].fire(selected);
+          break;
+        }
+        case 'button': {
+          const item = items.get(handle);
+          const target = handle === undefined ? state.buttons : item?.buttons;
+          const action = button === -1 ? target?.find(b => b === backButton) : target?.[button];
+          if (!action) return;
+          if (action.toggle && checked !== undefined) action.toggle.checked = checked;
+          if (item) events.TriggerItemButton.fire({ item, button: action });
+          else events.TriggerButton.fire(action);
+          break;
+        }
+      }
+    }
+
+    const input = {
+      show() {
+        if (session || disposed) return;
+        session = { id: ++host._reqId, windowId: host._activeWindowId };
+        host._quickInputs.set(session.id, receive);
+        send(Object.keys(state), true);
+      },
+      hide,
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        hide();
+        for (const emitter of Object.values(events)) emitter.dispose();
+      },
+    };
+    for (const [name, emitter] of Object.entries(events)) input['onDid' + name] = emitter.event;
+    for (const key of Object.keys(state)) {
+      Object.defineProperty(input, key, { get: () => state[key], set: value => change(key, value), enumerable: true });
+    }
+    return input;
+  }
+
   const statusMessages = [];
   let messageItem;
   const window = {
@@ -4446,149 +4662,8 @@ function createVscodeShim() {
     onDidChangeTerminalShellIntegration: noopEvent,
     onDidStartTerminalShellExecution: noopEvent,
     onDidEndTerminalShellExecution: noopEvent,
-    createQuickPick() {
-      const acceptEmitter = new VscEventEmitter();
-      const changeActiveEmitter = new VscEventEmitter();
-      const changeSelectionEmitter = new VscEventEmitter();
-      const changeValueEmitter = new VscEventEmitter();
-      const hideEmitter = new VscEventEmitter();
-      const triggerButtonEmitter = new VscEventEmitter();
-      const triggerItemButtonEmitter = new VscEventEmitter();
-      let _items = [];
-      let _value = '';
-      let _placeholder = '';
-      let _title = '';
-      let _step = undefined;
-      let _totalSteps = undefined;
-      let _busy = false;
-      let _enabled = true;
-      let _canSelectMany = false;
-      let _matchOnDescription = false;
-      let _matchOnDetail = false;
-      let _activeItems = [];
-      let _selectedItems = [];
-      let _buttons = [];
-      const qpId = `sidex-qp-${++host._reqId}`;
-      return {
-        get items() { return _items; },
-        set items(v) { _items = v; },
-        get value() { return _value; },
-        set value(v) { _value = v; changeValueEmitter.fire(v); },
-        get placeholder() { return _placeholder; },
-        set placeholder(v) { _placeholder = v; },
-        get title() { return _title; },
-        set title(v) { _title = v; },
-        get step() { return _step; },
-        set step(v) { _step = v; },
-        get totalSteps() { return _totalSteps; },
-        set totalSteps(v) { _totalSteps = v; },
-        get busy() { return _busy; },
-        set busy(v) { _busy = v; },
-        get enabled() { return _enabled; },
-        set enabled(v) { _enabled = v; },
-        get canSelectMany() { return _canSelectMany; },
-        set canSelectMany(v) { _canSelectMany = v; },
-        get matchOnDescription() { return _matchOnDescription; },
-        set matchOnDescription(v) { _matchOnDescription = v; },
-        get matchOnDetail() { return _matchOnDetail; },
-        set matchOnDetail(v) { _matchOnDetail = v; },
-        get activeItems() { return _activeItems; },
-        set activeItems(v) { _activeItems = v; changeActiveEmitter.fire(v); },
-        get selectedItems() { return _selectedItems; },
-        set selectedItems(v) { _selectedItems = v; changeSelectionEmitter.fire(v); },
-        get buttons() { return _buttons; },
-        set buttons(v) { _buttons = v; },
-        keepScrollPosition: false,
-        onDidAccept: acceptEmitter.event,
-        onDidChangeActive: changeActiveEmitter.event,
-        onDidChangeSelection: changeSelectionEmitter.event,
-        onDidChangeValue: changeValueEmitter.event,
-        onDidHide: hideEmitter.event,
-        onDidTriggerButton: triggerButtonEmitter.event,
-        onDidTriggerItemButton: triggerItemButtonEmitter.event,
-        show() {
-          host.emit('event', {
-            type: 'showQuickPick',
-            id: qpId,
-            items: _items.map((i) => (typeof i === 'string' ? i : i.label)),
-            options: { title: _title, placeholder: _placeholder, canPickMany: _canSelectMany },
-          });
-        },
-        hide() { hideEmitter.fire(); },
-        dispose() {
-          acceptEmitter.dispose();
-          changeActiveEmitter.dispose();
-          changeSelectionEmitter.dispose();
-          changeValueEmitter.dispose();
-          hideEmitter.dispose();
-          triggerButtonEmitter.dispose();
-          triggerItemButtonEmitter.dispose();
-        },
-      };
-    },
-    createInputBox() {
-      const acceptEmitter = new VscEventEmitter();
-      const changeValueEmitter = new VscEventEmitter();
-      const hideEmitter = new VscEventEmitter();
-      const triggerButtonEmitter = new VscEventEmitter();
-      let _value = '';
-      let _placeholder = '';
-      let _password = false;
-      let _title = '';
-      let _step = undefined;
-      let _totalSteps = undefined;
-      let _prompt = '';
-      let _validationMessage = '';
-      let _busy = false;
-      let _enabled = true;
-      let _buttons = [];
-      let _valueSelection = undefined;
-      const ibId = `sidex-ib-${++host._reqId}`;
-      return {
-        get value() { return _value; },
-        set value(v) { _value = v; },
-        get valueSelection() { return _valueSelection; },
-        set valueSelection(v) { _valueSelection = v; },
-        get placeholder() { return _placeholder; },
-        set placeholder(v) { _placeholder = v; },
-        get password() { return _password; },
-        set password(v) { _password = v; },
-        get title() { return _title; },
-        set title(v) { _title = v; },
-        get step() { return _step; },
-        set step(v) { _step = v; },
-        get totalSteps() { return _totalSteps; },
-        set totalSteps(v) { _totalSteps = v; },
-        get prompt() { return _prompt; },
-        set prompt(v) { _prompt = v; },
-        get validationMessage() { return _validationMessage; },
-        set validationMessage(v) { _validationMessage = v; },
-        get busy() { return _busy; },
-        set busy(v) { _busy = v; },
-        get enabled() { return _enabled; },
-        set enabled(v) { _enabled = v; },
-        get buttons() { return _buttons; },
-        set buttons(v) { _buttons = v; },
-        onDidAccept: acceptEmitter.event,
-        onDidChangeValue: changeValueEmitter.event,
-        onDidHide: hideEmitter.event,
-        onDidTriggerButton: triggerButtonEmitter.event,
-        show() {
-          host.emit('event', {
-            type: 'showInputBox',
-            id: ibId,
-            options: { title: _title, prompt: _prompt, placeholder: _placeholder, password: _password, value: _value },
-          });
-        },
-        hide() { hideEmitter.fire(); },
-        dispose() {
-          acceptEmitter.dispose();
-          changeValueEmitter.dispose();
-          hideEmitter.dispose();
-          triggerButtonEmitter.dispose();
-        },
-      };
-    },
+    createQuickPick: () => createQuickInput('quickPick'),
+    createInputBox: () => createQuickInput('inputBox'),
     createWebviewPanel: (viewType, title, showOptions, options) => {
       const panelId = `sidex-webview-${++host._reqId}`;
       const messageEmitter = new VscEventEmitter();
@@ -4914,9 +4989,13 @@ function createVscodeShim() {
       },
       registerDebugVisualizationTreeProvider: () => noopDisposable,
       registerDebugVisualizationProvider: () => noopDisposable,
-      startDebugging: (folder, config, parentSession) => {
-        host.emit('event', { type: 'startDebugging', folder, config, parentSession });
-        return Promise.resolve(true);
+      async startDebugging(folder, config, options) {
+        const result = await host._requestWorkbench('startDebugging', {
+          windowId: host._activeWindowId, folder: folder?.uri, config, noDebug: options?.noDebug,
+          parentSessionId: options?.parentSession?.id ?? options?.id,
+        }, 120000);
+        if (result?.error) throw new Error(result.error);
+        return result === true;
       },
       stopDebugging: (session) => {
         host.emit('event', { type: 'stopDebugging', sessionId: session?.id });
@@ -5373,7 +5452,7 @@ function createVscodeShim() {
     CodeActionTriggerKind: { Invoke: 1, Automatic: 2 },
     QuickInputButtons: class {
       static get Back() {
-        return { iconPath: new ThemeIcon('arrow-left'), tooltip: 'Back' };
+        return backButton;
       }
     },
     LocationLink: class {

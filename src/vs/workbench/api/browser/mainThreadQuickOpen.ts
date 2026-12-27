@@ -55,14 +55,14 @@ export class MainThreadQuickOpen implements MainThreadQuickOpenShape {
 	> = {};
 
 	constructor(
-		extHostContext: IExtHostContext,
+		extHostContext: IExtHostContext | ExtHostQuickOpenShape,
 		@IQuickInputService quickInputService: IQuickInputService,
 		@ILabelService private readonly labelService: ILabelService,
 		@ICustomEditorLabelService private readonly customEditorLabelService: ICustomEditorLabelService,
 		@IModelService private readonly modelService: IModelService,
 		@ILanguageService private readonly languageService: ILanguageService
 	) {
-		this._proxy = extHostContext.getProxy(ExtHostContext.ExtHostQuickOpen);
+		this._proxy = 'getProxy' in extHostContext ? extHostContext.getProxy(ExtHostContext.ExtHostQuickOpen) : extHostContext;
 		this._quickInputService = quickInputService;
 	}
 

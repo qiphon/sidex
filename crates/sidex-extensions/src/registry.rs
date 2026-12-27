@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use walkdir::WalkDir;
 
+use crate::contribution_handler::ResolvedDebugger;
 use crate::manifest::{
     is_version_greater, read_node_manifest, read_wasm_manifest, ExtensionKind, ExtensionManifest,
 };
 use crate::paths;
-use crate::contribution_handler::ResolvedDebugger;
 
 /// Registry of installed extensions.
 #[derive(Debug)]
@@ -134,10 +134,10 @@ impl ExtensionRegistry {
         values
     }
 
-    /// Convenience: scan with default disable list (same as Tauri version).
-    pub fn scan_with_defaults(search_paths: &[PathBuf]) -> Vec<ExtensionManifest> {
+    /// Shared exclusions for the desktop scanner and the standalone registry.
+    pub fn disabled_extension_ids() -> HashSet<String> {
         let mut disable_ids: HashSet<String> = std::env::var("SIDEX_DISABLE_EXTENSION_IDS")
-            .unwrap_or_else(|_| "ms-python.vscode-pylance".to_string())
+            .unwrap_or_default()
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -154,6 +154,12 @@ impl ExtensionRegistry {
             disable_ids.insert(id.to_string());
         }
 
+        disable_ids
+    }
+
+    /// Convenience: scan with default disable list (same as Tauri version).
+    pub fn scan_with_defaults(search_paths: &[PathBuf]) -> Vec<ExtensionManifest> {
+        let disable_ids = Self::disabled_extension_ids();
         let disable_prefixes = ["anysphere.cursor", "cursor."];
         Self::scan_all(search_paths, &disable_ids, &disable_prefixes)
     }
@@ -385,6 +391,40 @@ mod tests {
         let found = ExtensionRegistry::scan_directory(dir.path()).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "my-ext");
+    }
+
+    #[test]
+    fn python_discovery_respects_explicit_disables_and_builtin_filters() {
+        let root = tempfile::tempdir().unwrap();
+        for (publisher, name) in [
+            ("ms-python", "python"),
+            ("ms-python", "vscode-pylance"),
+            ("sswg", "swift-lang"),
+            ("cursor", "sample"),
+        ] {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(
+                dir.join("package.json"),
+                serde_json::json!({
+                    "publisher": publisher, "name": name, "version": "1.0.0",
+                    "main": "./entry.cjs", "activationEvents": ["onLanguage:python"]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(dir.join("entry.cjs"), "exports.activate = () => {};").unwrap();
+        }
+        let found = ExtensionRegistry::scan_with_defaults(&[root.path().to_owned()]);
+        let disabled = std::env::var("SIDEX_DISABLE_EXTENSION_IDS").unwrap_or_default();
+        let expected = ["ms-python.python", "ms-python.vscode-pylance"]
+            .into_iter()
+            .filter(|id| !disabled.split(',').any(|item| item.trim() == *id))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[test]

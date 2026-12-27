@@ -9,6 +9,7 @@ import { prepareBunVscodeShim, cleanupBunVscodeShim } from '../../src-tauri/exte
 function run(directory) {
   const source = fs.realpathSync(directory);
   const manifest = JSON.parse(fs.readFileSync(path.join(source, 'package.json'), 'utf8'));
+  const id = (manifest.publisher + '.' + manifest.name).toLowerCase();
   assert.ok(manifest.main, 'Expected a desktop extension directory with a main entry point');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sidex-plugin-'));
   const project = path.join(tmp, 'project');
@@ -40,12 +41,18 @@ function run(directory) {
     fs.writeFileSync(path.join(project, 'site.css'), '.style {color: red;}');
     fs.writeFileSync(path.join(project, 'index.html'), '<div class="style"></div>');
     fs.writeFileSync(path.join(project, 'index.ts'), manifest.name === 'path-autocomplete' ? "import './ca" : "import './");
+    if (id === 'ms-python.python') {
+      const python = Bun.which('python3') || Bun.which('python');
+      assert.ok(python, 'The Python extension smoke test requires Python 3 with venv');
+      const venv = Bun.spawnSync([python, '-m', 'venv', '--without-pip', '.venv'], { cwd: project, env, timeout: 15000 });
+      assert.equal(venv.exitCode, 0, venv.stderr.toString());
+      fs.writeFileSync(path.join(project, 'demo.py'), 'def greet(name):\n    return name.upper()\ngreet("SideX")\ngre\n');
+    }
     shim = prepareBunVscodeShim();
     const child = Bun.spawnSync([process.execPath, '--no-install', path.join(import.meta.dir, 'worker.cjs'), extension], {
       cwd: project, timeout: 30000,
       env: { ...env, SIDEX_BUN_SHIM_DIR: shim.root, NODE_PATH: shim.modules },
     });
-    const id = (manifest.publisher + '.' + manifest.name).toLowerCase();
     const line = child.stdout.toString().split('\n').find(l => l.startsWith('PASS ' + id + ' '));
     assert.ok(child.exitCode === 0 && line, id + ' failed or timed out\n' + child.stderr.toString().slice(-2000));
     console.log(line);

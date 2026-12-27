@@ -7,7 +7,7 @@ import { IWorkingCopyFileService, type SourceTargetPair } from '../../../service
 import { decodeBase64 } from '../../../../base/common/buffer.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
 import { startupSpan } from '../../../../../startup-log.js';
-import { DeferredPromise, raceCancellation, raceTimeout, Sequencer } from '../../../../base/common/async.js';
+import { DeferredPromise, raceCancellation, raceTimeout, Sequencer, SequencerByKey } from '../../../../base/common/async.js';
 import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
 import { DisposableMap, Disposable, IDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
@@ -25,6 +25,7 @@ import { columnToEditorGroup, editorGroupToColumn } from '../../../services/edit
 import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IUserActivityService } from '../../../services/userActivity/common/userActivityService.js';
 import { ExtensionEditorTabs } from './extensionEditorTabs.js';
+import { ExtensionQuickInputs } from './tauriExtensionQuickInput.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { ILanguageConfigurationService } from '../../../../editor/common/languages/languageConfigurationRegistry.js';
 import type { LanguageConfiguration } from '../../../../editor/common/languages/languageConfiguration.js';
@@ -70,7 +71,7 @@ import {
 	SymbolKind,
 } from '../../../../editor/common/languages.js';
 import type { LanguageSelector } from '../../../../editor/common/languageSelector.js';
-import { URI } from '../../../../base/common/uri.js';
+import { URI, type UriComponents } from '../../../../base/common/uri.js';
 import { Range } from '../../../../editor/common/core/range.js';
 import {
 	bootstrapExtensionPlatform,
@@ -94,11 +95,11 @@ import {
 import { ProviderRequestQueue } from './providerRequestQueue.js';
 import { DocumentSyncQueue } from './documentSyncQueue.js';
 import { listen } from '@tauri-apps/api/event';
-import { ITerminalService, ITerminalGroupService } from '../../terminal/browser/terminal.js';
+import { ITerminalService, ITerminalGroupService, type ITerminalInstance } from '../../terminal/browser/terminal.js';
 import { INotificationService, NotificationPriority, Severity as _Severity } from '../../../../platform/notification/common/notification.js';
 import { IProgressService, ProgressLocation } from '../../../../platform/progress/common/progress.js';
 import { IOpenerService } from '../../../../platform/opener/common/opener.js';
-import { IDebugService } from '../../debug/common/debug.js';
+import { IDebugService, type IConfig } from '../../debug/common/debug.js';
 import { IDialogService, IFileDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
 import { IWebviewWorkbenchService } from '../../webviewPanel/browser/webviewWorkbenchService.js';
@@ -205,6 +206,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _documentsSyncInitialized = false;
 	private _activeEditorSyncInitialized = false;
 	private _tabGroups: ExtensionEditorTabs | undefined;
+	private _quickInputs: ExtensionQuickInputs | undefined;
 	private _updateTrackedEditors: (() => void) | undefined;
 	private _initialEditorsDeltaSent = false;
 	private _trackedEditors = new Map<string, { editor: ICodeEditor; uri: string; listeners: IDisposable[] }>();
@@ -1244,6 +1246,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private _rejectPending(reason: string): void {
+		this._quickInputs?.dispose();
+		this._quickInputs = undefined;
 		for (const [, cb] of this._pendingCallbacks) {
 			clearTimeout(cb.timeoutHandle);
 			cb.reject(new Error(`ExtHost request '${cb.type}' failed: ${reason}`));
@@ -1404,6 +1408,13 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				});
 				break;
 			}
+			case 'quickInput':
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
+				this._quickInputs ??= new ExtensionQuickInputs(this.instantiationService, params => {
+					this._send({ type: 'quickInputEvent', params });
+				});
+				this._quickInputs.handle(msg);
+				break;
 			case 'showQuickPick':
 				this._onShowQuickPick(msg.id, msg.items, msg.options);
 				break;
@@ -1460,16 +1471,12 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._onProgress(msg);
 				break;
 			case 'createTerminal':
-				this._onCreateTerminal(msg);
-				break;
 			case 'terminalSendText':
-				this._onTerminalSendText(msg.terminalId, msg.text, msg.addNewLine);
-				break;
 			case 'terminalShow':
-				this._onTerminalShow(msg.terminalId);
-				break;
 			case 'terminalDispose':
-				this._onTerminalDispose(msg.terminalId);
+				// Extensions can send activation and run commands before createTerminal resolves.
+				void this._terminalOperations.queue(msg.terminalId, () => this._onTerminalMessage(msg))
+					.catch(error => this.logService.warn(`[ExtHost] ${msg.type} failed:`, error));
 				break;
 			case 'createWebviewPanel':
 				this._onCreateWebviewPanel(msg);
@@ -1518,7 +1525,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this.logService.trace(`[ExtHost] treeViewReveal: ${msg.viewId}`);
 				break;
 			case 'startDebugging':
-				this._onStartDebugging(msg.folder, msg.config);
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
+				void this._onStartDebugging(msg);
 				break;
 			case 'stopDebugging':
 				this._onStopDebugging(msg.sessionId);
@@ -1668,7 +1676,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			this.logService.info(`[ExtHost] CMD INVOKE: ${commandId}`);
 			return this._request('executeCommand', { command: commandId, args: args.map(a => {
 				try { return JSON.parse(JSON.stringify(a)); } catch { return String(a); }
-			}) });
+			}) }, commandId === 'python.setInterpreter' ? { timeoutMs: 120000 } : undefined);
 		});
 		this._registeredCommands.set(commandId, disposable);
 	}
@@ -2978,6 +2986,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 		this._activeEditorSyncInitialized = true;
 		this._register(this.workspaceContextService.onDidChangeWorkspaceFolders(() => this._sendWorkspaceFolders()));
+		this._register(this.configurationService.onDidChangeConfiguration(event => {
+			if (this._connected && (event.affectsConfiguration('python') || event.affectsConfiguration('python-envs'))) {
+				this._sendPythonSettings();
+			}
+		}));
 		this._register(this.editorService.onDidActiveEditorChange(() => {
 			if (this._connected) {
 				this._sendActiveEditor();
@@ -2986,9 +2999,30 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private _sendWorkspaceFolders(): void {
+		// A workspaceContains activation can read settings as soon as initialize arrives.
+		this._sendPythonSettings();
 		const workspaceFolders = this.workspaceContextService.getWorkspace().folders
 			.filter(folder => folder.uri.scheme === 'file').map(folder => folder.uri.fsPath);
 		this._send({ id: this._nextId(), type: 'initialize', params: { workspaceFolders } });
+	}
+
+	private _sendPythonSettings(): void {
+		const { user, workspace, workspaceFolder } = this.configurationService.keys();
+		// keys() has no resource argument, so folder-only settings must be collected separately.
+		const folderKeys = this.configurationService.getConfigurationData()?.folders.flatMap(([, model]) => model.keys) ?? [];
+		const keys = [...new Set([...user, ...workspace, ...workspaceFolder, ...folderKeys])]
+			.filter(key => key.startsWith('python.') || key.startsWith('python-envs.'));
+		const resources = this.workspaceContextService.getWorkspace().folders
+			.map(folder => folder.uri).filter(uri => uri.scheme === 'file');
+		const scopes = [undefined, ...resources].map(resource => ({
+			folder: resource?.fsPath,
+			settings: Object.fromEntries(keys.map(key => {
+				const { value, defaultValue, userValue, workspaceValue, workspaceFolderValue } =
+					this.configurationService.inspect(key, { resource });
+				return [key, { value, defaultValue, globalValue: userValue, workspaceValue, workspaceFolderValue }];
+			})),
+		}));
+		this._send({ type: 'setConfiguration', params: { scopes } });
 	}
 
 	private _sendActiveEditor(): void {
@@ -3627,7 +3661,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 	}
 
-	private _extTerminals = new Map<string, any>();
+	private _extTerminals = new Map<string, ITerminalInstance>();
+	private readonly _terminalOperations = new SequencerByKey<string>();
 
 	private async _onShowOpenDialog(reqId: number, options: any): Promise<void> {
 		try {
@@ -3687,8 +3722,10 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _onProgress(_msg: any): void {
 	}
 
-	private async _onCreateTerminal(msg: any): Promise<void> {
-		try {
+	private async _onTerminalMessage(msg: any): Promise<void> {
+		if (this._store.isDisposed) { return; }
+		const id = msg.terminalId;
+		if (msg.type === 'createTerminal') {
 			const location = msg.location?.viewColumn !== undefined
 				? { splitActiveTerminal: false }
 				: undefined;
@@ -3705,44 +3742,56 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				},
 				location,
 			});
-			if (instance) {
-				this._extTerminals.set(msg.terminalId, instance);
-				if (!msg.hideFromUser) {
-					this.terminalGroupService.showPanel(true);
-				}
+			if (this._store.isDisposed) {
+				instance.dispose();
+				return;
 			}
-		} catch (e) {
-			this.logService.warn(`[ExtHost] createTerminal failed:`, e);
+			this._extTerminals.set(id, instance);
+			instance.onDisposed(() => {
+				if (this._extTerminals.get(id) === instance) { this._extTerminals.delete(id); }
+			});
+			if (!msg.hideFromUser) {
+				await this.terminalGroupService.showPanel(false);
+			}
+			return;
 		}
-	}
 
-	private _onTerminalSendText(id: string, text: string, addNewLine: boolean): void {
 		const instance = this._extTerminals.get(id);
-		if (instance) {
-			instance.sendText(text, addNewLine);
+		if (!instance) { return; }
+		switch (msg.type) {
+			case 'terminalSendText':
+				await instance.sendText(msg.text, msg.addNewLine);
+				break;
+			case 'terminalShow':
+				this.terminalService.setActiveInstance(instance);
+				await this.terminalGroupService.showPanel(!msg.preserveFocus);
+				break;
+			case 'terminalDispose':
+				this._extTerminals.delete(id);
+				instance.dispose();
+				break;
 		}
 	}
 
-	private _onTerminalShow(id: string): void {
-		const instance = this._extTerminals.get(id);
-		if (instance) {
-			this.terminalGroupService.showPanel(true);
-		}
-	}
-
-	private _onTerminalDispose(id: string): void {
-		const instance = this._extTerminals.get(id);
-		if (instance) {
-			instance.dispose();
-			this._extTerminals.delete(id);
-		}
-	}
-
-	private async _onStartDebugging(_folder: any, config: any): Promise<void> {
+	private async _onStartDebugging(msg: {
+		requestId: number;
+		folder?: UriComponents;
+		config: IConfig | string;
+		noDebug?: boolean;
+		parentSessionId?: string;
+	}): Promise<void> {
+		const socket = this._ws;
+		let value: boolean | { error: string };
 		try {
-			await this.debugService.startDebugging(undefined, config);
+			const launch = this.debugService.getConfigurationManager().getLaunch(URI.revive(msg.folder));
+			const parentSession = msg.parentSessionId ? this.debugService.getModel().getSession(msg.parentSessionId) : undefined;
+			value = await this.debugService.startDebugging(launch, msg.config, { noDebug: msg.noDebug, parentSession });
 		} catch (e) {
 			this.logService.warn(`[ExtHost] startDebugging failed:`, e);
+			value = { error: e instanceof Error ? e.message : String(e) };
+		}
+		if (socket === this._ws && msg.requestId !== undefined) {
+			this._send({ type: 'messageResponse', params: { requestId: msg.requestId, value } });
 		}
 	}
 

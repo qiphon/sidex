@@ -71,6 +71,41 @@ host.on('event', event => {
 async function exercise(id) {
   const hasProvider = name => send('getProviderCapabilities', {}).result[name]?.length;
   switch (id) {
+    case 'ms-python.python': {
+      const uri = vs.window.activeTextEditor.document.uri.toString();
+      const api = vs.extensions.getExtension(id).exports;
+      await api.ready;
+      await api.environments.refreshEnvironments();
+      const selection = vs.commands.executeCommand('python.setInterpreter');
+      let picker, item;
+      await until(() => {
+        picker = events.findLast(e => e.type === 'quickInput' && e.update?.items)?.update;
+        item = picker?.items.find(i => i.handle && (i.label + ' ' + i.description).includes('.venv'));
+        return item;
+      }, 'Project .venv missing from interpreter picker');
+      send('quickInputEvent', {sessionId:picker.id, event:'selection', value:[item.handle]});
+      send('quickInputEvent', {sessionId:picker.id, event:'accept'});
+      await selection;
+      // Resolving the new environment may finish after the picker has closed.
+      let executable;
+      await until(async () => {
+        const active = await vs.commands.executeCommand('python.interpreterPath', {workspaceFolder:root, type:'debugpy'});
+        executable = active.replace(/^"(.+)"$/, '$1');
+        return path.isAbsolute(executable) && path.relative(root, executable).split(path.sep)[0] === '.venv';
+      }, 'The selected interpreter was not resolved');
+      assert.equal(path.relative(root, executable).split(path.sep)[0], '.venv');
+      await until(() => hasProvider('definition') && hasProvider('completion'), 'Missing Python language providers');
+      await until(async () => {
+        const definitions = await provide('provideDefinition', {uri, position:{line:2,character:2}});
+        return definitions?.some(d => d.uri === uri && d.range.start.line === 0);
+      }, 'Expected the definition of greet on line 1');
+      const list = await provide('provideCompletionItems', {uri, position:{line:3,character:3}});
+      assert.ok(list?.items?.some(i => i.label === 'greet'), 'Expected greet completion');
+      await vs.commands.executeCommand('python.execInTerminal');
+      await until(() => events.some(e => e.type === 'terminalSendText' && e.text.includes(executable) &&
+        e.text.includes('demo.py')), 'Run command did not use the selected interpreter');
+      return 'project .venv, debug interpreter, definition, completion and terminal command';
+    }
     case 'huizhou.githd':
       await until(() => events.some(e => e.type === 'startFileWatch' && e.paths.some(p => path.basename(p) === '.git')), 'Git repository not discovered');
       await vs.commands.executeCommand('githd.viewLineHistory');
@@ -125,7 +160,9 @@ async function exercise(id) {
 async function main() {
   host.initialize();
   send('initialize', {workspaceFolders:[root]});
-  const documentUri = open('card.ts', 'typescript');
+  const python = fs.existsSync(path.join(root, 'demo.py'));
+  if (python) send('setConfiguration', {settings:{'python.languageServer':'Jedi'}});
+  const documentUri = python ? open('demo.py', 'python') : open('card.ts', 'typescript');
   const selections = [{anchor:{line:1,character:0},active:{line:1,character:5}}];
   send('editorsDelta', {addedEditors:[{id:'main', documentUri, selections}], newActiveEditor:'main'});
   const load = await send('loadExtension', {extensionPath:process.argv[2]});

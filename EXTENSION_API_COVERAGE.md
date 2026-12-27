@@ -40,6 +40,13 @@ extension directories, for example
 bun tests/extension-smoke/installed.mjs ~/.vscode/extensions/huizhou.githd-2.5.7 ~/.vscode/extensions/pranaygp.vscode-css-peek-4.5.1
 ```
 
+For Microsoft Python, pass the directory containing the extension's
+`package.json`. The test needs Python 3 with `venv` on PATH and a build of
+the extension that includes Jedi. It creates a temporary `.venv` without
+pip and checks the interpreter returned to the debugger, language features
+and the command sent to the terminal. It does not install packages or run
+the terminal command.
+
 The [runner](tests/extension-smoke/installed.mjs) loads the real extension
 into the SideX host. A [test peer](tests/extension-smoke/worker.cjs) answers
 workbench messages. These checks stop at the workbench boundary. They cannot
@@ -48,6 +55,7 @@ IDs receive an activation check only.
 
 | Extension and tested version | Result observed |
 | --- | --- |
+| Microsoft Python 2026.14.0 (source build on Linux) | Selected the project `.venv`, returned its interpreter for debugging and sent a run command using that executable. Jedi completed `greet` and found its definition. |
 | GitHD 2.5.7 | View Line History on line 2 produced a virtual document containing both commits after the loading document changed. |
 | Git Graph 1.30.0 | The view command generated webview HTML. |
 | Partial Diff 1.4.6 | Marking and comparing two selections dispatched `vscode.diff`. |
@@ -63,7 +71,8 @@ VS Code's zero-based selection coordinates.
 
 ## Remaining gaps
 
-- **Installation and startup.** The desktop scan still filters specific extensions, including Copilot, Swift, built-in authentication providers and, by default, Pylance. See [desktop scan](src-tauri/src/commands/extension_platform.rs) and [registry](crates/sidex-extensions/src/registry.rs). Passing a directory directly to the smoke runner bypasses discovery.
+- **Installation and startup.** The desktop scan still filters specific extensions, including Copilot, Swift and built-in authentication providers. Installed Pylance is discoverable by default and can be excluded with `SIDEX_DISABLE_EXTENSION_IDS=ms-python.vscode-pylance`. See [desktop scan](src-tauri/src/commands/extension_platform.rs) and [registry](crates/sidex-extensions/src/registry.rs). Passing a directory directly to the smoke runner bypasses discovery.
+- **Python.** [Discovery tests](tests/release/python-extension-discovery.test.mjs) use fixture extensions. The installed Python test uses Jedi and does not verify Pylance. The host reads user, workspace and folder settings for `python` and `python-envs`. Changes made through the shim's configuration update API stay in memory and can be replaced by the next workbench settings snapshot.
 - **Terminal and debugger.** Desktop terminal focus, shell integration and exit events need end-to-end coverage. Debug focus tests do not validate launching external adapters or native dependencies on each OS.
 - **Notebooks.** Host serialization and document edits have coverage. Desktop editor synchronization, kernel execution, mixed text and notebook edits and untitled saves remain incomplete.
 - **Chat and language models.** The host does not supply a working language model or the full chat session and language model proxy proposals required by some extensions. Permission to use a proposed API alone cannot supply the implementation.

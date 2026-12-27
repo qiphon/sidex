@@ -1,7 +1,7 @@
 import { test } from 'bun:test';
 
 // Isolate the workbench extension point handlers and desktop globals from other tests.
-function workbench(body, desktop = true) {
+function workbench(body, desktop = true, platform = process.platform) {
   const child = Bun.spawnSync([process.execPath, '-e', `
     import assert from 'node:assert/strict';
     globalThis.window = globalThis;
@@ -9,6 +9,7 @@ function workbench(body, desktop = true) {
     globalThis.document = Object.assign(new EventTarget(), { hasFocus: () => true });
     globalThis.addEventListener = globalThis.removeEventListener = () => {};
     globalThis.MouseEvent = class extends Event {};
+    globalThis.vscode = { process: { platform: ${JSON.stringify(platform)}, env: {}, cwd: () => '/' } };
     const calls = [];
     const listeners = new Map();
     globalThis.__SIDEX_TAURI__ = ${desktop};
@@ -17,6 +18,7 @@ function workbench(body, desktop = true) {
       event: { listen: async (name, cb) => { listeners.set(name, cb); return () => listeners.delete(name); } }
     };
     const { URI } = await import('./src/vs/base/common/uri.ts');
+    const { AbstractVariableResolverService } = await import('./src/vs/workbench/services/configurationResolver/common/variableResolver.ts');
     const { AdapterManager } = await import('./src/vs/workbench/contrib/debug/browser/debugAdapterManager.ts');
     const { Debugger } = await import('./src/vs/workbench/contrib/debug/common/debugger.ts');
     const { debuggersExtPoint, breakpointsExtPoint } = await import('./src/vs/workbench/contrib/debug/common/debugSchemas.ts');
@@ -35,6 +37,8 @@ function workbench(body, desktop = true) {
         invokeFunction: fn => fn({ get: () => terminal })
       },
       configurationService: { getValue: key => key === 'debug' ? {} : undefined },
+      configurationResolverService: new AbstractVariableResolverService({}),
+      fileService: { async stat() { return { isDirectory: false }; } },
       extensionService: { extensions: [] },
       debuggerWhenKeys: new Set(), debuggers: [], debugAdapterFactories: new Map(),
       debuggersAvailable: { set(value) { this.value = value; } },
@@ -159,6 +163,44 @@ test('the manifest default does not force a missing python alias, and launch set
   `);
 });
 
+for (const platform of ['darwin', 'linux', 'win32']) {
+  test(`debugpy launches a workspace-relative virtual environment on ${platform}`, () => {
+    workbench(`
+      debuggersExtPoint.acceptUsers([debugpy]);
+      const folder = { uri: URI.file('${platform === 'win32' ? 'C:' : ''}/Work/My Project') };
+      const env = URI.joinPath(folder.uri, '.venv');
+      const interpreter = URI.joinPath(env, '${platform === 'win32' ? 'Scripts' : 'bin'}', '${platform === 'win32' ? 'python.exe' : 'python'}');
+      manager.fileService.stat = async uri => ({ isDirectory: uri.fsPath === env.fsPath });
+      for (const value of ['\${workspaceFolder}/.venv', '.venv']) {
+        manager.configurationService.inspect = () => ({ value, workspaceFolderValue: value });
+        const config = { type: 'debugpy', request: 'launch', program: 'main.py' };
+        const configuration = await manager.substituteVariables('debugpy', folder, config);
+        assert.equal(configuration.python, interpreter.fsPath);
+        assert.equal(config.python, undefined);
+        const adapter = manager.createDebugAdapter({ configuration });
+        await adapter.startSession();
+        assert.equal(calls.at(-1).options.executable, interpreter.fsPath);
+        await adapter.stopSession();
+      }
+    `, true, platform);
+  });
+}
+
+test('explicit Python launch paths bypass the default and bare commands still use PATH', () => {
+  workbench(`
+    debuggersExtPoint.acceptUsers([python]);
+    const folder = { uri: URI.file('/workspace') };
+    const resolve = config => manager.substituteVariables('python', folder, { type: 'python', request: 'launch', ...config });
+    const value = '\${workspaceFolder}/.venv';
+    manager.configurationService.inspect = () => ({ value, workspaceValue: value });
+    manager.fileService.stat = async () => ({ isDirectory: true });
+    assert.deepEqual((await resolve({ python: ['/custom', '-X', 'utf8'] })).python, ['/custom', '-X', 'utf8']);
+    assert.equal((await resolve({ pythonPath: '/legacy' })).python, undefined);
+    manager.configurationService.inspect = () => ({ value: 'python3', userValue: 'python3' });
+    assert.equal((await resolve({})).python, 'python3');
+  `);
+});
+
 test('desktop refuses shell expansion and external terminal requests without executing them', () => {
   workbench(`
     debuggersExtPoint.acceptUsers([debugpy]);
@@ -177,4 +219,30 @@ test('native interpreter launch failures reach the debug dialog as an Error with
     await assert.rejects(adapter.startSession(), error => error instanceof Error && error.message.includes('No such file'));
     assert.equal(listeners.size, 0);
   `);
+});
+
+test('debugging uses the active Python extension selection before the initial default path', () => {
+  workbench(`
+    const { CommandsRegistry } = await import('./src/vs/platform/commands/common/commands.ts');
+    debuggersExtPoint.acceptUsers([python, debugpy]);
+    const folder = { uri: URI.file('/work/my project') };
+    const active = URI.joinPath(folder.uri, '.venv', 'bin', 'python').fsPath;
+    const resolve = config => manager.substituteVariables('debugpy', folder, { type: 'debugpy', request: 'launch', ...config });
+    manager.configurationService.inspect = () => ({ value: 'python3', userValue: 'python3' });
+    const command = CommandsRegistry.registerCommand('python.interpreterPath', () => {});
+    const requests = [];
+    manager.commandService = { async executeCommand(name, args) {
+      requests.push([name, args]);
+      return '"' + active + '"';
+    } };
+    assert.equal((await resolve({})).python, active);
+    assert.equal((await resolve({ python: '/explicit' })).python, '/explicit');
+    assert.equal((await resolve({ pythonPath: '/legacy' })).python, undefined);
+    assert.deepEqual(requests, [['python.interpreterPath', { workspaceFolder: folder.uri.fsPath, type: 'debugpy' }]]);
+    manager.commandService.executeCommand = async () => { throw new Error('host disconnected'); };
+    assert.equal((await resolve({})).python, 'python3');
+    manager.commandService.executeCommand = async () => 'python';
+    assert.equal((await resolve({})).python, 'python3');
+    command.dispose();
+  `, true, 'linux');
 });

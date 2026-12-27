@@ -528,24 +528,7 @@ pub fn extension_search_paths(app: &AppHandle) -> Vec<PathBuf> {
 }
 
 pub fn scan_extensions(app: &AppHandle, paths: &[PathBuf]) -> Vec<ExtensionManifest> {
-    let mut disable_ids: HashSet<String> = std::env::var("SIDEX_DISABLE_EXTENSION_IDS")
-        .unwrap_or_else(|_| "ms-python.vscode-pylance".to_string())
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-
-    for id in &[
-        "GitHub.copilot",
-        "GitHub.copilot-chat",
-        "sswg.swift-lang",
-        "vscode.github-authentication",
-        "vscode.microsoft-authentication",
-    ] {
-        disable_ids.insert(id.to_string());
-    }
-
+    let disable_ids = sidex_extensions::ExtensionRegistry::disabled_extension_ids();
     let disable_prefixes = ["anysphere.cursor", "cursor."];
 
     let mut by_id: HashMap<String, ExtensionManifest> = HashMap::new();

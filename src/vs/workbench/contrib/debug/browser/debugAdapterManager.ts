@@ -19,6 +19,7 @@ import { ICommandService } from '../../../../platform/commands/common/commands.j
 import { IConfigurationService, isConfigured } from '../../../../platform/configuration/common/configuration.js';
 import { IContextKey, IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
+import { IFileService } from '../../../../platform/files/common/files.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import {
 	Extensions as JSONExtensions,
@@ -51,6 +52,7 @@ import { breakpointsExtPoint, debuggersExtPoint, launchSchema, presentationSchem
 import { TaskDefinitionRegistry } from '../../tasks/common/taskDefinitionRegistry.js';
 import { ITaskService } from '../../tasks/common/taskService.js';
 import { launchSchemaId } from '../../../services/configuration/common/configuration.js';
+import { IConfigurationResolverService } from '../../../services/configurationResolver/common/configurationResolver.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
 import { ILifecycleService, LifecyclePhase } from '../../../services/lifecycle/common/lifecycle.js';
@@ -83,6 +85,8 @@ export class AdapterManager extends Disposable implements IAdapterManager {
 		private readonly delegate: IAdapterManagerDelegate,
 		@IEditorService private readonly editorService: IEditorService,
 		@IConfigurationService private readonly configurationService: IConfigurationService,
+		@IConfigurationResolverService private readonly configurationResolverService: IConfigurationResolverService,
+		@IFileService private readonly fileService: IFileService,
 		@IQuickInputService private readonly quickInputService: IQuickInputService,
 		@IInstantiationService private readonly instantiationService: IInstantiationService,
 		@ICommandService private readonly commandService: ICommandService,
@@ -319,7 +323,14 @@ export class AdapterManager extends Disposable implements IAdapterManager {
 	substituteVariables(debugType: string, folder: IWorkspaceFolder | undefined, config: IConfig): Promise<IConfig> {
 		if (this.usesTauriPython(debugType)) {
 			const setting = this.configurationService.inspect<string>('python.defaultInterpreterPath', { resource: folder?.uri });
-			return Promise.resolve(pythonConfiguration(config, isConfigured(setting) ? setting.value : undefined, folder?.uri));
+			return pythonConfiguration(
+				config,
+				isConfigured(setting) ? setting.value : undefined,
+				folder,
+				this.configurationResolverService,
+				this.fileService,
+				this.commandService
+			);
 		}
 		const factory = this.debugAdapterFactories.get(debugType);
 		if (factory) {

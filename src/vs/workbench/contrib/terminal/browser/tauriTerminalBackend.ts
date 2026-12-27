@@ -37,6 +37,7 @@ import type { IProcessDetails } from '../../../../platform/terminal/common/termi
 import type { IProcessEnvironment } from '../../../../base/common/platform.js';
 import { IWorkbenchContribution } from '../../../common/contributions.js';
 import { ITerminalInstanceService, ITerminalService } from './terminal.js';
+import { ITaskService } from '../../tasks/common/taskService.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
@@ -508,7 +509,8 @@ export class TauriTerminalBackendContribution implements IWorkbenchContribution 
 		@IInstantiationService instantiationService: IInstantiationService,
 		@ITerminalInstanceService terminalInstanceService: ITerminalInstanceService,
 		@ITerminalService terminalService: ITerminalService,
-		@IConfigurationService configurationService: IConfigurationService
+		@IConfigurationService configurationService: IConfigurationService,
+		@ITaskService taskService: ITaskService
 	) {
 		if (!(globalThis as any).__SIDEX_TAURI__) {
 			return;
@@ -518,6 +520,8 @@ export class TauriTerminalBackendContribution implements IWorkbenchContribution 
 		Registry.as<ITerminalBackendRegistry>(TerminalExtensions.Backend).registerTerminalBackend(backend);
 		terminalInstanceService.didRegisterBackend(backend);
 		terminalService.registerProcessSupport(true);
+		// The task service checks virtualWorkspace, which is bound after BlockStartup.
+		void backend.whenReady.then(() => taskService.registerSupportedExecutions(undefined, true));
 
 		this._setDefaultProfile(backend, configurationService);
 	}

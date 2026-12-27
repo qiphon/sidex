@@ -609,7 +609,7 @@ class ClientConnection {
 
 function scanExtensionsFallback(searchPaths) {
   const disableIds = new Set(
-    (process.env.SIDEX_DISABLE_EXTENSION_IDS || 'ms-python.vscode-pylance')
+    (process.env.SIDEX_DISABLE_EXTENSION_IDS || '')
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean),
