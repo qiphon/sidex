@@ -26,11 +26,11 @@ export async function readLineBlame(run: RunGit, file: string, line: number, tex
 }
 
 export function historyMarkdown(info: LineBlame, stats: string): MarkdownString[] {
-	const header = new MarkdownString().appendMarkdown(`\`${info.hash.slice(0, 7)}\`  `)
+	const header = new MarkdownString().appendMarkdown(`\`${info.hash.slice(0, 9)}\`  *`)
 		.appendText(info.author)
 		.appendText(info.email ? ` <${info.email}>` : '')
 		.appendText(` (${new Date(info.time).toLocaleDateString()})`)
-		.appendMarkdown('\n\n**').appendText(info.subject).appendMarkdown('**');
+		.appendMarkdown('*\n\n### ').appendText(info.subject);
 
 	// --numstat -z --no-renames emits two counts followed by an unquoted path.
 	const rows = stats.split('\0').filter(Boolean);
@@ -48,5 +48,6 @@ export function historyMarkdown(info: LineBlame, stats: string): MarkdownString[
 	if (rows.length > files.length) {
 		lines.push(`… (+${rows.length - files.length})`);
 	}
-	return [header, new MarkdownString('*Committed Files*\n').appendCodeblock('plaintext', lines.join('\n'))];
+	// Match GitHD's highlighting for the path and change-count columns.
+	return [header, new MarkdownString('---\n\n*Committed Files*\n').appendCodeblock('typescript', lines.join('\n'))];
 }

@@ -1,18 +1,115 @@
-import { RunOnceScheduler } from '../../../../base/common/async.js';
+import { raceTimeout, RunOnceScheduler } from '../../../../base/common/async.js';
+import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { fromNow } from '../../../../base/common/date.js';
 import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
 import { isEqual, isEqualOrParent, relativePath } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
-import { isCodeEditor } from '../../../../editor/browser/editorBrowser.js';
+import { ICodeEditor, IEditorMouseEvent, isCodeEditor } from '../../../../editor/browser/editorBrowser.js';
 import { ICodeEditorService } from '../../../../editor/browser/services/codeEditorService.js';
 import { Range } from '../../../../editor/common/core/range.js';
+import { IModelDecoration } from '../../../../editor/common/model.js';
 import { ILanguageFeaturesService } from '../../../../editor/common/services/languageFeatures.js';
+import { getHoverProviderResultsAsAsyncIterable } from '../../../../editor/contrib/hover/browser/getHover.js';
+import { HoverStartSource } from '../../../../editor/contrib/hover/browser/hoverOperation.js';
+import { HoverAnchor, HoverForeignElementAnchor, HoverParticipantRegistry } from '../../../../editor/contrib/hover/browser/hoverTypes.js';
+import { MarkdownHover, MarkdownHoverParticipant } from '../../../../editor/contrib/hover/browser/markdownHoverParticipant.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
 import { historyMarkdown, readLineBlame, RunGit } from './gitLineHistory.js';
 
 const decoration = 'sidex-git-line-history';
+
+interface LineAnnotation {
+	range: Range;
+	text: string;
+	author: string;
+	contents: () => Promise<ReturnType<typeof historyMarkdown>>;
+}
+
+// Monaco can report CSS ::after text as empty space or as the last code token.
+// Anchor the hover to the decoration itself, independently of the text hit test.
+const annotations = new WeakMap<ICodeEditor, LineAnnotation>();
+
+class LineHistoryAnchor extends HoverForeignElementAnchor {
+	constructor(owner: LineHistoryHover, readonly annotation: LineAnnotation, readonly extension: boolean, mouse: IEditorMouseEvent) {
+		super(10, owner, annotation.range, mouse.event.posx, mouse.event.posy, false);
+	}
+
+	override equals(other: HoverAnchor): boolean {
+		return other instanceof LineHistoryAnchor && this.annotation === other.annotation && this.extension === other.extension;
+	}
+}
+
+class LineHistoryHover extends MarkdownHoverParticipant {
+	suggestHoverAnchor(mouse: IEditorMouseEvent): HoverAnchor | null {
+		const current = annotations.get(this._editor);
+		const element = mouse.event.target;
+		if (!current || element?.tagName !== 'SPAN' || element.hasChildNodes()) {
+			return null;
+		}
+		const match = this._editor.getLineDecorations(current.range.startLineNumber)?.find(d =>
+			d.range.equalsRange(current.range) && d.options.afterContentClassName?.split(' ').every(name => element.classList.contains(name)));
+		if (match?.options.description === decoration) {
+			return new LineHistoryAnchor(this, current, false, mouse);
+		}
+		if (match?.options.description === 'sidex-exthost' && !match.options.hoverMessage) {
+			// Other extensions can also put diagnostics or hints at the end of this line.
+			const text = getComputedStyle(element, '::after').content;
+			if (text.includes(current.author) && text.includes('•')) {
+				return new LineHistoryAnchor(this, current, true, mouse);
+			}
+		}
+		return null;
+	}
+
+	override computeSync(): MarkdownHover[] {
+		return [];
+	}
+
+	override async *computeAsync(anchor: HoverAnchor, _decorations: IModelDecoration[], _source: HoverStartSource, token: CancellationToken): AsyncIterable<MarkdownHover> {
+		if (!(anchor instanceof LineHistoryAnchor) || annotations.get(this._editor) !== anchor.annotation) {
+			return;
+		}
+		// Keep GitHD's interactive history links when available. A stalled provider
+		// must not prevent the local Git result from reaching the hover widget.
+		const provided = anchor.extension ? await this.extensionHistory(anchor, token) : undefined;
+		if (token.isCancellationRequested || annotations.get(this._editor) !== anchor.annotation) {
+			return;
+		}
+		const contents = provided?.files ? [provided.header, provided.files] : await anchor.annotation.contents();
+		if (provided && !provided.files) {
+			contents[0] = provided.header;
+		}
+		if (!token.isCancellationRequested && annotations.get(this._editor) === anchor.annotation) {
+			yield new MarkdownHover(this, anchor.range, contents, false, 0);
+		}
+	}
+
+	private async extensionHistory(anchor: LineHistoryAnchor, token: CancellationToken) {
+		const model = this._editor.getModel();
+		if (!model) { return undefined; }
+		const source = new CancellationTokenSource(token);
+		const results = getHoverProviderResultsAsAsyncIterable(this._languageFeaturesService.hoverProvider, model, anchor.range.getEndPosition(), source.token);
+		const findHistory = async () => {
+			for await (const { hover } of results) {
+				const header = hover.contents.find(part => part.value.includes('command:githd.openCommit'));
+				if (header) {
+					const files = hover.contents.find(part => part !== header && part.value.includes('Committed Files'));
+					return { header, files };
+				}
+			}
+			return undefined;
+		};
+		try {
+			return await raceTimeout(findHistory(), 300);
+		} finally {
+			source.dispose(true);
+		}
+	}
+}
+
+HoverParticipantRegistry.register(LineHistoryHover);
 
 export class GitLineHistoryController extends Disposable {
 	private readonly session = this._register(new DisposableStore());
@@ -57,7 +154,7 @@ export class GitLineHistoryController extends Disposable {
 
 		let generation = 0;
 		let line = editor.getPosition()?.lineNumber;
-		let annotation: { range: Range; text: string; contents: () => Promise<ReturnType<typeof historyMarkdown>> } | undefined;
+		let annotation: LineAnnotation | undefined;
 		let visible = false;
 
 		// A Git extension (e.g. GitHD) may finish loading after the native annotation.
@@ -91,17 +188,22 @@ export class GitLineHistoryController extends Disposable {
 			let stats: Promise<string | undefined> | undefined;
 			annotation = {
 				range: new Range(line, column, line, column),
+				author: info.author,
 				text: `\u00a0\u00a0\u00a0\u00a0${info.author} [${fromNow(info.time, true, true)}] • ${info.subject.slice(0, 160)}`,
 				contents: async () => {
 					stats ??= this.run(['show', '--format=', '--numstat', '--no-renames', '--no-ext-diff', '-z', info.hash, '--']);
 					return historyMarkdown(info, await stats.catch(() => undefined) ?? '');
 				}
 			};
+			if (!this.config.getValue('git.blame.editorDecoration.disableHover')) {
+				annotations.set(editor, annotation);
+			}
 			render();
 		}, 250));
 
 		const clear = () => {
 			generation++;
+			annotations.delete(editor);
 			annotation = undefined;
 			render();
 		};
