@@ -418,6 +418,21 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: bun run tauri bundle --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
 
+      - name: Verify packaged AppImage runtime
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          images=("$PWD"/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage)
+          [[ ${#images[@]} -eq 1 && -x "${images[0]}" ]]
+          runtime=extension-host/runtime/linux-x64/bun/bin/bun
+          source_bun="$PWD/src-tauri/$runtime"
+          packaged="usr/lib/SideX/$runtime"
+          cd "$(mktemp -d)"
+          "${images[0]}" --appimage-extract "$packaged"
+          cmp "$source_bun" "squashfs-root/$packaged"
+          "squashfs-root/$packaged" --version
+
       - &collect-macos
         name: Collect macOS artifacts
         if: runner.os == 'macOS' || github.job == 'macos-package'
@@ -482,14 +497,20 @@ jobs:
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          fail_on_unmatched_files: true
-          files: dist-artifacts/*
           name: SideX ${{ steps.version.outputs.tag }}
           draft: false
           prerelease: ${{ steps.version.outputs.preview == 'true' }}
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - &upload-release-assets
+        name: Upload and verify release assets
+        if: github.job != 'intel-arm-dmg'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: bun scripts/upload-release-assets.mjs
 
       - name: Archive Cargo timing reports
         if: ${{ !cancelled() && hashFiles('target/cargo-timings/*.html') != '' }}
@@ -628,3 +649,4 @@ jobs:
       - *collect-macos
       - *archive
       - *publish
+      - *upload-release-assets

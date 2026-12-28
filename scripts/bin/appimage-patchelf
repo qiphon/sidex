@@ -1,0 +1,15 @@
+#!/bin/sh
+# linuxdeploy rewrites every ELF under usr/lib, including standalone Bun.
+# Rewriting Bun 1.5 breaks ldd on the GTK plugin's second dependency scan.
+if [ "$#" -eq 3 ] && [ "$1" = --set-rpath ]; then
+  case "$3" in
+    */usr/lib/SideX/extension-host/runtime/linux-x64/bun/bin/bun|\
+    */usr/lib/SideX/extension-host/runtime/linux-arm64/bun/bin/bun) exit 0 ;;
+  esac
+fi
+
+# Keep linuxdeploy's bundled tool when running from its AppImage.
+if [ -n "$APPDIR" ] && [ -x "$APPDIR/usr/bin/patchelf" ]; then
+  exec "$APPDIR/usr/bin/patchelf" "$@"
+fi
+exec patchelf "$@"
