@@ -182,8 +182,12 @@ async function handleVsGallery(url: URL, request: Request, env: Env, ctx: Execut
 		headers: { 'content-type': 'application/json' },
 		body: bodyText
 	});
-	const { body } = await handleGalleryQuery(syntheticReq, origin);
+	const { body, fallback } = await handleGalleryQuery(syntheticReq, origin);
 	const respEtag = etagFor(body);
+	if (fallback) {
+		// A temporary outage must not hide Microsoft-only extensions for the cache TTL.
+		return withHeaders(galleryResponse(body, 'fallback', respEtag), { 'cache-control': 'no-store' });
+	}
 	ctx.waitUntil(env.MARKETPLACE_CACHE.put(cacheKey, body, { expirationTtl: SEARCH_CACHE_TTL }));
 	const resp = galleryResponse(body, 'miss', respEtag);
 	ctx.waitUntil(caches.default.put(edgeReq, resp.clone()));

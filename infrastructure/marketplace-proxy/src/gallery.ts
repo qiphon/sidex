@@ -56,6 +56,7 @@ const FILTER_EXTENSION_NAMES = 7;
 
 const MS_GALLERY_API = 'https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery';
 const MS_GALLERY_ACCEPT = 'application/json; api-version=7.2-preview.1; excludeUrls=true';
+const OPEN_VSX_GALLERY_API = 'https://open-vsx.org/vscode/gallery/extensionquery';
 
 // ---------------------------------------------------------------------------
 // Response builder
@@ -252,7 +253,36 @@ function toMsGalleryResponse(
 
 const UPSTREAM_TIMEOUT_MS = 8000;
 
-export async function handleGalleryQuery(request: Request, origin: string): Promise<{ body: string; total: number }> {
+interface BatchResponse {
+	results: {
+		extensions: {
+			versions?: { assetUri?: string; fallbackAssetUri?: string; directOpenVsx?: boolean }[];
+		}[];
+	}[];
+}
+
+async function fetchBatch(url: string, body: string): Promise<BatchResponse> {
+	const response = await fetch(url, {
+		method: 'POST',
+		headers: {
+			accept: url === MS_GALLERY_API ? MS_GALLERY_ACCEPT : 'application/json;api-version=3.0-preview.1',
+			'content-type': 'application/json',
+			'user-agent': 'sidex-marketplace-proxy/1.0'
+		},
+		body,
+		signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)
+	});
+	if (!response.ok) {
+		throw new Error(`gallery batch ${response.status}`);
+	}
+	const batch = await response.json() as BatchResponse;
+	if (!Array.isArray(batch?.results) || !batch.results.every(result => Array.isArray(result?.extensions))) {
+		throw new Error('invalid gallery batch response');
+	}
+	return batch;
+}
+
+export async function handleGalleryQuery(request: Request, origin: string): Promise<{ body: string; total: number; fallback?: boolean }> {
 	let queryBody: GalleryQueryBody;
 	try {
 		queryBody = (await request.json()) as GalleryQueryBody;
@@ -271,37 +301,20 @@ export async function handleGalleryQuery(request: Request, origin: string): Prom
 	const nameCriterium = filter.criteria.find(c => c.filterType === FILTER_EXTENSION_NAMES);
 	const query = searchCriterium?.value?.trim() ?? nameCriterium?.value?.trim() ?? '';
 
-	// If the client is asking for specific extension IDs/names, proxy
-	// directly to MS marketplace since Open VSX doesn't have a batch
-	// lookup by ID that's fast enough.
+	// The Open VSX gallery adapter accepts the same batch of IDs/names.
+	// Keep successful Microsoft lookups authoritative, including empty ones.
 	const isBatchLookup = !!idCriterium || (!!nameCriterium && !searchCriterium);
 
 	if (isBatchLookup) {
-		const res = await fetch(MS_GALLERY_API, {
-			method: 'POST',
-			headers: {
-				accept: MS_GALLERY_ACCEPT,
-				'content-type': 'application/json',
-				'user-agent': 'sidex-marketplace-proxy/1.0'
-			},
-			body: JSON.stringify(queryBody)
-		});
-		if (!res.ok) {
-			throw new Error(`ms gallery batch ${res.status}`);
+		const body = JSON.stringify(queryBody);
+		let raw: BatchResponse;
+		let fallback = false;
+		try {
+			raw = await fetchBatch(MS_GALLERY_API, body);
+		} catch {
+			raw = await fetchBatch(OPEN_VSX_GALLERY_API, body);
+			fallback = true;
 		}
-		const raw = (await res.json()) as {
-			results: {
-				extensions: {
-					extensionName?: string;
-					publisher?: { publisherName?: string };
-					versions?: {
-						version?: string;
-						assetUri?: string;
-						fallbackAssetUri?: string;
-					}[];
-				}[];
-			}[];
-		};
 
 		// Rewrite assetUri to point at our Worker's /api/asset/ endpoint.
 		//
@@ -310,10 +323,13 @@ export async function handleGalleryQuery(request: Request, origin: string): Prom
 		// VS Code appends "/{assetType}" to that base to get icon/readme etc.
 		// Our /api/asset/ endpoint receives <source>/<b64-encoded-cdn-base>/<assetType>
 		// and proxies to cdnBase + "/" + assetType — which always works.
-		for (const result of raw.results ?? []) {
-			for (const ext of result.extensions ?? []) {
+		for (const result of raw.results) {
+			for (const ext of result.extensions) {
 				for (const version of ext.versions ?? []) {
-					if (version.assetUri) {
+					if (fallback) {
+						// The client validates the file host before using Open VSX assets.
+						version.directOpenVsx = true;
+					} else if (version.assetUri) {
 						// Encode the real CDN base in the path so our endpoint can
 						// reconstruct the exact upstream URL.
 						const encoded = rewriteUrl(version.assetUri, `${origin}/api/asset/microsoft`);
@@ -323,7 +339,7 @@ export async function handleGalleryQuery(request: Request, origin: string): Prom
 				}
 			}
 		}
-		return { body: JSON.stringify(raw), total: pageSize };
+		return { body: JSON.stringify(raw), total: raw.results[0]?.extensions.length ?? 0, fallback };
 	}
 
 	// Standard search: fan out to both backends.
