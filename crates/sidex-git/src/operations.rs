@@ -118,7 +118,11 @@ pub fn unstage(repo_root: &Path, paths: &[&Path]) -> GitResult<()> {
 
 /// Commit staged changes, returning the new commit hash.
 pub fn commit(repo_root: &Path, message: &str) -> GitResult<String> {
-    run_git(repo_root, &["commit", "-m", message])?;
+    if message.trim().is_empty() && crate::repo::merge_in_progress(repo_root) {
+        run_git(repo_root, &["commit", "--no-edit", "--cleanup=strip"])?;
+    } else {
+        run_git(repo_root, &["commit", "-m", message])?;
+    }
     let hash = run_git(repo_root, &["rev-parse", "HEAD"])?;
     Ok(hash.trim().to_string())
 }
@@ -974,6 +978,37 @@ mod tests {
     }
 
     #[test]
+    fn merge_commit_uses_git_message_even_when_resolution_matches_head() {
+        let tmp = init_repo_with_commit();
+        let root = tmp.path();
+        let file = Path::new("init.txt");
+        assert!(!crate::repo::merge_in_progress(root));
+        create_branch(root, "feature", None).unwrap();
+        fs::write(root.join(file), "incoming\n").unwrap();
+        stage(root, &[file]).unwrap();
+        commit(root, "incoming").unwrap();
+        checkout(root, "main").unwrap();
+        fs::write(root.join(file), "current\n").unwrap();
+        stage(root, &[file]).unwrap();
+        assert!(commit(root, "").is_err());
+        commit(root, "current").unwrap();
+        assert!(!merge(root, "feature").unwrap().success);
+        assert!(crate::repo::merge_in_progress(root));
+        assert!(commit(root, "").is_err());
+        fs::write(root.join(file), "current\n").unwrap();
+        stage(root, &[file]).unwrap();
+        assert!(crate::status::get_status(root).unwrap().is_empty());
+        assert!(crate::repo::merge_in_progress(root));
+        commit(root, "").unwrap();
+        assert!(!crate::repo::merge_in_progress(root));
+        let parents = run_git(root, &["log", "-1", "--format=%P"]).unwrap();
+        assert_eq!(parents.split_whitespace().count(), 2);
+        let message = run_git(root, &["log", "-1", "--format=%B"]).unwrap();
+        assert!(message.contains("feature"));
+        assert!(!message.contains("# Conflicts"));
+    }
+
+    #[test]
     fn stage_and_commit() {
         let tmp = init_repo_with_commit();
         fs::write(tmp.path().join("new.txt"), "data").unwrap();
@@ -981,7 +1016,7 @@ mod tests {
         let new_path = Path::new("new.txt");
         stage(tmp.path(), &[new_path]).unwrap();
         let hash = commit(tmp.path(), "add new file").unwrap();
-        assert!(!hash.is_empty());
+        assert_ne!(hash, "");
     }
 
     #[test]

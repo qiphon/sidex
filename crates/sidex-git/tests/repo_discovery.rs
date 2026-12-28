@@ -24,7 +24,10 @@ fn depth_is_relative_to_workspace_and_results_are_sorted() {
     repo(&b);
     repo(&a);
     repo(&deep);
-    assert!(find_git_repos(root.path(), 0).is_empty());
+    assert_eq!(
+        find_git_repos(root.path(), 0),
+        Vec::<std::path::PathBuf>::new()
+    );
     assert_eq!(find_git_repos(root.path(), 1), vec![a.clone(), b.clone()]);
     assert_eq!(find_git_repos(root.path(), 2), vec![a, b, deep]);
 }
@@ -53,5 +56,8 @@ fn does_not_follow_directory_symlinks_outside_workspace() {
     repo(outside.path());
     symlink(outside.path(), root.path().join("external")).unwrap();
     symlink(root.path(), root.path().join("cycle")).unwrap();
-    assert!(find_git_repos(root.path(), 5).is_empty());
+    assert_eq!(
+        find_git_repos(root.path(), 5),
+        Vec::<std::path::PathBuf>::new()
+    );
 }

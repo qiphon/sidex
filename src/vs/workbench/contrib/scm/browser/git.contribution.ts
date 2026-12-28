@@ -43,6 +43,11 @@ import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uri
 import { ILogService } from '../../../../platform/log/common/log.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { GitLineHistoryController } from './gitLineHistoryController.js';
+import { GitMergeController } from './gitMergeController.js';
+import { scanConflicts } from './gitMergeConflicts.js';
+import { INotificationService } from '../../../../platform/notification/common/notification.js';
+import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
+import { localize } from '../../../../nls.js';
 import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
 import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
 import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
@@ -82,6 +87,7 @@ interface TauriGitChange {
 interface TauriGitStatus {
 	branch: string;
 	changes: TauriGitChange[];
+	merge_in_progress: boolean;
 }
 
 interface TauriGitLogEntry {
@@ -1034,7 +1040,8 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 		title: 'Commit'
 	};
 
-	private readonly _mergeGroup: TauriGitResourceGroup;
+	readonly mergeGroup: TauriGitResourceGroup;
+	mergeInProgress = false;
 	private readonly _stagedGroup: TauriGitResourceGroup;
 	private readonly _changesGroup: TauriGitResourceGroup;
 	readonly groups: TauriGitResourceGroup[];
@@ -1068,15 +1075,15 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 		}
 		this.inputBoxTextModel = model;
 
-		this._mergeGroup = new TauriGitResourceGroup('merge', 'Merge Changes', this, uriIdentityService, true);
+		this.mergeGroup = new TauriGitResourceGroup('merge', 'Merge Changes', this, uriIdentityService, true);
 		this._stagedGroup = new TauriGitResourceGroup('staged', 'Staged Changes', this, uriIdentityService, true);
 		this._changesGroup = new TauriGitResourceGroup('changes', 'Changes', this, uriIdentityService, false);
-		this.groups = [this._mergeGroup, this._stagedGroup, this._changesGroup];
+		this.groups = [this.mergeGroup, this._stagedGroup, this._changesGroup];
 
 		this._register(this._onDidChangeResourceGroups);
 		this._register(this._onDidChangeResources);
-		this._register(this._mergeGroup._onDidChange);
-		this._register(this._mergeGroup._onDidChangeResources);
+		this._register(this.mergeGroup._onDidChange);
+		this._register(this.mergeGroup._onDidChangeResources);
 		this._register(this._stagedGroup._onDidChange);
 		this._register(this._stagedGroup._onDidChangeResources);
 		this._register(this._changesGroup._onDidChange);
@@ -1137,7 +1144,7 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 		for (const change of status.changes) {
 			const fileUri = URI.joinPath(this.rootUri, change.path);
 			if (isConflictStatus(change.status)) {
-				mergeResources.push(new TauriGitResource(this._mergeGroup, fileUri, change.status, false, this.rootUri));
+				mergeResources.push(new TauriGitResource(this.mergeGroup, fileUri, change.status, false, this.rootUri));
 			} else if (change.staged) {
 				stagedResources.push(new TauriGitResource(this._stagedGroup, fileUri, change.status, true, this.rootUri));
 			} else {
@@ -1145,7 +1152,8 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 			}
 		}
 
-		this._mergeGroup.setResources(mergeResources);
+		this.mergeInProgress = status.merge_in_progress;
+		this.mergeGroup.setResources(mergeResources);
 		this._stagedGroup.setResources(stagedResources);
 		this._changesGroup.setResources(changesResources);
 
@@ -1191,7 +1199,16 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 			undefined
 		);
 
-		if (total === 0 && ahead > 0) {
+		if (this.mergeInProgress || mergeResources.length) {
+			this._actionButton.set({
+				command: {
+					id: 'git.commit',
+					title: this.mergeInProgress ? localize('git.commitMerge', '$(check) Commit Merge') : '$(check) Commit',
+					tooltip: mergeResources.length ? resolveFirst : localize('git.mergeMessage', 'Leave the message empty to use the Git merge message.')
+				},
+				enabled: mergeResources.length === 0
+			}, undefined);
+		} else if (total === 0 && ahead > 0) {
 			const syncLabel =
 				behind > 0
 					? `$(sync) Sync Changes ${behind}$(arrow-down) ${ahead}$(arrow-up)`
@@ -1381,6 +1398,8 @@ class TauriGitDecorationProvider implements IDecorationsProvider {
 
 // ─── Workbench Contribution ─────────────────────────────────────────────────
 
+const resolveFirst = localize('git.resolveFirst', 'Resolve the conflicts and mark each file as resolved before committing.');
+
 class TauriGitContribution extends Disposable implements IWorkbenchContribution {
 	static readonly ID = 'workbench.contrib.tauriGit';
 
@@ -1397,6 +1416,8 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 		@IDecorationsService private readonly decorationsService: IDecorationsService,
 		@IQuickInputService quickInputService: IQuickInputService,
 		@IInstantiationService private readonly instantiationService: IInstantiationService,
+		@INotificationService private readonly notifications: INotificationService,
+		@ITextFileService private readonly textFiles: ITextFileService,
 		@ITextModelService private readonly textModelService: ITextModelService
 	) {
 		super();
@@ -1504,6 +1525,7 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 		this._registerCommitCommand(provider, finalRepoPath);
 
 		provider.setupHistoryProvider();
+		this._register(this.instantiationService.createInstance(GitMergeController, provider.mergeGroup));
 
 		const history = this._register(this.instantiationService.createInstance(
 			GitLineHistoryController, finalRepoUri, (args: string[]) => invokeGit<string>('git_run', { path: finalRepoPath, args })
@@ -1617,26 +1639,58 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 		);
 	}
 
+	private async _saveResolution(uri: URI): Promise<boolean> {
+		const reference = await this.textModelService.createModelReference(uri);
+		try {
+			const model = reference.object.textEditorModel;
+			if (scanConflicts(model.getLinesContent()).hasMarkers) {
+				this.notifications.warn(localize('git.remainingMarkers', 'Resolve all conflict markers in {0} before staging.', basename(uri)));
+				return false;
+			}
+			if (this.textFiles.isDirty(uri)) {
+				const saved = await this.textFiles.save(uri);
+				if (!saved || this.textFiles.isDirty(uri) || scanConflicts(model.getLinesContent()).hasMarkers) {
+					return false;
+				}
+			}
+			return true;
+		} finally {
+			reference.dispose();
+		}
+	}
+
 	private _registerCommitCommand(provider: TauriGitSCMProvider, rootPath: string): void {
-		this._register(
-			CommandsRegistry.registerCommand('git.commit', async () => {
-				const message = provider.inputBoxTextModel.getValue();
-				if (!message.trim()) {
-					return;
+		const commit = async (stageAll: boolean) => {
+			if (provider.mergeGroup.resources.length) {
+				this.notifications.warn(resolveFirst);
+				return;
+			}
+			const message = provider.inputBoxTextModel.getValue();
+			if (!message.trim() && !provider.mergeInProgress) {
+				return;
+			}
+			try {
+				if (stageAll) {
+					await invokeGit('git_add', { path: rootPath, files: ['.'] });
 				}
-				try {
-					const hash = await invokeGit<string>('git_commit', { path: rootPath, message });
-					this.logService.info(`[TauriGit] Committed: ${hash}`);
-					provider.inputBoxTextModel.setValue('');
-					await provider.refresh();
-				} catch (err) {
-					this.logService.error('[TauriGit] commit failed', err);
-				}
-			})
-		);
+				const hash = await invokeGit<string>('git_commit', { path: rootPath, message });
+				this.logService.info(`[TauriGit] Committed: ${hash}`);
+				provider.inputBoxTextModel.setValue('');
+				await provider.refresh();
+			} catch (err) {
+				this.logService.error('[TauriGit] commit failed', err);
+				this.notifications.error(String(err));
+			}
+		};
+		this._register(CommandsRegistry.registerCommand('git.commit', () => commit(false)));
+		this._register(CommandsRegistry.registerCommand('git.commitAll', () => commit(true)));
 
 		this._register(
 			CommandsRegistry.registerCommand('git.stageAll', async () => {
+				if (provider.mergeGroup.resources.length) {
+					this.notifications.warn(resolveFirst);
+					return;
+				}
 				try {
 					await invokeGit('git_add', { path: rootPath, files: ['.'] });
 					await provider.refresh();
@@ -1707,11 +1761,15 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 					const resource = args[0];
 					const uri = resource?.sourceUri ?? resource;
 					if (uri?.fsPath) {
+						if (provider.mergeGroup.resources.some(r => this.uriIdentityService.extUri.isEqual(r.sourceUri, uri)) &&
+							!await this._saveResolution(uri)) {
+							return;
+						}
 						await invokeGit('git_add', { path: rootPath, files: [uri.fsPath] });
 						await provider.refresh();
 					}
 				} catch (err) {
-					console.error('[TauriGit] stage file failed', err);
+					this.notifications.error(String(err));
 				}
 			})
 		);
@@ -2253,27 +2311,6 @@ CommandsRegistry.registerCommand('git.commitAndSync', async () => {
 	}
 });
 
-CommandsRegistry.registerCommand('git.commitAll', async () => {
-	const path = getWorkspacePath();
-	if (!path) {
-		return;
-	}
-	try {
-		const invoke = await getTauriInvoke();
-		if (invoke) {
-			await invoke('git_run', { path, args: ['add', '.'] });
-			const message = (window as any).__sidex_scmInputValue?.() || '';
-			if (!message.trim()) {
-				return;
-			}
-			await invoke('git_run', { path, args: ['commit', '-m', message] });
-			console.log('[TauriGit] commit all complete');
-		}
-	} catch (err) {
-		console.error('[TauriGit] commit all failed:', err);
-	}
-});
-
 CommandsRegistry.registerCommand('git.addRemote', async () => {
 	const path = getWorkspacePath();
 	if (!path) {
@@ -2666,6 +2703,12 @@ MenuRegistry.appendMenuItem(MenuId.SCMResourceGroupContext, {
 });
 
 // Register buttons on individual changed files (stage, discard, open)
+MenuRegistry.appendMenuItem(MenuId.SCMResourceContext, {
+	command: { id: 'git.stageFile', title: localize('git.markResolved', 'Mark as Resolved'), icon: ThemeIcon.fromId('check') },
+	group: 'inline',
+	order: 2,
+	when: ContextKeyExpr.equals('scmResourceGroup', 'merge')
+});
 // Buttons on unstaged files: Open File, Discard, Stage
 MenuRegistry.appendMenuItem(MenuId.SCMResourceContext, {
 	command: { id: 'git.stageFile', title: 'Stage Changes', icon: ThemeIcon.fromId('add') },

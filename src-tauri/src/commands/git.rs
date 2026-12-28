@@ -19,6 +19,7 @@ pub struct GitChange {
 pub struct GitStatus {
     pub branch: String,
     pub changes: Vec<GitChange>,
+    pub merge_in_progress: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -90,7 +91,11 @@ pub async fn git_status(path: String) -> Result<GitStatus, String> {
         })
         .collect();
 
-    Ok(GitStatus { branch, changes })
+    Ok(GitStatus {
+        branch,
+        changes,
+        merge_in_progress: sidex_git::repo::merge_in_progress(repo),
+    })
 }
 
 #[tauri::command]

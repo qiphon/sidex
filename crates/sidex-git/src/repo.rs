@@ -33,14 +33,25 @@ pub fn is_git_repo(path: &Path) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+/// A merge remains pending even if its resolved index is identical to HEAD.
+pub fn merge_in_progress(repo: &Path) -> bool {
+    let git_dir = repo.join(".git");
+    if git_dir.is_dir() {
+        return git_dir.join("MERGE_HEAD").is_file();
+    }
+    // Linked worktrees keep MERGE_HEAD in their own administrative directory.
+    run_git(repo, &["rev-parse", "--git-path", "MERGE_HEAD"])
+        .is_ok_and(|path| repo.join(path.trim_end()).is_file())
+}
+
 /// Discover repository roots within the given workspace and depth.
 /// The workspace itself is depth zero; a discovered repository ends that
 /// branch of the traversal. Do not follow directory symlinks or descend into
 /// common dependency/generated directories.
 pub fn find_git_repos(path: &Path, max_depth: usize) -> Vec<PathBuf> {
     info!(
-        "Searching for git repositories in {:?} with max depth: {}",
-        path, max_depth
+        "Searching for git repositories in {} with max depth: {max_depth}",
+        path.display()
     );
     let mut repos = Vec::new();
     let mut pending = vec![(path.to_path_buf(), 0usize)];
@@ -50,7 +61,7 @@ pub fn find_git_repos(path: &Path, max_depth: usize) -> Vec<PathBuf> {
         }
         // A linked Git worktree has a .git file rather than a directory.
         if directory.join(".git").exists() {
-            debug!("Found git repository at {:?}", directory);
+            debug!("Found git repository at {}", directory.display());
             repos.push(directory);
             continue;
         }
@@ -61,8 +72,8 @@ pub fn find_git_repos(path: &Path, max_depth: usize) -> Vec<PathBuf> {
             Ok(entries) => entries,
             Err(e) => {
                 warn!(
-                    "Failed to open directory {:?} for scanning: {}",
-                    directory, e
+                    "Failed to open directory {} for scanning: {e}",
+                    directory.display()
                 );
                 continue;
             }
