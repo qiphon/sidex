@@ -711,14 +711,24 @@ export class XtermTerminal
 		this._core.viewport?._innerRefresh();
 	}
 
-	async findNext(term: string, searchOptions: ISearchOptions): Promise<boolean> {
-		this._updateFindColors(searchOptions);
-		return (await this._getSearchAddon()).findNext(term, searchOptions);
+	findNext(term: string, searchOptions: ISearchOptions): Promise<boolean> {
+		return this._search('findNext', term, searchOptions);
 	}
 
-	async findPrevious(term: string, searchOptions: ISearchOptions): Promise<boolean> {
-		this._updateFindColors(searchOptions);
-		return (await this._getSearchAddon()).findPrevious(term, searchOptions);
+	findPrevious(term: string, searchOptions: ISearchOptions): Promise<boolean> {
+		return this._search('findPrevious', term, searchOptions);
+	}
+
+	private async _search(direction: 'findNext' | 'findPrevious', term: string, options: ISearchOptions): Promise<boolean> {
+		const addon = await this._getSearchAddon();
+		this._updateFindColors(options);
+		// The bundled addon changes the selection synchronously and only emits result counts.
+		this._onBeforeSearch.fire();
+		try {
+			return addon[direction](term, options);
+		} finally {
+			this._onAfterSearch.fire();
+		}
 	}
 
 	private _updateFindColors(searchOptions: ISearchOptions): void {
@@ -760,16 +770,6 @@ export class XtermTerminal
 					this._searchAddon.onDidChangeResults((results: { resultIndex: number; resultCount: number }) => {
 						this._lastFindResult = results;
 						this._onDidChangeFindResults.fire(results);
-					})
-				);
-				this._store.add(
-					(this._searchAddon as any).onBeforeSearch(() => {
-						this._onBeforeSearch.fire();
-					})
-				);
-				this._store.add(
-					(this._searchAddon as any).onAfterSearch(() => {
-						this._onAfterSearch.fire();
 					})
 				);
 				return this._searchAddon;

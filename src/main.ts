@@ -607,9 +607,13 @@ function setupMenuActions(executeCommand: (commandId: string) => Promise<unknown
 			return;
 		}
 
+		let commandId = menuToCommand[menuId];
 		if (menuId === 'find') {
 			const editorService = (window as any).__sidex_editorService;
-			if (editorService?.activeEditor?.typeId === 'workbench.editors.webviewInput') {
+			// macOS can deliver Cmd+F through the native menu instead of a keydown.
+			if (document.activeElement?.closest('.terminal-wrapper')) {
+				commandId = 'workbench.action.terminal.focusFind';
+			} else if (editorService?.activeEditor?.typeId === 'workbench.editors.webviewInput') {
 				try {
 					await (window as any).__sidex_commandService?.executeCommand('editor.action.webvieweditor.showFind');
 				} catch {}
@@ -617,7 +621,6 @@ function setupMenuActions(executeCommand: (commandId: string) => Promise<unknown
 			}
 		}
 
-		const commandId = menuToCommand[menuId];
 		if (!commandId) {
 			console.warn(`[SideX] Unknown menu action: ${menuId}`);
 			return;

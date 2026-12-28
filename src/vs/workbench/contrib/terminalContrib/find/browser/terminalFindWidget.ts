@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as dom from '../../../../../base/browser/dom.js';
-import { SimpleFindWidget } from '../../../codeEditor/browser/find/simpleFindWidget.js';
+import { ISimpleFindWidgetOpts, SimpleFindWidget } from '../../../codeEditor/browser/find/simpleFindWidget.js';
 import { IContextMenuService, IContextViewService } from '../../../../../platform/contextview/browser/contextView.js';
 import { IContextKeyService, IContextKey } from '../../../../../platform/contextkey/common/contextkey.js';
 import {
@@ -52,7 +52,7 @@ export class TerminalFindWidget extends SimpleFindWidget {
 		@ILogService logService: ILogService,
 		@IAccessibilityService accessibilityService: IAccessibilityService
 	) {
-		const findOpts: any = {
+		const findOpts: ISimpleFindWidgetOpts = {
 			showCommonFindToggles: true,
 			checkImeCompletionState: true,
 			showResultCount: true,
@@ -116,14 +116,14 @@ export class TerminalFindWidget extends SimpleFindWidget {
 		this._register(
 			themeService.onDidColorThemeChange(() => {
 				if (this.isVisible) {
-					(this as any).find(true, true);
+					this.find(true, true);
 				}
 			})
 		);
 		this._register(
 			configurationService.onDidChangeConfiguration(e => {
 				if (e.affectsConfiguration('workbench.colorCustomizations') && this.isVisible) {
-					(this as any).find(true, true);
+					this.find(true, true);
 				}
 			})
 		);
@@ -177,12 +177,14 @@ export class TerminalFindWidget extends SimpleFindWidget {
 		}
 	}
 
-	reveal(): void {
+	override reveal(): void {
 		const initialInput =
 			this._instance.hasSelection() && !this._instance.selection!.includes('\n') ? this._instance.selection : undefined;
-		const inputValue = initialInput ?? this.inputValue;
+		super.reveal(initialInput);
+		this._findWidgetVisible.set(true);
+		const inputValue = this.inputValue;
 		const xterm = this._instance.xterm;
-		if (xterm && inputValue && inputValue !== '') {
+		if (xterm && inputValue) {
 			// trigger highlight all matches
 			this._findPreviousWithEvent(xterm, inputValue, {
 				incremental: true,
@@ -191,21 +193,14 @@ export class TerminalFindWidget extends SimpleFindWidget {
 				caseSensitive: this._getCaseSensitiveValue()
 			}).then(foundMatch => {
 				this.updateButtons(foundMatch);
-				this._register(Event.once(xterm.onDidChangeSelection)(() => xterm.clearActiveSearchDecoration()));
 			});
 		}
-		this.updateButtons(false);
-
-		// @ts-ignore - reveal exists at runtime
-		super.reveal(inputValue);
-		this._findWidgetVisible.set(true);
 	}
 
-	show() {
+	override show() {
 		const initialInput =
 			this._instance.hasSelection() && !this._instance.selection!.includes('\n') ? this._instance.selection : undefined;
-		// @ts-ignore - reveal exists at runtime
-		super.reveal(initialInput);
+		super.show(initialInput);
 		this._findWidgetVisible.set(true);
 	}
 
@@ -222,7 +217,6 @@ export class TerminalFindWidget extends SimpleFindWidget {
 	}
 
 	protected _onInputChanged() {
-		// Ignore input changes for now
 		const xterm = this._instance.xterm;
 		if (xterm) {
 			this._findPreviousWithEvent(xterm, this.inputValue, {
@@ -266,6 +260,8 @@ export class TerminalFindWidget extends SimpleFindWidget {
 		}
 		const xterm = instance.xterm;
 		if (xterm) {
+			// Rebuild cached highlights when a toggle changes but the search text stays the same.
+			xterm.clearSearchDecorations();
 			this._findPreviousWithEvent(xterm, this.inputValue, {
 				regex: this._getRegexValue(),
 				wholeWord: this._getWholeWordValue(),
