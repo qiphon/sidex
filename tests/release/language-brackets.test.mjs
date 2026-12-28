@@ -57,6 +57,43 @@ test('built-in JSONC pair rules load on demand and preserve language-specific be
   } finally { f.dispose(); }
 });
 
+test('language files supply line, block and column-one comment tokens to the editor', async () => {
+  const f = fixture(path => readFileSync('extensions' + path, 'utf8'));
+  try {
+    for (const [directory, comments] of [
+      ['typescript-basics', { lineCommentToken: '//', blockCommentStartToken: '/*', blockCommentEndToken: '*/' }],
+      ['python', { lineCommentToken: '#' }],
+      ['make', { lineCommentToken: '#', lineCommentNoIndent: true }],
+      ['vue-basics', { blockCommentStartToken: '<!--', blockCommentEndToken: '-->' }]
+    ]) {
+      f.files.set(directory, [URI.file('/' + directory + '/language-configuration.json')]);
+      await f.open(directory);
+      expect(f.registry.getLanguageConfiguration(directory)?.comments).toMatchObject(comments);
+    }
+  } finally { f.dispose(); }
+});
+
+test('malformed comment tokens do not mask earlier rules or discard valid siblings', async () => {
+  const f = fixture(path => JSON.stringify({
+    '/line': { comments: { lineComment: '//', blockComment: ['/*', ''] } },
+    '/invalid': { comments: { lineComment: { comment: 123 }, blockComment: ['/*'] } },
+    '/block': { comments: { lineComment: '', blockComment: ['<!--', '-->'] } },
+    '/object': { comments: { lineComment: { comment: '#', noIndent: 'false' } } }
+  }[path]));
+  try {
+    f.files.set('demo', [URI.file('/line'), URI.file('/invalid')]);
+    await f.open('demo');
+    expect(f.config('demo').comments).toEqual({ lineComment: '//' });
+    f.files.set('demo', [URI.file('/block')]);
+    await f.refresh();
+    expect(f.config('demo').comments).toEqual({ blockComment: ['<!--', '-->'] });
+    f.files.set('demo', [URI.file('/object')]);
+    await f.refresh();
+    expect(f.registry.getLanguageConfiguration('demo').comments.lineCommentToken).toBe('#');
+    expect(f.registry.getLanguageConfiguration('demo').comments.lineCommentNoIndent).toBeFalsy();
+  } finally { f.dispose(); }
+});
+
 test('late extension scans replace stale rules and never override programmatic registrations', async () => {
   const pending = Promise.withResolvers();
   const f = fixture(path => path === '/old' ? pending.promise : '{"brackets":[["{","}"]],"colorizedBracketPairs":[]}');

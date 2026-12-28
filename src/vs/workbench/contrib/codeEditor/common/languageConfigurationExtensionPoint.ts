@@ -4,7 +4,7 @@ import { Disposable, DisposableMap, DisposableStore } from '../../../../base/com
 import { isObject, isStringArray } from '../../../../base/common/types.js';
 import { URI } from '../../../../base/common/uri.js';
 import { ILanguageService } from '../../../../editor/common/languages/language.js';
-import { CharacterPair, IAutoClosingPairConditional, LanguageConfiguration } from '../../../../editor/common/languages/languageConfiguration.js';
+import { CharacterPair, CommentRule, IAutoClosingPairConditional, LanguageConfiguration } from '../../../../editor/common/languages/languageConfiguration.js';
 import { ILanguageConfigurationService } from '../../../../editor/common/languages/languageConfigurationRegistry.js';
 import { IExtensionResourceLoaderService } from '../../../../platform/extensionResourceLoader/common/extensionResourceLoader.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
@@ -34,8 +34,29 @@ function readPairs(value: unknown, surrounding: boolean): IAutoClosingPairCondit
 	return result.length || !value.length ? result : undefined;
 }
 
-function bracketRules(config: Record<string, unknown>): LanguageConfiguration {
-	const rules: LanguageConfiguration = {};
+function readComments(value: unknown): CommentRule | undefined {
+	if (!isObject(value)) {
+		return undefined;
+	}
+	const { lineComment, blockComment } = value as Record<string, unknown>;
+	const comments: CommentRule = {};
+	if (typeof lineComment === 'string' && lineComment) {
+		comments.lineComment = lineComment;
+	} else if (isObject(lineComment)) {
+		const { comment, noIndent } = lineComment as Record<string, unknown>;
+		if (typeof comment === 'string' && comment) {
+			comments.lineComment = { comment, noIndent: noIndent === true };
+		}
+	}
+	if (isPair(blockComment)) {
+		comments.blockComment = blockComment;
+	}
+	// An empty object would override valid comment rules from another contribution.
+	return comments.lineComment || comments.blockComment ? comments : undefined;
+}
+
+function languageRules(config: Record<string, unknown>): LanguageConfiguration {
+	const rules: LanguageConfiguration = { comments: readComments(config.comments) };
 	for (const key of ['brackets', 'colorizedBracketPairs'] as const) {
 		const pairs = config[key];
 		if (Array.isArray(pairs)) {
@@ -101,7 +122,7 @@ export class LanguageConfigurationFileHandler extends Disposable {
 			const errors: ParseError[] = [];
 			const config = parse(await this.resources.readExtensionResource(file), errors);
 			if (!errors.length && isObject(config)) {
-				return bracketRules(config as Record<string, unknown>);
+				return languageRules(config as Record<string, unknown>);
 			}
 			this.log.warn(`Invalid language configuration: ${file.toString()}`);
 		} catch (error) {
