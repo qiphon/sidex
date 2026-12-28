@@ -3,6 +3,7 @@
  *  Entry point. Globals set by inline script in index.html.
  *--------------------------------------------------------------------------------------------*/
 
+import { resolveDesktopSession, type CliLaunch, type StartupRequest } from './desktop-session.js';
 import { loadNlsMessages } from './nls-loader.js';
 import { installErrorListeners, runtimeErrors } from './runtime-errors.js';
 import { startupSpan } from './startup-log.js';
@@ -72,8 +73,6 @@ function navigateToWorkspace(workspaceUri: string) {
 	url.searchParams.set('workspace', workspaceUri);
 	window.location.href = url.toString();
 }
-
-type CliLaunch = { path: string; isDirectory: boolean; line: number | null; column: number | null; add: boolean };
 
 async function boot() {
 	const bootTrace = startupSpan('frontend-boot');
@@ -145,27 +144,30 @@ async function boot() {
 	}
 
 	const urlParams = new URLSearchParams(window.location.search);
-	let cliLaunch: CliLaunch | null = null;
-	if ((globalThis as any).__SIDEX_TAURI__) {
+	let request: StartupRequest = null;
+	let desktopInvoke: typeof import('@tauri-apps/api/core').invoke | undefined;
+	if ((globalThis as any).__TAURI_INTERNALS__) {
 		try {
-			const { invoke } = await import('@tauri-apps/api/core');
-			cliLaunch = await invoke('take_cli_launch');
+			({ invoke: desktopInvoke } = await import('@tauri-apps/api/core'));
+			request = await desktopInvoke<StartupRequest>('take_cli_launch');
 		} catch (error) {
 			console.warn('[SideX-CLI] Could not obtain launch request', error);
 		}
 	}
-	const initialFolder = cliLaunch?.isDirectory && (!cliLaunch.add || (!urlParams.has('folder') && !urlParams.has('workspace')));
-	const folderParam = initialFolder ? URI.file(cliLaunch!.path).toString() : urlParams.get('folder');
-	const workspaceParam = initialFolder ? null : urlParams.get('workspace');
-	if (initialFolder && folderParam) {
+	const session = await resolveDesktopSession(urlParams, request, desktopInvoke);
+	let cliLaunch = session.pending;
+	const folderParam = session.target?.kind === 'folder' ? session.target.uri : null;
+	const workspaceParam = session.target?.kind === 'workspace' ? session.target.uri : null;
+	if (session.target && urlParams.get(session.target.kind) !== session.target.uri) {
 		const location = new URL(window.location.href);
 		location.searchParams.delete('workspace');
-		location.searchParams.set('folder', folderParam);
+		location.searchParams.delete('folder');
+		location.searchParams.set(session.target.kind, session.target.uri);
 		try {
 			window.history.replaceState(window.history.state, '', location);
 		} catch (error) {
 			// Some packaged WebKit custom-scheme origins reject History API changes.
-			console.warn('[SideX-CLI] History update failed; opening folder by navigation', error);
+			console.warn('[SideX-CLI] History update failed; opening project by navigation', error);
 			window.location.replace(location.toString());
 			return;
 		}
@@ -202,6 +204,9 @@ async function boot() {
 					navigateToFolder(_workspace.folderUri.toString());
 				} else if (_workspace && 'workspaceUri' in _workspace) {
 					navigateToWorkspace(_workspace.workspaceUri.toString());
+				} else if (!_workspace && _options?.reuse) {
+					// An explicit Close Folder must bypass automatic restoration.
+					navigateToFolder('');
 				}
 				return true;
 			}
@@ -225,6 +230,7 @@ async function boot() {
 		additionalBuiltinExtensions: [],
 		configurationDefaults: {
 			'workbench.startupEditor': 'welcomePage',
+			...(session.newWindow ? { 'workbench.editor.restoreEditors': false } : {}),
 			'workbench.enableExperiments': false,
 			'workbench.iconTheme': 'vs-seti',
 			'workbench.colorTheme': 'Dark Modern',
@@ -341,10 +347,10 @@ async function boot() {
 			draining = true;
 			notified = false;
 			try {
-				if (cliLaunch && !initialFolder) {
+				if (cliLaunch) {
 					const request = cliLaunch;
-					cliLaunch = null;
-				if (!await dispatchSafely(request)) { navigating = true; return; }
+					cliLaunch = undefined;
+					if (!await dispatchSafely(request)) { navigating = true; return; }
 				}
 				let request: CliLaunch | null;
 				while ((request = await invoke<CliLaunch | null>('take_cli_launch'))) {

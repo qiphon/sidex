@@ -26,15 +26,12 @@ export class Component<MementoType extends object = object> extends Themable {
 
 		this.memento = new Memento(this.id, storageService);
 
-		this._register(
-			storageService.onWillSaveState(() => {
-				// Ask the component to persist state into the memento
-				this.saveState();
+		this._register(storageService.onWillSaveState(() => this.saveStateAndMemento()));
+	}
 
-				// Then save the memento into storage
-				this.memento.saveMemento();
-			})
-		);
+	protected saveStateAndMemento(): void {
+		this.saveState();
+		this.memento.saveMemento();
 	}
 
 	getId(): string {

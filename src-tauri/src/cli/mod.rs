@@ -6,6 +6,7 @@ mod instance;
 
 use std::{
     collections::VecDeque,
+    sync::atomic::{AtomicBool, Ordering},
     sync::{Mutex, OnceLock},
 };
 use tauri::{Emitter, Manager};
@@ -21,6 +22,7 @@ struct Launch {
 }
 
 static PENDING: Mutex<VecDeque<Launch>> = Mutex::new(VecDeque::new());
+static EMPTY_NEW_WINDOW: AtomicBool = AtomicBool::new(false);
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
 pub fn initialize(app: tauri::AppHandle) {
@@ -74,6 +76,7 @@ pub fn start_or_forward(action: args::Action) -> Result<Option<InstanceGuard>, S
     let request = match action {
         args::Action::NewWindow(target) => {
             // Each desktop process owns its workbench, workspace services and CLI queue.
+            EMPTY_NEW_WINDOW.store(target.is_none(), Ordering::Relaxed);
             if !enqueue(target.map(|target| launch(target, false)).transpose()?) {
                 return Err("CLI launch queue unavailable".into());
             }
@@ -103,7 +106,9 @@ pub fn start_or_forward(action: args::Action) -> Result<Option<InstanceGuard>, S
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(primary.map(|_primary| InstanceGuard { _primary: Some(_primary) }))
+        Ok(primary.map(|_primary| InstanceGuard {
+            _primary: Some(_primary),
+        }))
     }
     #[cfg(not(unix))]
     {
@@ -135,6 +140,10 @@ pub fn open_system_path(path: std::path::PathBuf) {
 
 #[tauri::command]
 pub fn take_cli_launch() -> Result<Option<serde_json::Value>, String> {
+    // A bare --new-window must not look like a normal launch with no arguments.
+    if EMPTY_NEW_WINDOW.swap(false, Ordering::Relaxed) {
+        return Ok(Some(serde_json::json!({ "newWindow": true })));
+    }
     let mut pending = PENDING.lock().map_err(|_| "CLI launch state unavailable")?;
     pending
         .pop_front()

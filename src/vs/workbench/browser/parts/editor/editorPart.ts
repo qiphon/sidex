@@ -90,7 +90,8 @@ import { onUnexpectedError } from '../../../../base/common/errors.js';
 import { Parts, IWorkbenchLayoutService, Position } from '../../../services/layout/browser/layoutService.js';
 import { DeepPartial, assertType } from '../../../../base/common/types.js';
 import { CompositeDragAndDropObserver } from '../../dnd.js';
-import { DeferredPromise, Promises } from '../../../../base/common/async.js';
+import { DeferredPromise, Promises, RunOnceScheduler } from '../../../../base/common/async.js';
+import { BrowserStorageService } from '../../../services/storage/browser/storageService.js';
 import { findGroup } from '../../../services/editor/common/editorGroupFinder.js';
 import { SIDE_GROUP } from '../../../services/editor/common/editorService.js';
 import { IBoundarySashes } from '../../../../base/browser/ui/sash/sash.js';
@@ -238,6 +239,7 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 	private gridWidget!: SerializableGrid<IEditorGroupView>;
 	private readonly gridWidgetDisposables = this._register(new DisposableStore());
 	private readonly gridWidgetView = this._register(new GridWidgetView<IEditorGroupView>());
+	private readonly saveEditorSession?: RunOnceScheduler;
 
 	constructor(
 		protected readonly editorPartsView: IEditorPartsView,
@@ -260,6 +262,20 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 		);
 
 		this._partOptions = getEditorPartOptions(this.configurationService, this.themeService);
+
+		// A native window can disappear before pagehide or the next idle storage flush.
+		// Reuse the workbench's serialized grid so preview, pinned and split editors stay intact.
+		if (id === Parts.EDITOR_PART && '__TAURI_INTERNALS__' in mainWindow && storageService instanceof BrowserStorageService) {
+			this.saveEditorSession = this._register(new RunOnceScheduler(() => {
+				if (this.isReady) {
+					this.saveStateAndMemento();
+					storageService.flushWorkspaceStorage().catch(onUnexpectedError);
+				}
+			}, 0));
+			this._register(Event.any(this.onDidAddGroup, this.onDidRemoveGroup, this.onDidMoveGroup, this.onDidChangeActiveGroup)(
+				() => this.saveEditorSession?.schedule()
+			));
+		}
 
 		this.registerListeners();
 	}
@@ -806,6 +822,15 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 		groupDisposables.add(
 			groupView.onDidModelChange(e => {
 				switch (e.kind) {
+					case GroupModelChangeKind.EDITOR_OPEN:
+					case GroupModelChangeKind.EDITOR_CLOSE:
+					case GroupModelChangeKind.EDITOR_MOVE:
+					case GroupModelChangeKind.EDITOR_ACTIVE:
+					case GroupModelChangeKind.EDITOR_PIN:
+					case GroupModelChangeKind.EDITOR_STICKY:
+					case GroupModelChangeKind.EDITOR_TRANSIENT:
+						this.saveEditorSession?.schedule();
+						break;
 					case GroupModelChangeKind.GROUP_LOCKED:
 						this._onDidChangeGroupLocked.fire(groupView);
 						break;

@@ -217,6 +217,11 @@ export class BrowserStorageService extends AbstractStorageService {
 		throw new Error('Migrating storage is currently unsupported in Web');
 	}
 
+	/** Commit pending workspace writes without asking every component to serialize its state. */
+	async flushWorkspaceStorage(): Promise<void> {
+		await this.workspaceStorage?.flush(0);
+	}
+
 	protected override shouldFlushWhenIdle(): boolean {
 		// this flush() will potentially cause new state to be stored
 		// since new state will only be created while the document
