@@ -54,6 +54,33 @@ test('CSS Peek only restarts for .gitignore in its RelativePattern folder', () =
   expect(result.stops).toEqual([result.watcherId]);
 });
 
+test('a missing workspace folder for *.md is watched from its nearest existing parent without widening matches', () => {
+  const result = runWithWorkspace(`
+    const fs = require('node:fs');
+    const root = process.env.SIDEX_BUN_SHIM_DIR;
+    const parent = path.join(root, 'config');
+    const base = path.join(parent, 'new', 'rules');
+    fs.mkdirSync(parent);
+    send('initialize', { workspaceFolders: [root] });
+    const watcher = vs.workspace.createFileSystemWatcher(new vs.RelativePattern(base, '*.md'));
+    watcher.onDidCreate(uri => received.push(path.basename(uri.fsPath)));
+    const { watcherId, paths, recursive } = starts[0];
+    fs.mkdirSync(base, { recursive: true });
+    dispatch(watcherId, [path.join(parent, 'outside.md'), path.join(base, 'rule.md'),
+      path.join(base, 'other.txt'), path.join(base, 'nested', 'ignored.md')], 'created');
+    watcher.dispose();
+    const existing = vs.workspace.createFileSystemWatcher(new vs.RelativePattern(base, '*.md'));
+    existing.dispose();
+    console.log(JSON.stringify({ paths, parent, recursive, received, stops, watcherId, base, existing: starts[1] }));
+  `);
+  expect(result.paths).toEqual([result.parent]);
+  expect(result.recursive).toBe(true);
+  expect(result.received).toEqual(['rule.md']);
+  expect(result.existing.paths).toEqual([result.base]);
+  expect(result.existing.recursive).toBe(false);
+  expect(result.stops).toEqual([result.watcherId, result.existing.watcherId]);
+});
+
 test('overlapping watches deliver only to their owner and match nested brace globs across roots', () => {
   const result = runWithWorkspace(`
     const firstWatch = vs.workspace.createFileSystemWatcher('**/*.{css,scss,less}');

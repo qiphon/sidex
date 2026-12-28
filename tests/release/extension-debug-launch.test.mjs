@@ -10,6 +10,39 @@ const dispatch = source.slice(source.indexOf('private _handleMessage('), source.
 const start = source.slice(source.indexOf('private async _onStartDebugging('), source.indexOf('private async _onStopDebugging('));
 const { code } = transformSync(`class Bridge { ${dispatch} ${start} }`, { loader: 'ts' });
 
+test('showing the debug console applies deferred styling even with no session or tree input', () => {
+  const repl = readFileSync('src/vs/workbench/contrib/debug/browser/repl.ts', 'utf8');
+  const start = repl.indexOf('this.onDidChangeBodyVisibility(visible =>');
+  const listener = repl.slice(start, repl.indexOf('\n\t\t);', start));
+  const { code } = transformSync('function register() { ' + listener + ' }', { loader: 'ts' });
+  const register = new Function(code + ';return register;')();
+  const calls = [];
+  let session;
+  const view = {
+    onDidChangeBodyVisibility(fn) { this.show = fn; },
+    model: {}, styleChangedWhenInvisible: true, debugService: { getViewModel: () => ({ focusedSession: session }) },
+    tree: {
+      getInput: () => session,
+      updateChildren() {
+        if (!session) throw new Error('TreeError [DebugRepl] Tree input not set');
+        calls.push('children');
+      },
+    },
+    replInput: { setModel() {} }, setMode() {}, updateInputDecoration() {}, refreshReplElements() {},
+    onDidStyleChange() { calls.push('style'); },
+  };
+  register.call(view);
+  view.show(false);
+  assert.deepEqual(calls, []);
+  view.show(true);
+  assert.deepEqual(calls, ['style']);
+  assert.equal(view.styleChangedWhenInvisible, false);
+  session = {};
+  view.styleChangedWhenInvisible = true;
+  view.show(true);
+  assert.deepEqual(calls, ['style', 'children', 'style']);
+});
+
 function debugTest(body) {
   const shim = prepareBunVscodeShim();
   try {

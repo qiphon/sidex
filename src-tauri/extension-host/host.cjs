@@ -3707,6 +3707,40 @@ function createVscodeShim() {
         const folder = containingFolder(scope?.uri ?? scope)?.folder;
         return host._configurationScopes.get(folder) ?? host._configurationScopes.get(undefined);
       };
+      // Language clients ask for whole sections via getConfiguration().get(name).
+      // The manifest and workbench store individual dotted keys.
+      const readSection = name => {
+        const prefix = name + '.';
+        const entries = new Map();
+        for (const [key, value] of host._configuration) {
+          if (key.startsWith(prefix) && value !== undefined) {
+            entries.set(key.slice(prefix.length), value);
+          }
+        }
+        for (const [key, entry] of Object.entries(scopedSettings() ?? {})) {
+          if (key.startsWith(prefix) && entry.value !== undefined) {
+            entries.set(key.slice(prefix.length), entry.value);
+          }
+        }
+        if (!entries.size) { return undefined; }
+        const result = Object.create(null);
+        for (const [key, value] of entries) {
+          const parts = key.split('.');
+          const leaf = parts.pop();
+          // An explicit setting is a leaf, even when its value is an object.
+          // Never write child properties into the original setting.
+          if (parts.some((_, i) => entries.has(parts.slice(0, i + 1).join('.')))) {
+            continue;
+          }
+          let target = result;
+          for (const part of parts) {
+            target[part] ??= Object.create(null);
+            target = target[part];
+          }
+          target[leaf] = value;
+        }
+        return result;
+      };
       const getVal = (key) => {
         if (key === undefined || key === null || key === '') {
           if (!section) {
@@ -3725,19 +3759,7 @@ function createVscodeShim() {
               return sectionVal;
             }
           }
-          const sectionPrefix = `${section}.`;
-          const sectionObj = Object.create(null);
-          for (const [cfgKey, cfgValue] of host._configuration.entries()) {
-            if (cfgKey.startsWith(sectionPrefix)) {
-              sectionObj[cfgKey.slice(sectionPrefix.length)] = cfgValue;
-            }
-          }
-          for (const [cfgKey, entry] of Object.entries(scopedSettings() ?? {})) {
-            if (cfgKey.startsWith(sectionPrefix) && entry.value !== undefined) {
-              sectionObj[cfgKey.slice(sectionPrefix.length)] = entry.value;
-            }
-          }
-          return sectionObj;
+          return readSection(section) ?? Object.create(null);
         }
         const full = section ? `${section}.${key}` : key;
         const scoped = scopedSettings()?.[full];
@@ -3750,7 +3772,7 @@ function createVscodeShim() {
           const sectionVal = host._configuration.get(section);
           if (sectionVal && typeof sectionVal === 'object' && key in sectionVal) return sectionVal[key];
         }
-        return undefined;
+        return readSection(full);
       };
       const proxy = {
         get(key, defaultValue) {
@@ -3849,6 +3871,24 @@ function createVscodeShim() {
       const pattern = rawPattern.split(path.sep).join('/');
       const base = globPattern?.baseUri?.fsPath || globPattern?.base;
       const roots = base ? [base] : host._workspaceFolders.length ? host._workspaceFolders : [process.cwd()];
+      // Native watches require an existing path. A RelativePattern can point
+      // at a future directory. Keep matching against the original base and
+      // never walk above the containing workspace to find a watch root.
+      let watchPaths = roots;
+      if (base && !fs.existsSync(base)) {
+        const match = containingFolder(base);
+        if (match?.relative) {
+          const parts = match.relative.split(path.sep);
+          while (parts.length) {
+            parts.pop();
+            const parent = path.join(match.folder, ...parts);
+            if (fs.existsSync(parent)) {
+              watchPaths = [parent];
+              break;
+            }
+          }
+        }
+      }
       const onCreate = new VscEventEmitter();
       const onChange = new VscEventEmitter();
       const onDelete = new VscEventEmitter();
@@ -3858,9 +3898,9 @@ function createVscodeShim() {
       host.emit('event', {
         type: 'startFileWatch',
         watcherId: id,
-        paths: roots,
+        paths: watchPaths,
         pattern,
-        recursive: pattern.includes('**') || pattern.includes('/'),
+        recursive: watchPaths !== roots || pattern.includes('**') || pattern.includes('/'),
       });
       return {
         onDidCreate: ignoreCreateEvents ? noopEvent : onCreate.event,

@@ -41,6 +41,35 @@ function runHost(script) {
   } finally { cleanupBunVscodeShim(shim.root); }
 }
 
+test('language servers can request whole configuration sections including defaults and scoped overrides', () => {
+  runHost(`
+    load('styles', null, { contributes: { configuration: [{ properties: {
+      'cssVariables.lookupFiles': { default: ['**/*.css'] },
+      'cssVariables.blacklistFolders': { default: ['**/node_modules'] },
+      'cssVariables.trace.server': { default: 'off' },
+      'cssVariablesExtra.unrelated': { default: true },
+    } }] } });
+    const root = path.resolve('project');
+    send('initialize', { workspaceFolders: [root] });
+    send('setConfiguration', { scopes: [
+      { settings: {} },
+      { folder: root, settings: { 'cssVariables.lookupFiles': { value: ['**/*.scss'] } } },
+    ] });
+    // vscode-languageclient's workspace/configuration request reads the parent,
+    // then converts undefined to null when crossing the JSON-RPC boundary.
+    const config = vs.workspace.getConfiguration();
+    const section = JSON.parse(JSON.stringify(config.get('cssVariables') ?? null));
+    assert.deepEqual(section, { lookupFiles: ['**/*.css'], blacklistFolders: ['**/node_modules'], trace: { server: 'off' } });
+    assert.equal(config.has('cssVariables'), true);
+    assert.equal(config.get('missing', 'fallback'), 'fallback');
+    assert.deepEqual(vs.workspace.getConfiguration('cssVariables').get('trace').server, 'off');
+    const local = vs.workspace.getConfiguration(undefined, vs.Uri.file(path.join(root, 'app.css')));
+    assert.deepEqual(local.get('cssVariables').lookupFiles, ['**/*.scss']);
+    assert.deepEqual(local.get('cssVariables.lookupFiles'), ['**/*.scss']);
+    assert.deepEqual(local.get('cssVariables').blacklistFolders, ['**/node_modules']);
+  `);
+});
+
 test('parallel consumers and a command await one shared ESM dependency before executing any entry point', () => {
   runHost(`
     globalThis.order = [];

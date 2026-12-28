@@ -2,12 +2,66 @@ import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { DeferredPromise, raceTimeout } from '../../src/vs/base/common/async.ts';
+import { URI } from '../../src/vs/base/common/uri.ts';
+import { getCodeEditor } from '../../src/vs/editor/browser/editorBrowser.ts';
 
 const read = path => readFileSync(new URL('../../' + path, import.meta.url), 'utf8');
 function compile(body, bindings) {
   const js = ts.transpileModule(body, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   return new Function(...Object.keys(bindings), js + '; return Fixture;')(...Object.values(bindings));
 }
+
+test('restarting with a diff open and focus outside the editor publishes the modified document and finishes activation', async () => {
+  const source = read('src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts');
+  const methods = source.slice(source.indexOf('private _onHandshake('), source.indexOf('private _syncExtensionState('))
+    + source.slice(source.indexOf('private _sendActiveEditor('), source.indexOf('private static readonly _DIAG_OWNER'));
+  const Fixture = compile('class Fixture { ' + methods + ' }', { getCodeEditor, setTimeout() {} });
+  const host = new Fixture();
+  const messages = [];
+  const listen = () => ({ dispose() {} });
+  let focus;
+  const editor = id => {
+    const model = { id, uri: URI.parse('file:///repo/' + id + '.ts'), getLanguageId: () => 'typescript', getOptions: () => ({}) };
+    return {
+      getEditorType: () => 'vs.editor.ICodeEditor', getId: () => id, getModel: () => model,
+      hasTextFocus: () => focus === id, getSelections: () => [], getVisibleRanges: () => [],
+      getOptions: () => ({ get() {} }), onDidChangeModel: listen, onDidFocusEditorText: listen,
+      onDidChangeCursorSelection: listen, onDidChangeConfiguration: listen, onDidScrollChange: listen, onKeyDown: listen,
+    };
+  };
+  const original = editor('original');
+  const modified = editor('modified');
+  const diff = {
+    getEditorType: () => 'vs.editor.IDiffEditor', getId: () => 'diff',
+    getModel: () => ({ original: original.getModel(), modified: modified.getModel() }),
+    getModifiedEditor: () => modified, getOriginalEditor: () => original,
+  };
+  Object.assign(host, {
+    _connected: true, _trackedEditors: new Map(), _restartWorkerReady: new DeferredPromise(),
+    _restartedSessionId: 'fresh', _syncExtensionState: async () => true, _syncOpenDocuments() {}, _syncActiveEditor() {},
+    _nextId: () => messages.length, _send: msg => messages.push(msg), _register() {}, logService: { info() {} },
+    _canSyncExtHostDocument: scheme => scheme === 'file',
+    editorService: { activeTextEditorControl: diff, visibleEditorPanes: [], onDidActiveEditorChange: listen },
+    codeEditorService: { listCodeEditors: () => [original, modified], onCodeEditorAdd: listen, onCodeEditorRemove: listen },
+  });
+  await host._onHandshake({ extensionCount: 1, extensions: [{ id: 'test.diff' }] });
+  expect(host._restartWorkerReady.isResolved).toBe(true);
+  expect(messages.map(m => m.type)).toEqual(['editorsDelta', 'activateExtension']);
+  expect(messages[0].params.newActiveEditor).toBe('modified,modified');
+  host._sendActiveEditor();
+  expect(messages.at(-1).params.uri).toBe('file:///repo/modified.ts');
+
+  focus = 'original';
+  host._updateTrackedEditors();
+  expect(messages.at(-1).params.newActiveEditor).toBe('original,original');
+  focus = undefined;
+  host.editorService.activeTextEditorControl = { ...diff, getModifiedEditor: () => null };
+  host._updateTrackedEditors();
+  expect(messages.at(-1).params.newActiveEditor).toBeNull();
+  host.editorService.activeTextEditorControl = modified;
+  host._updateTrackedEditors();
+  expect(messages.at(-1).params.newActiveEditor).toBe('modified,modified');
+});
 
 test('Restart Extension Host respects cancellation and awaits the desktop restart', async () => {
   const source = read('src/vs/workbench/browser/actions/developerActions.ts');

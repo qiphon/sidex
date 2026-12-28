@@ -3034,9 +3034,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private _sendActiveEditor(): void {
-		const editor = this.editorService.activeTextEditorControl;
-		const model = editor && 'getModel' in editor ? (editor as any).getModel() as ITextModel | null : null;
-		if (model?.uri && this._canSyncExtHostDocument(model.uri.scheme)) {
+		const model = getCodeEditor(this.editorService.activeTextEditorControl)?.getModel();
+		if (model && this._canSyncExtHostDocument(model.uri.scheme)) {
 			this._send({
 				id: this._nextId(),
 				type: 'activeEditorChanged',
@@ -3230,16 +3229,21 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			}
 
 			let activeId: string | null = null;
-			for (const editor of this.codeEditorService.listCodeEditors()) {
-				if (editor.hasTextFocus() && shouldTrack(editor)) {
-					activeId = getEditorId(editor);
+			for (const [id, editor] of currentEditors) {
+				if (editor.hasTextFocus()) {
+					activeId = id;
 					break;
 				}
 			}
 			if (!activeId) {
-				const activeControl = this.editorService.activeTextEditorControl;
-				if (activeControl && 'getId' in activeControl && shouldTrack(activeControl as any)) {
-					activeId = getEditorId(activeControl as any);
+				// When focus is in the sidebar, use the modified side of a diff.
+				// The diff control itself has a pair of models and no document URI.
+				const editor = getCodeEditor(this.editorService.activeTextEditorControl);
+				if (editor) {
+					const id = getEditorId(editor);
+					if (currentEditors.has(id)) {
+						activeId = id;
+					}
 				}
 			}
 
