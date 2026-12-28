@@ -840,7 +840,7 @@ class ExtensionHost extends EventEmitter {
   _handleSetLanguageConfiguration(id, params) {
     const { language, configuration } = params;
     if (language && configuration) {
-      this._languageConfigurations.set(language, configuration);
+      this._languageConfigurations.set(language, [configuration]);
       this.emit('event', { type: 'languageConfigurationChanged', language, configuration });
     }
     return { id, result: true };
@@ -3331,6 +3331,7 @@ function createVscodeShim() {
     };
   }
 
+  const syntaxTokenNames = ['other', 'comment', 'string', 'regex'];
   const languagesBase = {
     async setTextDocumentLanguage(document, languageId) {
       const uri = document.uri.toString();
@@ -3445,37 +3446,51 @@ function createVscodeShim() {
       return noopDisposable;
     },
     setLanguageConfiguration(language, config) {
-      host._languageConfigurations.set(language, config);
-      host.emit('event', {
-        type: 'languageConfigurationChanged',
-        language,
-        configuration: {
-          comments: config.comments
-            ? {
-                lineComment: config.comments.lineComment,
-                blockComment: config.comments.blockComment,
-              }
-            : undefined,
-          brackets: config.brackets,
-          autoClosingPairs: config.autoClosingPairs?.map((p) => (Array.isArray(p) ? { open: p[0], close: p[1] } : p)),
-          surroundingPairs: config.surroundingPairs?.map((p) => (Array.isArray(p) ? { open: p[0], close: p[1] } : p)),
-          wordPattern: config.wordPattern?.source,
-          indentationRules: config.indentationRules
-            ? {
-                increaseIndentPattern: config.indentationRules.increaseIndentPattern?.source,
-                decreaseIndentPattern: config.indentationRules.decreaseIndentPattern?.source,
-              }
-            : undefined,
-          onEnterRules: config.onEnterRules?.map((r) => ({
-            beforeText: r.beforeText?.source,
-            afterText: r.afterText?.source,
-            action: r.action,
-          })),
-        },
-      });
+      const configuration = {
+        comments: config.comments
+          ? { lineComment: config.comments.lineComment, blockComment: config.comments.blockComment }
+          : undefined,
+        brackets: config.brackets,
+        autoClosingPairs: config.autoClosingPairs?.map(pair => {
+          if (Array.isArray(pair)) {
+            return { open: pair[0], close: pair[1] };
+          }
+          const notIn = pair.notIn?.map(token => typeof token === 'number' ? syntaxTokenNames[token] ?? 'other' : token);
+          return { open: pair.open, close: pair.close, notIn };
+        }),
+        surroundingPairs: config.surroundingPairs?.map((p) => (Array.isArray(p) ? { open: p[0], close: p[1] } : p)),
+        wordPattern: config.wordPattern?.source,
+        indentationRules: config.indentationRules
+          ? {
+              increaseIndentPattern: config.indentationRules.increaseIndentPattern?.source,
+              decreaseIndentPattern: config.indentationRules.decreaseIndentPattern?.source,
+            }
+          : undefined,
+        onEnterRules: config.onEnterRules?.map((r) => ({
+          beforeText: r.beforeText?.source,
+          afterText: r.afterText?.source,
+          action: r.action,
+        })),
+      };
+      const registrations = host._languageConfigurations.get(language) ?? [];
+      registrations.push(configuration);
+      host._languageConfigurations.set(language, registrations);
+      host.emit('event', { type: 'languageConfigurationChanged', language, configuration });
       return {
         dispose() {
-          host._languageConfigurations.delete(language);
+          const index = registrations.indexOf(configuration);
+          if (index < 0 || registrations !== host._languageConfigurations.get(language)) {
+            return;
+          }
+          registrations.splice(index, 1);
+          if (index !== registrations.length) {
+            return;
+          }
+          // Disposing the newest override reveals the preceding one or the language file.
+          if (!registrations.length) {
+            host._languageConfigurations.delete(language);
+          }
+          host.emit('event', { type: 'languageConfigurationChanged', language, configuration: registrations.at(-1) ?? null });
         },
       };
     },

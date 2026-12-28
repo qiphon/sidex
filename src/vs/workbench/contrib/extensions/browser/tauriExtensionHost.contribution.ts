@@ -3536,10 +3536,14 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _langConfigDisposables = new Map<string, IDisposable>();
 
 	private _onLanguageConfigurationChanged(language: string, config: any): void {
-		if (!language || !config) {
+		if (!language) {
 			return;
 		}
 		this._langConfigDisposables.get(language)?.dispose();
+		this._langConfigDisposables.delete(language);
+		if (!config) {
+			return;
+		}
 
 		const langConfig: LanguageConfiguration = {};
 		if (config.comments) {
@@ -3569,7 +3573,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			} catch { /* ignore invalid regex */ }
 		}
 
-		const disposable = this.langConfigService.register(language, langConfig);
+		// Match MainThreadLanguageFeatures: explicit API registrations override manifest defaults.
+		const disposable = this.langConfigService.register(language, langConfig, 100);
 		this._langConfigDisposables.set(language, disposable);
 	}
 

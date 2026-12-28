@@ -255,7 +255,7 @@ async function boot() {
 			'chat.editor.enabled': false,
 			'chat.commandCenter.enabled': false,
 			'editor.bracketPairColorization.enabled': true,
-			'editor.guides.bracketPairs': true,
+			'editor.guides.bracketPairs': 'active',
 			'editor.linkedEditing': true,
 			'editor.suggest.showStatusBar': true,
 			'editor.inlineSuggest.enabled': true,
