@@ -19,7 +19,7 @@ function webkit(body) {
   if (child.exitCode !== 0) throw new Error(child.stderr.toString() || 'WebKit fixture timed out');
 }
 
-test('overlapping SCM panes share repository commands until removal or workbench shutdown', () => {
+function workbenchPane(body) {
   webkit(`
     class Element extends EventTarget {
       style = {};
@@ -31,7 +31,12 @@ test('overlapping SCM panes share repository commands until removal or workbench
     }
     globalThis.HTMLElement = globalThis.Element = Element;
     Object.assign(document, { createElement: () => new Element(), body: new Element(), documentElement: new Element() });
+    ${body}
+  `);
+}
 
+test('overlapping SCM panes share repository commands until removal or workbench shutdown', () => {
+  workbenchPane(`
     const { Emitter } = await import('./src/vs/base/common/event.ts');
     const { DisposableStore } = await import('./src/vs/base/common/lifecycle.ts');
     const { CommandsRegistry } = await import('./src/vs/platform/commands/common/commands.ts');
@@ -255,4 +260,90 @@ test('SideX reports unsupported Python integrations without granting proposals o
   policy.updateEnabledApiProposals([extra]);
   expect(extra.enabledApiProposals).toEqual([]);
   expect(errors.join(' ')).toContain('browser');
+});
+
+test('SCM extension trees can resolve the workbench accessible view service', () => {
+  workbenchPane(`
+    const { TreeViewPane } = await import('./src/vs/workbench/browser/parts/views/treeView.ts');
+    const { _util } = await import('./src/vs/platform/instantiation/common/instantiation.ts');
+    const { InstantiationService } = await import('./src/vs/platform/instantiation/common/instantiationService.ts');
+    const { ServiceCollection } = await import('./src/vs/platform/instantiation/common/serviceCollection.ts');
+    const { getSingletonServiceDescriptors } = await import('./src/vs/platform/instantiation/common/extensions.ts');
+    const { IStorageService, InMemoryStorageService, StorageScope, StorageTarget } = await import('./src/vs/platform/storage/common/storage.ts');
+    const { ACCESSIBLE_VIEW_SHOWN_STORAGE_PREFIX } = await import('./src/vs/platform/accessibility/common/accessibility.ts');
+    const { IAccessibleViewInformationService } = await import('./src/vs/workbench/services/accessibility/common/accessibleViewInformationService.ts');
+
+    assert.ok(_util.getServiceDependencies(TreeViewPane).some(d => d.id === IAccessibleViewInformationService));
+    const storage = new InMemoryStorageService();
+    const services = new ServiceCollection(...getSingletonServiceDescriptors(), [IStorageService, storage]);
+    const workbench = new InstantiationService(services, true);
+    const info = workbench.invokeFunction(accessor => accessor.get(IAccessibleViewInformationService));
+    assert.equal(info.hasShownAccessibleView('extension.history'), false);
+    storage.store(ACCESSIBLE_VIEW_SHOWN_STORAGE_PREFIX + 'extension.history', true, StorageScope.APPLICATION, StorageTarget.MACHINE);
+    assert.equal(info.hasShownAccessibleView('extension.history'), true);
+    assert.equal(info.hasShownAccessibleView('workbench.scm'), false);
+    workbench.dispose();
+    storage.dispose();
+  `);
+});
+
+test('broken extension views cannot displace SCM Changes or Graph on open, resize, move and removal', () => {
+  workbenchPane(`
+    const { SCMViewPaneContainer } = await import('./src/vs/workbench/contrib/scm/browser/scmViewPaneContainer.ts');
+    const { VIEW_PANE_ID: changes, HISTORY_VIEW_PANE_ID: graph } = await import('./src/vs/workbench/contrib/scm/common/scm.ts');
+    const { ViewContainerLocation } = await import('./src/vs/workbench/common/views.ts');
+    const sidebar = Object.create(SCMViewPaneContainer.prototype);
+    const failure = 'extension.unavailable';
+    const broken = 'extension.broken';
+    const visible = [failure, changes, broken, graph].map(id => ({ id, name: { value:id } }));
+    const ref = (viewDescriptor, index) => ({ viewDescriptor, index, collapsed:false });
+    const panes = () => sidebar.panes.map(p => p.id);
+    const errors = [], disposed = [], resized = [], moved = [];
+    Object.assign(sidebar, {
+      paneItems: [], didLayout: true, visible: true, dimension: { height: 600, width: 300 },
+      viewDescriptorService: { getViewContainerLocation: () => ViewContainerLocation.Sidebar },
+      logService: { error(message, err) { errors.push(err.message); } },
+      viewContainerModel: {
+        visibleViewDescriptors: visible,
+        getSize: id => id === changes ? 300 : 180,
+        move(from, to) { moved.push([from,to]); }
+      },
+      createView({ id }) {
+        if (id === failure) throw new Error(id);
+        return {
+          id, draggableElement: new EventTarget(), onDidChange: Event.None,
+          render() { if (id === broken) throw new Error(id); },
+          setVisible(value) { this.visible = value; },
+          dispose() { disposed.push(id); },
+        };
+      },
+      addPanes(added) {
+        for (const { pane, index } of added) {
+          assert.ok(index >= 0 && index <= this.paneItems.length);
+          this.paneItems.splice(index, 0, { pane });
+        }
+      },
+      resizePane(pane, size) { resized.push([pane.id, size]); },
+      removePanes(removed) { this.paneItems = this.paneItems.filter(item => !removed.includes(item.pane)); },
+      paneview: { movePane() {} }, updateTitleArea() {}
+    });
+    sidebar.onDidAddViewDescriptors(visible.map(ref));
+    assert.deepEqual(errors, [failure, broken]);
+    assert.deepEqual(disposed, [broken]);
+    assert.deepEqual(panes(), [changes, graph]);
+    assert.ok(sidebar.panes.every(p => p.visible));
+    assert.deepEqual(resized, [[changes,300],[graph,180]]);
+    assert.deepEqual([...sidebar.computeInitialSizes()], [[changes,300],[graph,300]]);
+    const extra = { id:'extension.history', name:{value:'History'} };
+    visible.splice(2, 0, extra);
+    sidebar.onDidAddViewDescriptors([ref(extra, 2)]);
+    assert.deepEqual(panes(), [changes, extra.id, graph]);
+    sidebar.onDidRemoveViewDescriptors([ref(visible.shift(), 0)]);
+    assert.deepEqual(panes(), [changes, extra.id, graph]);
+    sidebar.movePane(sidebar.getView(graph), sidebar.getView(changes));
+    assert.deepEqual(moved, [[graph, changes]]);
+    assert.deepEqual(panes(), [graph, changes, extra.id]);
+    sidebar.onDidRemoveViewDescriptors([ref(extra, 3)]);
+    assert.deepEqual(panes(), [graph, changes]);
+  `);
 });

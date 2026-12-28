@@ -804,10 +804,8 @@ export class ViewPaneContainer<MementoType extends object = object>
 		// Restore sizes only when the layout has happened
 		if (this.didLayout) {
 			let initialSizes;
-			for (let i = 0; i < this.viewContainerModel.visibleViewDescriptors.length; i++) {
-				const pane = this.panes[i];
-				const viewDescriptor = this.viewContainerModel.visibleViewDescriptors[i];
-				const size = this.viewContainerModel.getSize(viewDescriptor.id);
+			for (const pane of this.panes) {
+				const size = this.viewContainerModel.getSize(pane.id);
 
 				if (typeof size === 'number') {
 					this.resizePane(pane, size);
@@ -819,14 +817,25 @@ export class ViewPaneContainer<MementoType extends object = object>
 		}
 	}
 
+	// A failed view still has a descriptor, but must not take a place in the pane order or layout.
+	private getRenderedViewDescriptors(adding: readonly { pane: ViewPane }[] = []): readonly IViewDescriptor[] {
+		const visible = this.viewContainerModel.visibleViewDescriptors;
+		if (this.length + adding.length === visible.length) {
+			return visible;
+		}
+		const paneIds = new Set([...this.paneItems, ...adding].map(item => item.pane.id));
+		return visible.filter(view => paneIds.has(view.id));
+	}
+
 	private computeInitialSizes(): Map<string, number> {
 		const sizes: Map<string, number> = new Map<string, number>();
 		if (this.dimension) {
-			const totalWeight = this.viewContainerModel.visibleViewDescriptors.reduce(
+			const rendered = this.getRenderedViewDescriptors();
+			const totalWeight = rendered.reduce(
 				(totalWeight, { weight }) => totalWeight + (weight || 20),
 				0
 			);
-			for (const viewDescriptor of this.viewContainerModel.visibleViewDescriptors) {
+			for (const viewDescriptor of rendered) {
 				if (this.orientation === Orientation.VERTICAL) {
 					sizes.set(viewDescriptor.id, (this.dimension.height * (viewDescriptor.weight || 20)) / totalWeight);
 				} else {
@@ -873,18 +882,19 @@ export class ViewPaneContainer<MementoType extends object = object>
 		const panesToAdd: { pane: ViewPane; size: number; index: number; disposable: IDisposable }[] = [];
 
 		for (const { viewDescriptor, collapsed, index, size } of added) {
-			const pane = this.createView(viewDescriptor, {
-				id: viewDescriptor.id,
-				title: viewDescriptor.name.value,
-				fromExtensionId: (viewDescriptor as Partial<ICustomViewDescriptor>).extensionId,
-				expanded: !collapsed,
-				singleViewPaneContainerTitle: viewDescriptor.singleViewPaneContainerTitle
-			});
-
+			let pane: ViewPane | undefined;
 			try {
+				pane = this.createView(viewDescriptor, {
+					id: viewDescriptor.id,
+					title: viewDescriptor.name.value,
+					fromExtensionId: (viewDescriptor as Partial<ICustomViewDescriptor>).extensionId,
+					expanded: !collapsed,
+					singleViewPaneContainerTitle: viewDescriptor.singleViewPaneContainerTitle
+				});
 				pane.render();
 			} catch (error) {
 				this.logService.error(`Fail to render view ${viewDescriptor.id}`, error);
+				pane?.dispose();
 				continue;
 			}
 			if (pane.draggableElement) {
@@ -907,6 +917,13 @@ export class ViewPaneContainer<MementoType extends object = object>
 			}
 		}
 
+		const rendered = this.getRenderedViewDescriptors(panesToAdd);
+		if (rendered.length < this.viewContainerModel.visibleViewDescriptors.length) {
+			const order = new Map(rendered.map((view, index) => [view.id, index]));
+			for (const item of panesToAdd) {
+				item.index = order.get(item.pane.id) ?? item.index;
+			}
+		}
 		this.addPanes(panesToAdd);
 		this.restoreViewSizes();
 
@@ -921,10 +938,10 @@ export class ViewPaneContainer<MementoType extends object = object>
 	private onDidRemoveViewDescriptors(removed: IViewDescriptorRef[]): void {
 		removed = removed.sort((a, b) => b.index - a.index);
 		const panesToRemove: ViewPane[] = [];
-		for (const { index } of removed) {
-			const paneItem = this.paneItems[index];
-			if (paneItem) {
-				panesToRemove.push(this.paneItems[index].pane);
+		for (const { viewDescriptor } of removed) {
+			const pane = this.getView(viewDescriptor.id);
+			if (pane) {
+				panesToRemove.push(pane);
 			}
 		}
 
@@ -1189,9 +1206,6 @@ export class ViewPaneContainer<MementoType extends object = object>
 		const fromIndex = this.paneItems.findIndex(item => item.pane === from);
 		const toIndex = this.paneItems.findIndex(item => item.pane === to);
 
-		const fromViewDescriptor = this.viewContainerModel.visibleViewDescriptors[fromIndex];
-		const toViewDescriptor = this.viewContainerModel.visibleViewDescriptors[toIndex];
-
 		if (fromIndex < 0 || fromIndex >= this.paneItems.length) {
 			return;
 		}
@@ -1205,7 +1219,7 @@ export class ViewPaneContainer<MementoType extends object = object>
 
 		assertReturnsDefined(this.paneview).movePane(from, to);
 
-		this.viewContainerModel.move(fromViewDescriptor.id, toViewDescriptor.id);
+		this.viewContainerModel.move(from.id, to.id);
 
 		this.updateTitleArea();
 	}
