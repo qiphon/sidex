@@ -1120,6 +1120,7 @@ class ExtensionHost extends EventEmitter {
           selector: p.selector,
           extensionId: p.extensionId,
           displayName: p.displayName,
+          ...(p.documentWide ? { documentWide: true } : {}),
           ...(p.triggerCharacters?.length ? { triggerCharacters: p.triggerCharacters } : {}),
         }));
       }
@@ -1430,6 +1431,7 @@ class ExtensionHost extends EventEmitter {
     if (!callFn) return { id, result: null };
 
     const matchingProviders = providers.filter(p => this._matchSelector(p.selector, doc)
+      && (kind !== 'hover' || params.documentWide === undefined || p.documentWide === params.documentWide)
       && (kind !== 'completion' || params.triggerKind !== 1 || !params.triggerCharacter
         || p.triggerCharacters?.includes(params.triggerCharacter)));
     const promises = matchingProviders.map(p => {
@@ -3303,6 +3305,8 @@ function createVscodeShim() {
     const entry = {
       selector,
       provider,
+      // File-wide providers (e.g. inline blame) must not wait for language servers.
+      documentWide: kind === 'hover' && [selector].flat().every(s => s?.scheme === 'file' && !s.language && !s.pattern),
       triggerCharacters,
       extensionId: activating?.id,
       displayName: activating?.displayName || activating?.id,

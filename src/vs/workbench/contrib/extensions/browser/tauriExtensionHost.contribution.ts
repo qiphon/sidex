@@ -173,7 +173,7 @@ interface HandshakeMessage {
 	extensions: { id: string; name: string; commands?: string[] }[];
 }
 
-type ProviderCapabilities = Record<string, unknown[][]>;
+type ProviderCapabilities = Record<string, Array<unknown[] | { selector: unknown; documentWide?: boolean }>>;
 
 class TauriExtensionHostContribution extends Disposable implements IWorkbenchContribution {
 
@@ -2136,12 +2136,18 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.hover) {
-			this._providerRegistrations.push(
-				this.languageFeatures.hoverProvider.register(selectors(caps.hover), {
-					provideHover: (model, position, _token) =>
-						this._provideHover(model, position),
-				})
-			);
+			// Monaco renders each provider as soon as it resolves. Keep file-wide
+			// annotations independent of slower language-specific requests.
+			for (const documentWide of [true, false]) {
+				const group = caps.hover.filter(entry => (!Array.isArray(entry) && !!entry.documentWide) === documentWide);
+				if (group.length) {
+					this._providerRegistrations.push(
+						this.languageFeatures.hoverProvider.register(selectors(group), {
+							provideHover: (model, position) => this._provideHover(model, position, documentWide),
+						})
+					);
+				}
+			}
 		}
 
 		if (caps.definition) {
@@ -2571,11 +2577,13 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		return null;
 	}
 
-	private async _provideHover(model: ITextModel, position: Position): Promise<Hover | null> {
+	private async _provideHover(model: ITextModel, position: Position, documentWide = false): Promise<Hover | null> {
 		try {
-			const result = await this._request<{ contents: Array<Hover['contents'][number] | string>; range?: any } | null>('provideHover', modelToParams(model, position));
+			const result = await this._request<{ contents: Array<Hover['contents'][number] | string>; range?: any } | null>('provideHover', {
+				...modelToParams(model, position), documentWide,
+			});
 			if (!result?.contents?.length) {
-				return this._fallbackHover(model, position);
+				return documentWide ? null : this._fallbackHover(model, position);
 			}
 			const word = result.range ? null : model.getWordAtPosition(position);
 			return {
@@ -2589,7 +2597,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			if (this._shouldLogFailureBurst('hover-error', 3000)) {
 				this.logService.warn(`[ExtHost] hover error ${(error as Error)?.message ?? String(error)}`);
 			}
-			return this._fallbackHover(model, position);
+			return documentWide ? null : this._fallbackHover(model, position);
 		}
 	}
 

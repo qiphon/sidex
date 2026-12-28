@@ -175,13 +175,28 @@
 	left: -2px;
 }
 
-/* Badges — hidden */
+/* Keep the minimal activity bar, but show pending changes on Source Control. */
 .monaco-workbench .activitybar > .content :not(.monaco-menu) > .monaco-action-bar .badge .badge-content {
-	display: none !important;
+	display: none;
+}
+
+.monaco-workbench .activitybar > .content :not(.monaco-menu) > .monaco-action-bar .codicon-source-control-view-icon + .badge .badge-content {
+	display: block;
+	position: absolute;
+	bottom: 3px;
+	right: 2px;
+	box-sizing: border-box;
+	min-width: 15px;
+	height: 15px;
+	padding: 0 4px;
+	border-radius: 10px;
+	font: 600 10px/15px var(--vscode-font-family);
+	text-align: center;
+	box-shadow: 0 0 0 1px var(--vscode-activityBar-background);
 }
 
 .monaco-workbench .activitybar.compact > .content :not(.monaco-menu) > .monaco-action-bar .badge .badge-content {
-	top: 2px;
+	bottom: 2px;
 	right: 2px;
 	min-width: 6px;
 	height: 10px;

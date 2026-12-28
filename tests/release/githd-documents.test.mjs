@@ -275,3 +275,34 @@ test('GitHD blame defaults to detail immediately after extension installation', 
     cleanupBunVscodeShim(root);
   }
 });
+
+test('file-wide history hover is independent of an unresponsive language server', () => {
+  const { root } = prepareBunVscodeShim();
+  try {
+    const result = Bun.spawnSync([process.execPath, '-e', `
+      const assert = require('node:assert/strict');
+      const host = require('./src-tauri/extension-host/host.cjs');
+      host.initialize();
+      const vs = globalThis.__sidex_vscode_shim__;
+      const uri = 'file:///repo/sample.ts';
+      const send = (type, params) => host.handleMessage({ id: 10, type, params });
+      send('documentOpened', { uri, languageId: 'typescript', version: 1, text: 'sample' });
+      let languageCalls = 0;
+      vs.languages.registerHoverProvider('typescript', { provideHover() { languageCalls++; return new Promise(() => {}); } });
+      for (const text of ['Committed Files', 'Alice']) {
+        vs.languages.registerHoverProvider({ scheme: 'file' }, { provideHover() { return new vs.Hover(text); } });
+      }
+      const caps = send('getProviderCapabilities', {}).result;
+      const answer = new Promise(resolve => host.on('event', event => { if (event.id === 10) resolve(event.result); }));
+      send('provideHover', { uri, position: { line: 0, character: 6 }, documentWide: true });
+      assert.equal(languageCalls, 0);
+      assert.equal(caps.hover.filter(p => p.documentWide).length, 2);
+      assert.deepEqual((await answer).contents.map(c => c.value), ['Committed Files', 'Alice']);
+      console.log('independent hover verified');
+    `], { env: { ...process.env, SIDEX_BUN_SHIM_DIR: root }, timeout: 4500 });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    expect(result.stdout.toString()).toContain('independent hover verified');
+  } finally {
+    cleanupBunVscodeShim(root);
+  }
+});

@@ -5,14 +5,15 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { Disposable } from '../../../../base/common/lifecycle.js';
+import { RunOnceScheduler } from '../../../../base/common/async.js';
 import type { IDisposable } from '../../../../base/common/lifecycle.js';
 import { Emitter } from '../../../../base/common/event.js';
-import { observableValue } from '../../../../base/common/observable.js';
+import { autorun, observableValue } from '../../../../base/common/observable.js';
 import type { IObservable } from '../../../../base/common/observable.js';
 import { URI } from '../../../../base/common/uri.js';
 import { ResourceTree } from '../../../../base/common/resourceTree.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
-import { basename, relativePath } from '../../../../base/common/resources.js';
+import { basename, isEqualOrParent, relativePath } from '../../../../base/common/resources.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { MarkdownString } from '../../../../base/common/htmlContent.js';
 import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
@@ -40,11 +41,13 @@ import { IModelService } from '../../../../editor/common/services/model.js';
 import { ILanguageService } from '../../../../editor/common/languages/language.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
+import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+import { GitLineHistoryController } from './gitLineHistoryController.js';
 import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
 import { MenuId, MenuRegistry } from '../../../../platform/actions/common/actions.js';
 import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
 import { ITextModelService, ITextModelContentProvider } from '../../../../editor/common/services/resolverService.js';
-import { IFileService } from '../../../../platform/files/common/files.js';
+import { FileOperation, IFileService } from '../../../../platform/files/common/files.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { FileSystemProviderCapabilities, FileType, FilePermission } from '../../../../platform/files/common/files.js';
 import type {
@@ -1393,6 +1396,7 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 		@IFileService private readonly fileService: IFileService,
 		@IDecorationsService private readonly decorationsService: IDecorationsService,
 		@IQuickInputService quickInputService: IQuickInputService,
+		@IInstantiationService private readonly instantiationService: IInstantiationService,
 		@ITextModelService private readonly textModelService: ITextModelService
 	) {
 		super();
@@ -1466,7 +1470,7 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 		}
 
 		let isRepo: boolean = false;
-		let finalRepoPath = selectedRepoPath || rootPath;
+		const finalRepoPath = selectedRepoPath || rootPath;
 		try {
 			isRepo = await invokeGit<boolean>('git_is_repo', { path: finalRepoPath }) || false;
 			this.logService.info('[TauriGit] Checking if path is git repo:', finalRepoPath, 'Result:', isRepo);
@@ -1500,6 +1504,27 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 		this._registerCommitCommand(provider, finalRepoPath);
 
 		provider.setupHistoryProvider();
+
+		const history = this._register(this.instantiationService.createInstance(
+			GitLineHistoryController, finalRepoUri, (args: string[]) => invokeGit<string>('git_run', { path: finalRepoPath, args })
+		));
+		let revision: string | undefined;
+		this._register(autorun(reader => {
+			const head = provider.historyProvider.read(reader)?.historyItemRef.read(reader)?.revision;
+			if (head !== revision) {
+				revision = head;
+				history.refresh();
+			}
+		}));
+
+		const refresh = this._register(new RunOnceScheduler(() => provider.refresh(), 300));
+		this._register(this.fileService.onDidRunOperation(e => {
+			const movedIn = (e.isOperation(FileOperation.MOVE) || e.isOperation(FileOperation.COPY)) &&
+				isEqualOrParent(e.target.resource, finalRepoUri);
+			if (movedIn || isEqualOrParent(e.resource, finalRepoUri)) {
+				refresh.schedule();
+			}
+		}));
 
 		// Register git file decoration provider (letter badges: M, D, A, U, R)
 		const gitDecoProvider = new TauriGitDecorationProvider();
