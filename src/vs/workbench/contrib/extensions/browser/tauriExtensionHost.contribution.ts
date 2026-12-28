@@ -1296,6 +1296,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	private _extensionCount = 0;
 	private _activatedCount = 0;
+	private _providerSnapshot: string | undefined;
 	private _capabilitiesQueried = false;
 	private _capabilityRetryTimer: ReturnType<typeof setTimeout> | undefined;
 	private _capabilityRetryCount = 0;
@@ -1339,11 +1340,17 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				void this._onHandshake(msg as HandshakeMessage).catch(error => this.logService.warn('[ExtHost] Handshake initialization failed', error));
 				break;
 			case 'providerCapabilitiesChanged':
-				void this._queryAndRegisterProviders();
+				if (msg.capabilities) {
+					this._acceptProviderSnapshot(msg.capabilities);
+				} else {
+					void this._queryAndRegisterProviders();
+				}
 				break;
 			case 'extensionActivated':
 				this._activatedCount++;
-				this._queryAndRegisterProviders();
+				if (this._workerReady && this._providerSnapshot === undefined) {
+					void this._queryAndRegisterProviders();
+				}
 				break;
 			case 'commandRegistered':
 				this._onCommandRegistered(msg.commandId);
@@ -1936,6 +1943,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._handshakeSeen = true;
 		this._extensionCount = msg.extensionCount;
 		this._activatedCount = 0;
+		this._providerSnapshot = undefined;
 		this._capabilitiesQueried = false;
 		this._completionColdStart = true;
 		this._capabilityRetryCount = 0;
@@ -1992,6 +2000,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			commands: string[];
 			webviewViewProviders: string[];
 			customEditorProviders: string[];
+			providerCapabilities?: ProviderCapabilities;
 			virtualDocumentSchemes?: string[];
 			treeDataProviders?: { viewId: string; canSelectMany: boolean }[];
 		}>('getExtensionState', { workbenchCommands: true }, { timeoutMs: 5000, allowBeforeHandshake: true }).then(
@@ -2026,6 +2035,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 						this._onRegisterTreeDataProvider(viewId, canSelectMany);
 					}
 				}
+				if (state.providerCapabilities) {
+					this._acceptProviderSnapshot(state.providerCapabilities);
+				}
 				const kiloCmds = state.commands.filter(c => c.startsWith('kilo-code'));
 				this._workerReady = true;
 				this._workerReadySince = Date.now();
@@ -2050,12 +2062,34 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		);
 	}
 
+	private _acceptProviderSnapshot(caps: ProviderCapabilities): void {
+		// Empty snapshots are authoritative too, including after a reconnect
+		// where the previous worker may have disposed its last provider.
+		const snapshot = JSON.stringify(caps);
+		if (this._providerSnapshot === snapshot) { return; }
+		const trace = startupSpan('extension-providers');
+		try {
+			this._registerProviders(caps);
+			this._providerSnapshot = snapshot;
+			this._capabilitiesQueried = true;
+			clearTimeout(this._capabilityRetryTimer);
+			this._capabilityRetryTimer = undefined;
+			trace.ready();
+		} catch (error) {
+			// One broken provider must not block editor sync or worker readiness.
+			this._providerSnapshot = undefined;
+			this._capabilitiesQueried = false;
+			trace.failed();
+			this.logService.warn('[ExtHost] Failed to register language providers', error);
+		}
+	}
+
 	private _queryAndRegisterProviders(): Promise<void> {
 		return this._providerRequestQueue.run(() => this._queryProvidersOnce());
 	}
 
 	private async _queryProvidersOnce(): Promise<void> {
-		if (!this._connected || !this._handshakeSeen) { return; }
+		if (!this._connected || !this._handshakeSeen || this._providerSnapshot !== undefined) { return; }
 		const trace = startupSpan('extension-providers');
 		const socket = this._ws;
 		const started = Date.now();
@@ -2066,6 +2100,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				await this._syncExtensionState();
 				if (socket !== this._ws || !this._handshakeSeen) { trace.failed(); return; }
 			}
+			if (this._providerSnapshot !== undefined) { trace.ready(); return; }
 			this.logService.info(`[SideX-JS] provider capabilities kinds=${Object.keys(caps ?? {}).length} elapsed_ms=${Date.now() - started}`);
 			if (!caps || Object.keys(caps).length === 0) {
 				if (caps && this._providerRegistrations.length) { this._registerProviders(caps); }
@@ -2090,6 +2125,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			trace.ready();
 		} catch (e) {
 			trace.failed();
+			if (socket !== this._ws || !this._handshakeSeen || this._providerSnapshot !== undefined) { return; }
 			this.logService.warn(`[ExtHost] Could not get provider capabilities elapsed_ms=${Date.now() - started}:`, e);
 			if (socket === this._ws && this._connected && this._handshakeSeen && !this._capabilityRetryTimer && this._capabilityRetryCount < 5) {
 				this._capabilityRetryCount++;

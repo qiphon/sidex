@@ -1112,7 +1112,10 @@ class ExtensionHost extends EventEmitter {
   }
 
   _handleGetProviderCapabilities(id) {
-    const started = Date.now();
+    return { id, result: this._providerCapabilities() };
+  }
+
+  _providerCapabilities() {
     const capabilities = {};
     for (const [kind, providers] of Object.entries(this._providers)) {
       if (providers.length > 0) {
@@ -1125,8 +1128,7 @@ class ExtensionHost extends EventEmitter {
         }));
       }
     }
-    log(`[SideX-JS] provider capabilities kinds=${Object.keys(capabilities).length} elapsed_ms=${Date.now() - started}`);
-    return { id, result: capabilities };
+    return capabilities;
   }
 
   _commandIds() {
@@ -1145,7 +1147,10 @@ class ExtensionHost extends EventEmitter {
     const treeDataProviders = Array.from(this._treeProviders, ([viewId, { canSelectMany }]) => ({ viewId, canSelectMany }));
     return {
       id,
-      result: { commands, webviewViewProviders, customEditorProviders, virtualDocumentSchemes, treeDataProviders },
+      result: {
+        commands, webviewViewProviders, customEditorProviders, virtualDocumentSchemes, treeDataProviders,
+        providerCapabilities: this._providerCapabilities(),
+      },
     };
   }
 
@@ -3296,7 +3301,9 @@ function createVscodeShim() {
     capabilitiesPending = true;
     queueMicrotask(() => {
       capabilitiesPending = false;
-      host.emit('event', { type: 'providerCapabilitiesChanged' });
+      // A language server can block the worker while the next extension starts.
+      // Send the current selectors now instead of queuing another IPC request.
+      host.emit('event', { type: 'providerCapabilitiesChanged', capabilities: host._providerCapabilities() });
     });
   }
 
