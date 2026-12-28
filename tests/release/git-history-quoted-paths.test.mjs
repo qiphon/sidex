@@ -4,11 +4,47 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { URI } from '../../src/vs/base/common/uri.ts';
-import { readGitRevision } from '../../src/vs/workbench/contrib/scm/browser/gitRevisionContent.ts';
+import { readGitHistoryChanges, readGitRevision } from '../../src/vs/workbench/contrib/scm/browser/gitRevisionContent.ts';
 
 function gitResource(file, ref = 'HEAD') {
   return URI.file(file).with({ scheme: 'git', query: JSON.stringify({ path: file, ref }) });
 }
+
+test('SCM history preserves Chinese paths in initial commits and on both sides of renames', async () => {
+  const repo = mkdtempSync(join(tmpdir(), 'sidex-history-'));
+  try {
+    const run = async args => execFileSync('git', ['-c', 'core.quotePath=true', '-c', 'user.name=Test',
+      '-c', 'user.email=test@example.org', ...args], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    await run(['init', '-q']);
+    const before = '旧 文件.md';
+    const after = '文档/【技术方案】 #1.md';
+    const other = ' 说明.txt';
+    writeFileSync(join(repo, before), 'text');
+    await run(['add', '.']);
+    await run(['commit', '-qm', 'initial']);
+    const root = URI.file(repo);
+    const initial = await readGitHistoryChanges(root, 'HEAD', undefined, run);
+    expect(initial.map(c => c.uri.path)).toEqual([URI.joinPath(root, before).path]);
+    expect(initial[0].originalUri).toBeUndefined();
+
+    mkdirSync(join(repo, '文档'));
+    await run(['mv', before, after]);
+    writeFileSync(join(repo, other), 'another file');
+    await run(['add', '.']);
+    await run(['commit', '-qm', 'rename']);
+    const changes = await readGitHistoryChanges(root, 'HEAD', 'HEAD^', run);
+    expect(changes).toHaveLength(2);
+    expect(changes.some(c => c.uri.path === URI.joinPath(root, other).path)).toBe(true);
+    const rename = changes.find(c => c.uri.path === URI.joinPath(root, after).path);
+    expect(rename.originalUri.path).toBe('/' + before);
+    expect(rename.modifiedUri.path).toBe('/' + after);
+    for (const uri of [rename.originalUri, rename.modifiedUri]) {
+      expect(await run(['show', uri.query + ':' + uri.path.slice(1)])).toBe('text');
+    }
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
 
 test('GitHD can compare both revisions when git show quotes a UTF-8 filename', async () => {
   const repo = mkdtempSync(join(tmpdir(), 'sidex-quoted-'));

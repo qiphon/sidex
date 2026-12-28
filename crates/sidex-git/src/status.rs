@@ -28,121 +28,61 @@ pub struct StatusEntry {
     pub staged: bool,
 }
 
-/// Run `git status --porcelain=v2` and parse the output.
+/// Read NUL-delimited porcelain v2 so Git emits literal paths regardless of core.quotePath.
 pub fn get_status(repo_root: &Path) -> GitResult<Vec<StatusEntry>> {
-    let output = run_git(repo_root, &["status", "--porcelain=v2", "-uall"])?;
+    let output = run_git(repo_root, &["status", "--porcelain=v2", "-z", "-uall"])?;
+    let mut records = output.split_terminator('\0');
     let mut entries = Vec::new();
 
-    for line in output.lines() {
-        if line.is_empty() {
-            continue;
-        }
-
-        match line.as_bytes().first() {
-            // Ordinary changed entries: "1 XY ..."
-            Some(b'1') => {
-                if let Some(entry) = parse_ordinary_entry(line) {
-                    entries.push(entry);
-                }
-            }
-            // Renamed/copied entries: "2 XY ..."
+    while let Some(record) = records.next() {
+        let entry = match record.as_bytes().first() {
+            // 1 XY sub mH mI mW hH hI path
+            Some(b'1') => parse_tracked_entry(record, 9),
+            // 2 XY sub mH mI mW hH hI X### path NUL origPath NUL
             Some(b'2') => {
-                if let Some(entry) = parse_rename_entry(line) {
-                    entries.push(entry);
-                }
+                // The source path is a separate field, even if it looks like a status record.
+                let Some(_source) = records.next() else { break };
+                parse_tracked_entry(record, 10)
             }
-            // Unmerged entries: "u XY ..."
-            Some(b'u') => {
-                if let Some(entry) = parse_unmerged_entry(line) {
-                    entries.push(entry);
-                }
-            }
-            // Untracked: "? path"
-            Some(b'?') => {
-                let path = line.get(2..).unwrap_or("").to_string();
-                entries.push(StatusEntry {
-                    path,
-                    status: FileStatus::Untracked,
-                    staged: false,
-                });
-            }
-            // Ignored: "! path"
-            Some(b'!') => {
-                let path = line.get(2..).unwrap_or("").to_string();
-                entries.push(StatusEntry {
-                    path,
-                    status: FileStatus::Ignored,
-                    staged: false,
-                });
-            }
-            _ => {}
+            // u XY sub m1 m2 m3 mW h1 h2 h3 path
+            Some(b'u') => record.splitn(11, ' ').nth(10).map(|path| StatusEntry {
+                path: path.to_owned(),
+                status: FileStatus::Conflicted,
+                staged: false,
+            }),
+            Some(b'?' | b'!') => record.split_once(' ').map(|(kind, path)| StatusEntry {
+                path: path.to_owned(),
+                status: if kind == "?" {
+                    FileStatus::Untracked
+                } else {
+                    FileStatus::Ignored
+                },
+                staged: false,
+            }),
+            _ => None,
+        };
+        if let Some(entry) = entry {
+            entries.push(entry);
         }
     }
 
     Ok(entries)
 }
 
-/// Parse a "1 XY sub mH mI mW hH hI path" line.
-fn parse_ordinary_entry(line: &str) -> Option<StatusEntry> {
-    let parts: Vec<&str> = line.splitn(9, ' ').collect();
-    if parts.len() < 9 {
+fn parse_tracked_entry(record: &str, field_count: usize) -> Option<StatusEntry> {
+    // Limit splitting to the header so spaces in the final path are preserved.
+    let parts: Vec<_> = record.splitn(field_count, ' ').collect();
+    if parts.len() != field_count {
         return None;
     }
-    let xy = parts[1];
-    let path = parts[8].to_string();
-
-    let x = xy.as_bytes().first().copied().unwrap_or(b'.');
-    let y = xy.as_bytes().get(1).copied().unwrap_or(b'.');
-
-    let (status, staged) = if x == b'.' {
-        (char_to_status(y), false)
-    } else {
-        (char_to_status(x), true)
-    };
+    let xy = parts[1].as_bytes();
+    let staged = *xy.first()? != b'.';
+    let status = char_to_status(if staged { xy[0] } else { *xy.get(1)? });
 
     Some(StatusEntry {
-        path,
+        path: parts[field_count - 1].to_owned(),
         status,
         staged,
-    })
-}
-
-/// Parse a "2 XY sub mH mI mW hH hI X### origPath\tpath" line.
-fn parse_rename_entry(line: &str) -> Option<StatusEntry> {
-    let parts: Vec<&str> = line.splitn(10, ' ').collect();
-    if parts.len() < 10 {
-        return None;
-    }
-    let xy = parts[1];
-    let paths_part = parts[9];
-
-    let path = paths_part
-        .split('\t')
-        .next_back()
-        .unwrap_or(paths_part)
-        .to_string();
-
-    let x = xy.as_bytes().first().copied().unwrap_or(b'.');
-    let staged = x != b'.';
-
-    Some(StatusEntry {
-        path,
-        status: FileStatus::Renamed,
-        staged,
-    })
-}
-
-/// Parse a "u XY sub m1 m2 m3 hH path" line.
-fn parse_unmerged_entry(line: &str) -> Option<StatusEntry> {
-    let parts: Vec<&str> = line.splitn(8, ' ').collect();
-    if parts.len() < 8 {
-        return None;
-    }
-    let path = parts[7].to_string();
-    Some(StatusEntry {
-        path,
-        status: FileStatus::Conflicted,
-        staged: false,
     })
 }
 
@@ -159,6 +99,8 @@ fn char_to_status(c: u8) -> FileStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diff::{get_diff, get_diff_staged};
+    use crate::{commit, merge, stage, unstage};
     use std::fs;
     use tempfile::TempDir;
 
@@ -180,6 +122,112 @@ mod tests {
             .output()
             .unwrap();
         tmp
+    }
+
+    #[test]
+    fn chinese_status_paths_round_trip_through_index_and_diff() {
+        let tmp = init_repo();
+        let repo = tmp.path();
+        run_git(repo, &["config", "core.quotePath", "true"]).unwrap();
+        let name = "docs/live-family/【技术方案】中文 #1.md";
+        fs::create_dir_all(repo.join("docs/live-family")).unwrap();
+        fs::write(repo.join(name), "before\n").unwrap();
+
+        let [untracked] = &get_status(repo).unwrap()[..] else {
+            panic!("expected one untracked file");
+        };
+        assert_eq!(untracked.path, name);
+        stage(repo, &[Path::new(&untracked.path)]).unwrap();
+        let added = &get_status(repo).unwrap()[0];
+        assert_eq!(added.path, name);
+        assert!(added.staged);
+        commit(repo, "initial").unwrap();
+
+        fs::write(repo.join(name), "after\n").unwrap();
+        let changed = &get_status(repo).unwrap()[0];
+        assert_eq!(changed.path, name);
+        assert!(!changed.staged);
+        let path = Path::new(&changed.path);
+        assert!(get_diff(repo, path).unwrap().contains("+after"));
+        stage(repo, &[path]).unwrap();
+        let staged = &get_status(repo).unwrap()[0];
+        assert!(staged.staged);
+        let path = Path::new(&staged.path);
+        assert!(get_diff_staged(repo, path).unwrap().contains("+after"));
+        unstage(repo, &[path]).unwrap();
+        assert!(!get_status(repo).unwrap()[0].staged);
+    }
+
+    #[test]
+    fn rename_uses_destination_and_consumes_record_like_source() {
+        let tmp = init_repo();
+        let repo = tmp.path();
+        run_git(repo, &["config", "status.renames", "true"]).unwrap();
+        let old = "! 旧文件.txt";
+        let new = "文档/ 新文件.txt";
+        fs::write(repo.join(old), "content").unwrap();
+        stage(repo, &[Path::new(old)]).unwrap();
+        commit(repo, "initial").unwrap();
+        fs::create_dir(repo.join("文档")).unwrap();
+        run_git(repo, &["mv", old, new]).unwrap();
+        let entries = get_status(repo).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, new);
+        assert_eq!(entries[0].status, FileStatus::Renamed);
+        assert!(entries[0].staged);
+    }
+
+    #[test]
+    fn copy_uses_destination_without_duplicating_the_source() {
+        let tmp = init_repo();
+        let repo = tmp.path();
+        run_git(repo, &["config", "status.renames", "copies"]).unwrap();
+        fs::write(repo.join("原件"), "original\n").unwrap();
+        stage(repo, &[Path::new("原件")]).unwrap();
+        commit(repo, "initial").unwrap();
+        fs::copy(repo.join("原件"), repo.join("副本")).unwrap();
+        fs::write(repo.join("原件"), "original\nedit\n").unwrap();
+        stage(repo, &[Path::new("原件"), Path::new("副本")]).unwrap();
+        let entries = get_status(repo).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .any(|e| e.status == FileStatus::Copied && e.path == "副本"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn literal_escapes_and_whitespace_are_part_of_the_filename() {
+        let tmp = init_repo();
+        let name = " \"中文\\343\"\t换行\n .txt ";
+        fs::write(tmp.path().join(name), "content").unwrap();
+        stage(tmp.path(), &[Path::new(name)]).unwrap();
+        let entries = get_status(tmp.path()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, name);
+    }
+
+    #[test]
+    fn merge_and_status_return_the_same_unquoted_conflict_path() {
+        let tmp = init_repo();
+        let repo = tmp.path();
+        let name = "合并 冲突.txt";
+        let edit = |text: &str| {
+            fs::write(repo.join(name), text).unwrap();
+            stage(repo, &[Path::new(name)]).unwrap();
+            commit(repo, text).unwrap();
+        };
+        edit("base");
+        run_git(repo, &["checkout", "-b", "topic"]).unwrap();
+        edit("topic");
+        run_git(repo, &["checkout", "main"]).unwrap();
+        edit("main");
+        let result = merge(repo, "topic").unwrap();
+        assert!(!result.success);
+        assert_eq!(result.conflicts, [name]);
+        let entries = get_status(repo).unwrap();
+        assert_eq!(entries[0].path, name);
+        assert_eq!(entries[0].status, FileStatus::Conflicted);
     }
 
     #[test]

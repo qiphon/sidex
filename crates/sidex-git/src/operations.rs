@@ -758,10 +758,9 @@ pub fn merge(repo_root: &Path, branch: &str) -> GitResult<MergeResult> {
 }
 
 fn collect_conflict_paths(repo_root: &Path) -> GitResult<Vec<String>> {
-    let output = run_git(repo_root, &["diff", "--name-only", "--diff-filter=U"])?;
+    let output = run_git(repo_root, &["diff", "--name-only", "-z", "--diff-filter=U"])?;
     Ok(output
-        .lines()
-        .filter(|l| !l.is_empty())
+        .split_terminator('\0')
         .map(std::string::ToString::to_string)
         .collect())
 }

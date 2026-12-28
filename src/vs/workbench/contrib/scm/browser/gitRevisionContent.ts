@@ -1,5 +1,36 @@
 import { extUriBiasedIgnorePathCase } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
+import type { ISCMHistoryItemChange } from '../common/history.js';
+
+export const GIT_ORIGINAL_SCHEME = 'git-original';
+
+/** Read unquoted paths from diff-tree, including both paths for renames and copies. */
+export async function readGitHistoryChanges(
+	root: URI,
+	commit: string,
+	parent: string | undefined,
+	run: (args: string[]) => Promise<string>,
+): Promise<ISCMHistoryItemChange[]> {
+	const revisions = parent ? [parent, commit] : ['--root', commit];
+	const output = await run(['diff-tree', '--no-commit-id', '-r', '-M', '--name-status', '-z', ...revisions]);
+	const fields = output.split('\0');
+	const changes: ISCMHistoryItemChange[] = [];
+	for (let i = 0; i < fields.length - 1;) {
+		const status = fields[i++];
+		const original = fields[i++];
+		// Unlike status --porcelain=v2, diff-tree lists the source first.
+		const path = status.startsWith('R') || status.startsWith('C') ? fields[i++] : original;
+		if (!original || !path) {
+			break;
+		}
+		changes.push({
+			uri: URI.joinPath(root, path),
+			originalUri: status === 'A' ? undefined : URI.from({ scheme: GIT_ORIGINAL_SCHEME, path: `/${original}`, query: parent ?? `${commit}~1` }),
+			modifiedUri: status === 'D' ? undefined : URI.from({ scheme: GIT_ORIGINAL_SCHEME, path: `/${path}`, query: commit })
+		});
+	}
+	return changes;
+}
 
 // Some history providers pass through the quoted path from git show --name-status.
 // Only decode high bytes. An escape must never introduce a separator or a dot.

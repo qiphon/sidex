@@ -66,7 +66,7 @@ import {
 } from '../../../services/decorations/common/decorations.js';
 import { registerColor } from '../../../../platform/theme/common/colorRegistry.js';
 import { historyItemRefColor, historyItemRemoteRefColor } from './scmHistory.js';
-import { readGitRevision } from './gitRevisionContent.js';
+import { GIT_ORIGINAL_SCHEME, readGitHistoryChanges, readGitRevision } from './gitRevisionContent.js';
 
 // ─── Tauri invoke() bridge ──────────────────────────────────────────────────
 
@@ -345,8 +345,6 @@ function decodeGitGraphQuery(resource: URI): GitGraphQueryParams | null {
 }
 
 // ─── Git Original File System Provider ──────────────────────────────────────
-
-const GIT_ORIGINAL_SCHEME = 'git-original';
 
 class TauriGitOriginalFileProvider implements IFileSystemProvider {
 	readonly capabilities = FileSystemProviderCapabilities.FileReadWrite | FileSystemProviderCapabilities.Readonly;
@@ -895,53 +893,18 @@ class TauriGitHistoryProvider implements ISCMHistoryProvider {
 
 	async provideHistoryItemChanges(
 		historyItemId: string,
-		_historyItemParentId: string | undefined,
+		historyItemParentId: string | undefined,
 		_token?: CancellationToken
 	): Promise<ISCMHistoryItemChange[] | undefined> {
 		try {
-			const parentRef = _historyItemParentId ?? `${historyItemId}~1`;
-
 			const invoke = await getTauriInvoke();
 			if (!invoke) {
 				return [];
 			}
 
-			let nameOutput: string;
-			try {
-				nameOutput = (await invoke('git_run', {
-					path: this._rootPath,
-					args: ['diff-tree', '--no-commit-id', '-r', '--name-status', parentRef, historyItemId]
-				})) as string;
-			} catch {
-				try {
-					nameOutput = (await invoke('git_run', {
-						path: this._rootPath,
-						args: ['diff-tree', '--no-commit-id', '-r', '--name-only', historyItemId]
-					})) as string;
-				} catch {
-					return [];
-				}
-			}
-
-			if (!nameOutput || !nameOutput.trim()) {
-				return [];
-			}
-
-			return nameOutput
-				.trim()
-				.split('\n')
-				.filter(line => line.trim())
-				.map(line => {
-					const parts = line.split('\t');
-					const filePath = parts.length > 1 ? parts[parts.length - 1] : parts[0];
-					const relPath = filePath.trim();
-					const fileUri = URI.joinPath(this._rootUri, relPath);
-					return {
-						uri: fileUri,
-						originalUri: URI.from({ scheme: GIT_ORIGINAL_SCHEME, path: `/${relPath}`, query: parentRef }),
-						modifiedUri: URI.from({ scheme: GIT_ORIGINAL_SCHEME, path: `/${relPath}`, query: historyItemId })
-					} satisfies ISCMHistoryItemChange;
-				});
+			return await readGitHistoryChanges(this._rootUri, historyItemId, historyItemParentId, args =>
+				invoke('git_run', { path: this._rootPath, args }) as Promise<string>
+			);
 		} catch (err) {
 			this._logService.warn('[TauriGit] provideHistoryItemChanges failed', err);
 			return [];
