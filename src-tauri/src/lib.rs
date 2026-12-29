@@ -1087,6 +1087,7 @@ pub fn run() {
             commands::lsp_send_request,
             commands::lsp_stop_server,
             commands::lsp_list_servers,
+            commands::oxfmt_format,
             commands::oxlint_diagnostics,
             commands::oxlint_quick_fixes,
             commands::oxlint_close,

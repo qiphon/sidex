@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fixture, installedOxlint } from '../bun-migration/helpers.mjs';
+import { fixture, installedOxc } from '../bun-migration/helpers.mjs';
 import { stageDesktopRuntimeResources } from '../../scripts/stage-typescript-runtime.js';
 
 for (const platform of ['darwin', 'linux', 'win32']) {
@@ -16,7 +16,7 @@ for (const platform of ['darwin', 'linux', 'win32']) {
         f.write('extensions-rust/typescript-language-extension/sidex.toml', '[extension]\nid="sidex.typescript-language"\nwasm="./ts.wasm"\n');
         f.write('extensions-rust/typescript-language-extension/ts.wasm', Buffer.from([0,97,115,109,13,0,1,0]));
         f.write('src-tauri/extension-host/typescript/lib/tsserver.js', 'fixture');
-        installedOxlint(f.write, platform);
+        installedOxc(f.write, platform);
         const unpack = async (spec, dest) => {
           packageRequests.push(spec);
           fs.mkdirSync(path.join(dest, 'bin'), {recursive:true});

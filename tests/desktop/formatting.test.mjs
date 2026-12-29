@@ -14,6 +14,7 @@ const providers = [
   { selector: [{ scheme: 'file', pattern: '**/*.{ts,tsx}' }], extensionId: 'oxc.oxc-vscode', displayName: 'Oxc', providerId: 17 }
 ];
 const requests = [];
+let scopes;
 let browser, server, page, formatterError;
 
 beforeAll(async () => {
@@ -36,6 +37,8 @@ beforeAll(async () => {
             commands: [], webviewViewProviders: [], customEditorProviders: [],
             providerCapabilities: { formatting: providers, rangeFormatting: providers }
           } }));
+        } else if (type === 'setConfiguration') {
+          scopes = params.scopes;
         } else if (type === 'documentOpened' && params.uri === URI.file(file).toString()) {
           ready.resolve();
         } else if (type === 'provideFormatting' || type === 'provideRangeFormatting') {
@@ -64,7 +67,7 @@ beforeAll(async () => {
     const invoke = window.__TAURI_INTERNALS__.invoke;
     window.__TAURI_INTERNALS__.invoke = async (cmd, args, opts) => {
       if (cmd === 'settings_get' && args.scope === 'user') {
-        return { '[typescript]': { 'editor.defaultFormatter': 'oxc.oxc-vscode' } };
+        return { '[typescript]': { 'editor.defaultFormatter': 'oxc.oxc-vscode' }, 'oxc.fmt.configPath': 'config/local.json' };
       }
       if (cmd === 'extension_platform_bootstrap') {
         return { runtime: { engine: 'bun' }, transport: { kind: 'websocket', endpoint }, extensions: [] };
@@ -97,6 +100,10 @@ async function format(command, choice) {
   await page.evaluate(() => window.formatDone);
   return page.evaluate(() => window.__sidex_editorService.activeTextEditorControl.getValue());
 }
+
+test('the installed Oxc provider receives the user config path for its workspace', () => {
+  expect(scopes.find(scope => scope.folder === folder)?.settings['oxc.fmt.configPath']?.value).toBe('config/local.json');
+});
 
 test('Format Document With applies the one-off choice, including a non-default provider', async () => {
   expect(await format('editor.action.formatDocument.multiple', 'TypeScript 7')).toBe('let x = 1');

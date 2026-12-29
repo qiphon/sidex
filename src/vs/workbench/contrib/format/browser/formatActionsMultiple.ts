@@ -30,12 +30,7 @@ import {
 	IConfigurationRegistry,
 	Extensions as ConfigurationExtensions
 } from '../../../../platform/configuration/common/configurationRegistry.js';
-import {
-	Extensions as WorkbenchExtensions,
-	IWorkbenchContributionsRegistry,
-	IWorkbenchContribution
-} from '../../../common/contributions.js';
-import { LifecyclePhase } from '../../../services/lifecycle/common/lifecycle.js';
+import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { IExtensionService, toExtension } from '../../../services/extensions/common/extensions.js';
 import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
@@ -54,8 +49,23 @@ import { ILanguageStatusService } from '../../../services/languageStatus/common/
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
+import { oxcExtensionId, oxfmtId } from './oxfmt.contribution.js';
 
 type FormattingEditProvider = DocumentFormattingEditProvider | DocumentRangeFormattingEditProvider;
+
+function resolveFormatter<T extends FormattingEditProvider>(providers: T[], id: string | null): T | undefined {
+	if (id) {
+		const chosen = providers.find(provider => ExtensionIdentifier.equals(provider.extensionId, id));
+		// Respect an installed Oxc provider. Imported VS Code settings also work without it.
+		if (chosen || !ExtensionIdentifier.equals(id, oxcExtensionId)) {
+			return chosen;
+		}
+	} else if (providers.some(provider => provider.extensionId && !ExtensionIdentifier.equals(provider.extensionId, oxfmtId))) {
+		return undefined;
+	}
+	// The generic WASM routes have no formatter ID and may have no loaded component.
+	return providers.find(provider => ExtensionIdentifier.equals(provider.extensionId, oxfmtId));
+}
 
 export class DefaultFormatter extends Disposable implements IWorkbenchContribution {
 	static readonly configName = 'editor.defaultFormatter';
@@ -155,6 +165,12 @@ export class DefaultFormatter extends Disposable implements IWorkbenchContributi
 		DefaultFormatter.extensionItemLabels.push(nls.localize('null', 'None'));
 		DefaultFormatter.extensionDescriptions.push(nls.localize('nullFormatterDescription', 'None'));
 
+		if (formatterExtensionIds.has(oxfmtId)) {
+			DefaultFormatter.extensionIds.push(oxfmtId);
+			DefaultFormatter.extensionItemLabels.push('Oxfmt (SideX)');
+			DefaultFormatter.extensionDescriptions.push(nls.localize('oxfmtDescription', 'Use the bundled Oxc formatter.'));
+		}
+
 		for (const extension of extensions) {
 			if (extension.main || extension.browser) {
 				DefaultFormatter.extensionIds.push(extension.identifier.value);
@@ -178,16 +194,12 @@ export class DefaultFormatter extends Disposable implements IWorkbenchContributi
 			overrideIdentifier: document.getLanguageId()
 		});
 
-		if (defaultFormatterId) {
-			// good -> formatter configured
-			const defaultFormatter = formatter.find(formatter =>
-				ExtensionIdentifier.equals(formatter.extensionId, defaultFormatterId)
-			);
-			if (defaultFormatter) {
-				// formatter available
-				return defaultFormatter;
-			}
+		const defaultFormatter = resolveFormatter(formatter, defaultFormatterId);
+		if (defaultFormatter) {
+			return defaultFormatter;
+		}
 
+		if (defaultFormatterId) {
 			// bad -> formatter gone
 			const extension = await this._extensionService.getExtension(defaultFormatterId);
 			if (extension && this._extensionEnablementService.isEnabled(toExtension(extension))) {
@@ -354,10 +366,8 @@ export class DefaultFormatter extends Disposable implements IWorkbenchContributi
 	}
 }
 
-Registry.as<IWorkbenchContributionsRegistry>(WorkbenchExtensions.Workbench).registerWorkbenchContribution(
-	DefaultFormatter,
-	LifecyclePhase.Restored
-);
+// Commands can run as soon as the first editor opens, before the extension host is ready.
+registerWorkbenchContribution2('workbench.contrib.defaultFormatter', DefaultFormatter, WorkbenchPhase.BlockRestore);
 
 Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).registerConfiguration({
 	...editorConfigurationBaseNode,
@@ -390,12 +400,12 @@ async function showFormatterPick(
 	const languageService = accessor.get(ILanguageService);
 
 	const overrides = { resource: model.uri, overrideIdentifier: model.getLanguageId() };
-	const defaultFormatter = configService.getValue<string>(DefaultFormatter.configName, overrides);
+	const defaultFormatter = resolveFormatter(formatters, configService.getValue<string>(DefaultFormatter.configName, overrides));
 
 	let defaultFormatterPick: IIndexedPick | undefined;
 
 	const picks = formatters.map((provider, index) => {
-		const isDefault = ExtensionIdentifier.equals(provider.extensionId, defaultFormatter);
+		const isDefault = provider === defaultFormatter;
 		const pick: IIndexedPick = {
 			index,
 			label: provider.displayName || '',

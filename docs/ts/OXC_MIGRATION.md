@@ -98,6 +98,36 @@ changes, cross-file definition/references/rename, completion and type
 diagnostics. Unit tests cover Unicode, CRLF, malformed framing, exact response
 IDs, timed-out requests, syntax analysis and rename ranges.
 
+## Format with Oxfmt
+
+In a trusted local workspace, choose **Format Document With… → Oxfmt (SideX)**.
+The desktop app bundles Oxfmt and Bun. It formats the open buffer, including
+unsaved edits, without requiring a separately installed Oxc extension.
+
+To use the bundled formatter for TypeScript, add the following to user or
+workspace settings. Omit `oxc.fmt.configPath` to discover project configuration
+automatically. Enable `editor.formatOnSave` only if you want to format on save.
+
+```json
+{
+  "[typescript]": {
+    "editor.defaultFormatter": "sidex.oxfmt",
+    "editor.formatOnSave": true
+  },
+  "oxc.fmt.configPath": "~/.config/oxc/.oxfmtrc.json"
+}
+```
+
+Use an existing file. Absolute paths, paths relative to the containing workspace
+folder, `${workspaceFolder}`, `${fileDirname}`, `${userHome}` and `~/` are supported.
+For a standalone file, relative paths start in its directory. An invalid path
+produces a notification and leaves the buffer unchanged. To skip nested config
+discovery, set `oxc.fmt.disableNestedConfig` to `true`.
+
+If `editor.defaultFormatter` is `oxc.oxc-vscode`, an installed Oxc formatter
+still takes priority. When it is unavailable for the file, SideX uses the
+bundled formatter. Set `oxc.enable.oxfmt` to `false` to disable it.
+
 ## Oxlint in the desktop editor
 
 SideX runs the bundled Oxlint language server for open JavaScript, JSX,
@@ -135,7 +165,7 @@ after the frontend build to check editor interactions.
   initial LSP session uses the first workspace root.
 - Full completion item edits/auto-imports, snippets and completion resolve:
   the current WIT completion record cannot encode all these operations.
-- Oxfmt integration, project-wide linting, additional code actions,
+- Project-wide linting, additional code actions,
   semantic tokens and other features still required for complete parity.
 - Extract the other WASM language servers onto the new transport, move
   long-running provider calls outside the global WASM runtime lock, and

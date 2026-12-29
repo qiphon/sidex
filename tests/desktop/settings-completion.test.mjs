@@ -49,6 +49,15 @@ function suggestion(label) {
     .waitFor({ timeout: 3000 });
 }
 
+test('user settings offer the bundled Oxfmt config path and formatter id without extensions', async () => {
+  await edit('user', '{\n  |\n}');
+  await page.keyboard.type('"oxc.fmt.conf');
+  await suggestion('oxc.fmt.configPath');
+  await edit('user', '{\n  "editor.defaultFormatter": |\n}');
+  await page.keyboard.type('"sidex.ox');
+  await suggestion('sidex.oxfmt');
+}, 15000);
+
 test('typing a user setting suggests keys and inserts a complete property in JSONC', async () => {
   await edit('user', '{\n  // Save options\n  |\n}');
   await page.keyboard.type('"editor.formatOnSav');

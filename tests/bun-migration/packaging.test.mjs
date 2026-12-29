@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fixture, installedOxlint } from './helpers.mjs';
+import { fixture, installedOxc } from './helpers.mjs';
 import * as staging from '../../scripts/stage-typescript-runtime.js';
 
 const bunVersion = '1.5.0';
@@ -30,7 +30,7 @@ test('normal desktop build stages Bun and verifies its actual host architecture 
       `[extension]\nid = "sidex.typescript-language"\nwasm = "../target/wasm32-wasip2/release/${component}"\n`);
     f.write('extensions-rust/target/wasm32-wasip2/release/' + component, Buffer.from([0,97,115,109,13,0,1,0]));
     f.write('src-tauri/extension-host/typescript/lib/tsserver.js', 'server');
-    installedOxlint(f.write, 'linux');
+    installedOxc(f.write, 'linux');
     const packages = [];
     const unpack = async (spec, dest) => {
       packages.push(spec);

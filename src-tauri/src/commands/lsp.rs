@@ -35,19 +35,46 @@ impl LspState {
     }
 }
 
-fn start_oxlint(app: &AppHandle, root_uri: &str) -> Result<OxlintSession, String> {
-    use super::extension_platform::{desktop_runtime_dir, resolve_extension_runtime};
-    let cli = desktop_runtime_dir(app)
-        .map(|dir| dir.join("oxlint/dist/cli.js"))
+fn oxc_cli(app: &AppHandle, tool: &str) -> Result<std::path::PathBuf, String> {
+    let cli = super::extension_platform::desktop_runtime_dir(app)
+        .map(|dir| dir.join(tool).join("dist/cli.js"))
         .filter(|path| path.is_file());
     #[cfg(debug_assertions)]
     let cli = cli.or_else(|| {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../node_modules/oxlint/dist/cli.js");
+            .join("../node_modules")
+            .join(tool)
+            .join("dist/cli.js");
         path.is_file().then_some(path)
     });
-    let cli = cli.ok_or("Bundled Oxlint CLI is unavailable")?;
-    OxlintSession::start(&resolve_extension_runtime(app)?.path, &cli, root_uri)
+    cli.ok_or_else(|| format!("Bundled {tool} CLI is unavailable"))
+}
+
+fn start_oxlint(app: &AppHandle, root_uri: &str) -> Result<OxlintSession, String> {
+    let bun = super::extension_platform::resolve_extension_runtime(app)?;
+    OxlintSession::start(&bun.path, &oxc_cli(app, "oxlint")?, root_uri)
+}
+
+#[tauri::command]
+pub async fn oxfmt_format(
+    app: AppHandle,
+    root: std::path::PathBuf,
+    file: std::path::PathBuf,
+    text: String,
+    config_path: Option<String>,
+    disable_nested_config: bool,
+) -> Result<String, String> {
+    let bun = super::extension_platform::resolve_extension_runtime(&app)?;
+    sidex_lsp::oxfmt::format_document(
+        &bun.path,
+        &oxc_cli(&app, "oxfmt")?,
+        &root,
+        &file,
+        &text,
+        config_path.as_deref(),
+        disable_nested_config,
+    )
+    .await
 }
 
 #[tauri::command]

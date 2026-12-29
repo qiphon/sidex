@@ -3102,8 +3102,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._activeEditorSyncInitialized = true;
 		this._register(this.workspaceContextService.onDidChangeWorkspaceFolders(() => this._sendWorkspaceFolders()));
 		this._register(this.configurationService.onDidChangeConfiguration(event => {
-			if (this._connected && (event.affectsConfiguration('python') || event.affectsConfiguration('python-envs'))) {
-				this._sendPythonSettings();
+			if (this._connected && (event.affectsConfiguration('python') || event.affectsConfiguration('python-envs') || event.affectsConfiguration('oxc.fmt') || event.affectsConfiguration('oxc.enable'))) {
+				this._sendExtensionSettings();
 			}
 		}));
 		this._register(this.editorService.onDidActiveEditorChange(() => {
@@ -3115,18 +3115,19 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	private _sendWorkspaceFolders(): void {
 		// A workspaceContains activation can read settings as soon as initialize arrives.
-		this._sendPythonSettings();
+		this._sendExtensionSettings();
 		const workspaceFolders = this.workspaceContextService.getWorkspace().folders
 			.filter(folder => folder.uri.scheme === 'file').map(folder => folder.uri.fsPath);
 		this._send({ id: this._nextId(), type: 'initialize', params: { workspaceFolders } });
 	}
 
-	private _sendPythonSettings(): void {
+	private _sendExtensionSettings(): void {
 		const { user, workspace, workspaceFolder } = this.configurationService.keys();
 		// keys() has no resource argument, so folder-only settings must be collected separately.
 		const folderKeys = this.configurationService.getConfigurationData()?.folders.flatMap(([, model]) => model.keys) ?? [];
 		const keys = [...new Set([...user, ...workspace, ...workspaceFolder, ...folderKeys])]
-			.filter(key => key.startsWith('python.') || key.startsWith('python-envs.'));
+			.filter(key => key.startsWith('python.') || key.startsWith('python-envs.') ||
+				key.startsWith('oxc.fmt.') || key === 'oxc.enable' || key === 'oxc.enable.oxfmt');
 		const resources = this.workspaceContextService.getWorkspace().folders
 			.map(folder => folder.uri).filter(uri => uri.scheme === 'file');
 		const scopes = [undefined, ...resources].map(resource => ({

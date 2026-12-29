@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { stageDesktopLanguageResources } from '../../scripts/stage-typescript-runtime.js';
-import { installedOxlint } from '../bun-migration/helpers.mjs';
+import { installedOxc } from '../bun-migration/helpers.mjs';
 
 for (const platform of ['darwin', 'win32', 'linux']) {
 test(`desktop packaging stages a self-contained TS component and both ${platform} architectures`, async () => {
@@ -34,9 +34,12 @@ test(`desktop packaging stages a self-contained TS component and both ${platform
     await assert.rejects(stageDesktopLanguageResources({ root, platform, unpack }), /TypeScript WASM/);
     write('extensions-rust/target/wasm32-wasip2/release/' + component, Buffer.from([0,97,115,109,13,0,1,0]));
     write('src-tauri/extension-host/typescript/lib/tsserver.js', 'server');
-    installedOxlint(write, platform);
+    installedOxc(write, platform);
     await stageDesktopLanguageResources({ root, platform, unpack });
     const host = path.join(root, 'src-tauri/extension-host');
+    for (const arch of ['x64', 'arm64']) {
+      assert.ok(fs.existsSync(path.join(host, 'runtime', platform + '-' + arch, 'oxfmt/dist/cli.js')));
+    }
     const wasm = path.join(host, 'wasm-extensions/typescript-language-extension');
     assert.match(fs.readFileSync(path.join(wasm, 'sidex.toml'), 'utf8'), /wasm = "\.\/typescript_language_extension\.wasm"/);
     assert.ok(fs.existsSync(path.join(wasm, component)));
