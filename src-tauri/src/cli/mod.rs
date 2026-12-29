@@ -73,6 +73,8 @@ pub struct InstanceGuard {
 }
 
 pub fn start_or_forward(action: args::Action) -> Result<Option<InstanceGuard>, String> {
+    #[cfg(unix)]
+    let new_window = action.opens_new_window();
     let request = match action {
         args::Action::NewWindow(target) => {
             // Each desktop process owns its workbench, workspace services and CLI queue.
@@ -85,7 +87,9 @@ pub fn start_or_forward(action: args::Action) -> Result<Option<InstanceGuard>, S
                 _primary: None,
             }));
         }
-        args::Action::Open(target) => Some(launch(target, false)?),
+        args::Action::Open(target) | args::Action::ReuseWindow(target) => {
+            Some(launch(target, false)?)
+        }
         args::Action::Add(target) => Some(launch(target, true)?),
         args::Action::Start => None,
         _ => return Err("not a launch action".into()),
@@ -98,14 +102,18 @@ pub fn start_or_forward(action: args::Action) -> Result<Option<InstanceGuard>, S
         if !enqueue(request) {
             return Err("CLI launch queue unavailable".into());
         }
+        let receive = |bytes: Vec<u8>| match serde_json::from_slice::<Option<Launch>>(&bytes) {
+            Ok(request) => enqueue(request),
+            Err(_) => false,
+        };
+        if new_window {
+            // The first `sidex PATH` can receive --add, --goto and --reuse-window.
+            // Later paths launch locally even when another window owns the mailbox.
+            let primary = instance::try_start(&home, receive).map_err(|e| e.to_string())?;
+            return Ok(Some(InstanceGuard { _primary: primary }));
+        }
         let primary =
-            instance::start_or_forward(&home, &bytes, |bytes| {
-                match serde_json::from_slice::<Option<Launch>>(&bytes) {
-                    Ok(request) => enqueue(request),
-                    Err(_) => false,
-                }
-            })
-            .map_err(|e| e.to_string())?;
+            instance::start_or_forward(&home, &bytes, receive).map_err(|e| e.to_string())?;
         Ok(primary.map(|_primary| InstanceGuard {
             _primary: Some(_primary),
         }))
@@ -162,7 +170,7 @@ pub fn install_shell_command() -> Result<String, String> {
         let home = dirs::home_dir().ok_or("user home directory unavailable")?;
         let preferred = cfg!(target_os = "macos").then_some(std::path::Path::new("/usr/local/bin"));
         let link = install::install_default(&executable, &home, preferred)?;
-        return Ok(link.to_string_lossy().into_owned());
+        Ok(link.to_string_lossy().into_owned())
     }
     #[cfg(not(unix))]
     Err("Shell command installation is not yet supported on this platform".into())
@@ -177,7 +185,7 @@ pub fn uninstall_shell_command() -> Result<bool, String> {
             .map_err(|e| e.to_string())?;
         let home = dirs::home_dir().ok_or("user home directory unavailable")?;
         let preferred = cfg!(target_os = "macos").then_some(std::path::Path::new("/usr/local/bin"));
-        return install::uninstall_default(&executable, &home, preferred);
+        install::uninstall_default(&executable, &home, preferred)
     }
     #[cfg(not(unix))]
     Err("Shell command installation is not yet supported on this platform".into())

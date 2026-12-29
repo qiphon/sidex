@@ -1,5 +1,5 @@
 //! Unix launch handoff using a private, per-user mailbox. An OS file lock
-//! prevents multiple editor processes from opening the same state database.
+//! selects the window that receives forwarded requests.
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -125,6 +125,18 @@ pub fn start_or_forward(
     if message.len() > MAX_MESSAGE {
         return Err(std::io::Error::other("CLI request too large"));
     }
+    let primary = try_start(home, receive)?;
+    if primary.is_none() {
+        forward(&home.join(".sidex-cli"), message)?;
+    }
+    Ok(primary)
+}
+
+/// Claim the mailbox if available, leaving any running window untouched.
+pub fn try_start(
+    home: &Path,
+    receive: impl Fn(Vec<u8>) -> bool + Send + 'static,
+) -> std::io::Result<Option<Primary>> {
     let root = home.join(".sidex-cli");
     match fs::DirBuilder::new().mode(0o700).create(&root) {
         Ok(()) => {}
@@ -149,10 +161,7 @@ pub fn start_or_forward(
         .open(root.join("instance.lock"))?;
     match lock.try_lock() {
         Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            forward(&root, message)?;
-            return Ok(None);
-        }
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
         Err(std::fs::TryLockError::Error(e)) => return Err(e),
     }
     // An abnormal exit may leave a previous session marker. Publish only the

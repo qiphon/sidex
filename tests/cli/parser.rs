@@ -4,6 +4,32 @@ mod args;
 use args::{parse, Action};
 
 #[test]
+fn paths_open_in_new_windows_without_changing_targeted_commands() {
+    let cwd = std::env::current_dir().unwrap();
+    for args in [
+        &["."][..],
+        &["./Cargo.toml"],
+        &["--", "src-tauri"],
+        &["-n"],
+        &["--new-window", "Cargo.toml"],
+    ] {
+        assert!(parse(args, &cwd).unwrap().opens_new_window(), "{args:?}");
+    }
+    for args in [
+        &[][..],
+        &["--add", "."],
+        &["-g", "Cargo.toml:2"],
+        &["--goto", "Cargo.toml:2:4"],
+        &["-r", "./Cargo.toml"],
+        &["--reuse-window", "."],
+    ] {
+        assert!(!parse(args, &cwd).unwrap().opens_new_window(), "{args:?}");
+    }
+    assert!(parse(["--reuse-window"], &cwd).is_err());
+    assert!(parse(["-r", "missing-file"], &cwd).is_err());
+}
+
+#[test]
 fn parses_relative_folder_file_and_goto() {
     let cwd = std::env::current_dir().unwrap();
     let Action::Open(target) = parse(["."], &cwd).unwrap() else { panic!("expected open") };

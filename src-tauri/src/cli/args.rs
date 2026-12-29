@@ -15,9 +15,20 @@ pub enum Action {
     Help,
     Version,
     Open(Target),
+    ReuseWindow(Target),
     Add(Target),
     InstallShellCommand,
     UninstallShellCommand,
+}
+
+impl Action {
+    pub fn opens_new_window(&self) -> bool {
+        // --goto also produces Open, but targets the running editor.
+        matches!(
+            self,
+            Self::NewWindow(_) | Self::Open(Target { line: None, .. })
+        )
+    }
 }
 
 pub fn parse<I, S>(args: I, cwd: &Path) -> Result<Action, String>
@@ -34,6 +45,7 @@ where
         [flag] if flag == "--uninstall-shell-command" => return Ok(Action::UninstallShellCommand),
         [flag] if flag == "-n" || flag == "--new-window" => return Ok(Action::NewWindow(None)),
         [flag, path] if flag == "-n" || flag == "--new-window" => (path.as_str(), None, None),
+        [flag, path] if flag == "-r" || flag == "--reuse-window" => (path.as_str(), None, None),
         [flag, path] if flag == "--add" || flag == "-a" => (path.as_str(), None, None),
         [path] if !path.starts_with('-') => (path.as_str(), None, None),
         [flag, path] if flag == "--" => (path.as_str(), None, None),
@@ -81,14 +93,11 @@ where
         line,
         column,
     };
-    if matches!(args.first().map(String::as_str), Some("--add" | "-a")) {
-        if !target.is_directory {
-            return Err("--add requires a directory".into());
-        }
-        Ok(Action::Add(target))
-    } else if matches!(args.first().map(String::as_str), Some("-n" | "--new-window")) {
-        Ok(Action::NewWindow(Some(target)))
-    } else {
-        Ok(Action::Open(target))
+    match args.first().map(String::as_str) {
+        Some("--add" | "-a") if !target.is_directory => Err("--add requires a directory".into()),
+        Some("--add" | "-a") => Ok(Action::Add(target)),
+        Some("--new-window" | "-n") => Ok(Action::NewWindow(Some(target))),
+        Some("--reuse-window" | "-r") => Ok(Action::ReuseWindow(target)),
+        _ => Ok(Action::Open(target)),
     }
 }

@@ -80,7 +80,10 @@ fn main() {
     let action = cli::args::parse(&args, &cwd);
     let _instance = match action {
         Ok(Action::Help) => {
-            println!("SideX\nUsage: sidex [PATH] | -n, --new-window [PATH] | --add DIRECTORY | -g FILE:LINE[:COLUMN] | --install-shell-command | --uninstall-shell-command | --help | --version");
+            println!("SideX
+Usage: sidex [PATH] | -n, --new-window [PATH] | -r, --reuse-window PATH | --add DIRECTORY | -g FILE:LINE[:COLUMN] | --install-shell-command | --uninstall-shell-command | --help | --version
+Files and folders open in a new window by default.
+Use --reuse-window to open a path in the running editor on macOS or Linux.");
             return;
         }
         Ok(Action::Version) => {
