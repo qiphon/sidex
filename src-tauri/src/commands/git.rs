@@ -13,6 +13,10 @@ pub struct GitChange {
     pub path: String,
     pub status: String,
     pub staged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_oid: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -88,6 +92,8 @@ pub async fn git_status(path: String) -> Result<GitStatus, String> {
             path: e.path,
             status: file_status_str(e.status).to_string(),
             staged: e.staged,
+            head_oid: e.head_oid,
+            index_oid: e.index_oid,
         })
         .collect();
 
@@ -334,10 +340,14 @@ pub async fn git_reset(path: String, files: Vec<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn git_show(path: String, file: String) -> Result<Vec<u8>, String> {
+pub async fn git_show(path: String, file: String, oid: Option<String>) -> Result<Vec<u8>, String> {
     validate_path(&path)?;
     let repo = Path::new(&path);
-    sidex_git::show_file(repo, &file).map_err(git_err)
+    match oid {
+        Some(oid) => sidex_git::operations::show_blob(repo, &oid),
+        None => sidex_git::show_file(repo, &file),
+    }
+    .map_err(git_err)
 }
 
 #[tauri::command]

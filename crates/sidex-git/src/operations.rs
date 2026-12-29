@@ -622,10 +622,23 @@ pub fn remote_list(repo_root: &Path) -> GitResult<Vec<GitRemote>> {
 
 /// Show the HEAD version of a file as raw bytes.
 pub fn show_file(repo_root: &Path, file: &str) -> GitResult<Vec<u8>> {
-    let rev_file = format!("HEAD:{file}");
+    read_blob(repo_root, &format!("HEAD:{file}"))
+}
+
+/// Read an immutable file snapshot reported by porcelain v2.
+pub fn show_blob(repo_root: &Path, oid: &str) -> GitResult<Vec<u8>> {
+    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(GitError::Command {
+            message: "Invalid Git blob ID".into(),
+        });
+    }
+    read_blob(repo_root, oid)
+}
+
+fn read_blob(repo_root: &Path, object: &str) -> GitResult<Vec<u8>> {
     let output = git_command()
         .current_dir(repo_root)
-        .args(["show", &rev_file])
+        .args(["cat-file", "blob", object])
         .output()
         .map_err(GitError::Exec)?;
 
@@ -634,7 +647,7 @@ pub fn show_file(repo_root: &Path, file: &str) -> GitResult<Vec<u8>> {
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         Err(GitError::Command {
-            message: format!("git show error: {}", stderr.trim()),
+            message: format!("git cat-file error: {}", stderr.trim()),
         })
     }
 }
