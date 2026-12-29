@@ -1,3 +1,4 @@
+import type { DiffComment } from '../../inline/codeCommentContext.js';
 import { Component, DOM } from '../base.js';
 import { IToolCallInfo } from '../../sidexChatService.js';
 import { InlineDiffView, DiffCallbacks } from '../diff/inlineDiffView.js';
@@ -55,12 +56,13 @@ export interface FileEditInfo {
 	 * transcript) — NOT "created" — and must never trigger deletion.
 	 */
 	created?: boolean;
+	excerpt?: boolean;
 }
 
 export class ToolCallItem extends Component {
 	private _diffView: InlineDiffView | null = null;
 
-	constructor(tc: IToolCallInfo, editInfo?: FileEditInfo, private readonly _languageService?: ILanguageService, private readonly _modelService?: IModelService) {
+	constructor(tc: IToolCallInfo, editInfo?: FileEditInfo, private readonly _languageService?: ILanguageService, private readonly _modelService?: IModelService, private readonly _onComment?: (comment: DiffComment) => void) {
 		super('div', 'sc-tool-call');
 
 		if (editInfo && EDIT_TOOLS.has(tc.name)) {
@@ -143,6 +145,8 @@ export class ToolCallItem extends Component {
 		this.element.classList.add('sc-tool-call-diff');
 
 		const callbacks: DiffCallbacks = {
+			onComment: this._onComment,
+			excerpt: editInfo.excerpt,
 			onAccept: (_hunk: DiffHunk) => { },
 			onReject: (hunk: DiffHunk) => {
 				this._revertHunk(editInfo, hunk);

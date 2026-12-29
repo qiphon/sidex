@@ -127,6 +127,7 @@ export interface ISidexChatService {
 	connect(): void;
 	disconnect(): void;
 	sendMessage(text: string): void;
+	sendCodeComments(text: string, comments: string): Promise<boolean>;
 	clearMessages(): void;
 	stopStreaming(): void;
 	setMode(mode: AgentMode): void;
@@ -588,13 +589,36 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		});
 	}
 
-	/** Show the user's turn immediately, even if the socket is down. */
-	private _enqueueUserMessage(text: string): void {
+	/** Keep drafts in the composer until the socket accepts the entire turn.
+	 * Do not schedule a second, implicit send on reconnect for a retryable batch. */
+	async sendCodeComments(text: string, comments: string): Promise<boolean> {
+		if (this.isStreaming) { return false; }
+		if (!this._ws || this._connectionState !== 'connected') {
+			this.connect();
+			return false;
+		}
+		const sessionId = this._ensureSessionId();
+		this._setStreaming(true);
+		try {
+			return await this._sendWithContext(text, { sessionId, comments });
+		} catch {
+			if (this._sessionId === sessionId) { this._setStreaming(false); }
+			return false;
+		}
+	}
+
+	private _ensureSessionId(): string {
 		if (!this._sessionId) {
 			this._sessionId = `session-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 			this._gitStatusSent = false;
 			this._fetchGitStatus();
 		}
+		return this._sessionId;
+	}
+
+	/** Show the user's turn immediately, even if the socket is down. */
+	private _enqueueUserMessage(text: string): void {
+		this._ensureSessionId();
 
 		const lastMsg = this._messages[this._messages.length - 1];
 		if (lastMsg && lastMsg.role === 'user' && lastMsg.content === text) {
@@ -670,7 +694,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		} catch { /* rollback is best-effort */ }
 	}
 
-	private async _sendWithContext(text: string): Promise<void> {
+	private async _sendWithContext(text: string, review?: { sessionId: string; comments: string }): Promise<boolean> {
 		const originalSocket = this._ws;
 		if (!this._availableModels.some(m => m.id === this._serverModel)) {
 			await this._fetchServerInfo();
@@ -681,11 +705,11 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			console.warn('[SideX-AI] chat blocked: no available model');
 			this._setStreaming(false);
 			this._onDidReceiveChunk.fire({ type: 'error', content: 'No available chat model. Check Settings → Models and configure an authorized provider API key if necessary. Account sign-in alone does not confirm model access.' } as IStreamChunk);
-			return;
+			return false;
 		}
 		let contextPrefix = '';
 		const codebaseMatch = text.match(/@codebase\s*(.*)/);
-		if (LOCAL_TOOLS_SUPPORTED() && this._contextIndexed && (this._useDynamicContext || codebaseMatch)) {
+		if (LOCAL_TOOLS_SUPPORTED() && this._contextIndexed && ((!review && this._useDynamicContext) || codebaseMatch)) {
 			const searchQuery = codebaseMatch ? codebaseMatch[1].trim() || text : text;
 			const searchLimit = codebaseMatch ? 15 : 10;
 			const searchBudget = codebaseMatch ? 6000 : 4000;
@@ -714,13 +738,18 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 
 		const ctx = this._gatherWorkspaceContext();
 		const localToolsAvailable = LOCAL_TOOLS_SUPPORTED();
-		const recentEditContext = this._buildRecentEditContext();
+		const recentEditContext = review ? '' : this._buildRecentEditContext();
 
 		// Tool routing lives in the server system prompt (LocalExec). Putting it
 		// in the user turn as <system_instruction> makes Claude treat it as an
 		// injected fake system block and ignore it — especially on a Claude Code
 		// login, whose first system block is "You are Claude Code".
-		const messageText = contextPrefix + recentEditContext + text;
+		// Keep code excerpts out of mention detection and workspace search.
+		if (review && (review.sessionId !== this._sessionId || !this.isStreaming || this._ws.readyState !== WebSocket.OPEN)) {
+			throw new Error('Review cancelled or conversation changed');
+		}
+		const userText = review ? [text, review.comments].filter(Boolean).join('\n\n') : text;
+		const messageText = contextPrefix + recentEditContext + userText;
 
 		const payload = {
 			session_id: this._sessionId || '',
@@ -759,8 +788,8 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			context: {
 				active_file: ctx.activeFile,
 				language: ctx.language,
-				selection: ctx.selection,
-				selection_range: ctx.selectionRange,
+				selection: review ? null : ctx.selection,
+				selection_range: review ? null : ctx.selectionRange,
 				workspace_folders: ctx.workspaceFolders,
 				open_files: this._useDynamicContext
 					? ctx.openFiles.slice(0, 10).map(f => f.split('/').pop() || f)
@@ -773,7 +802,9 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		}
 
 		this._ws.send(JSON.stringify(payload));
+		if (review) { this._enqueueUserMessage(userText); }
 		console.info('[SideX-AI] message sent to local server');
+		return true;
 	}
 
 	private _buildRecentEditContext(): string {

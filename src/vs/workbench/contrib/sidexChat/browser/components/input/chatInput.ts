@@ -3,6 +3,8 @@ import { Emitter, Event } from '../../../../../../base/common/event.js';
 import { DisposableStore } from '../../../../../../base/common/lifecycle.js';
 import { Codicon } from '../../../../../../base/common/codicons.js';
 import { ThemeIcon } from '../../../../../../base/common/themables.js';
+import { SidexCodeComments } from '../../inline/codeComments.js';
+import { CodeCommentTray } from './codeCommentTray.js';
 import { MentionPopup } from './mentionPopup.js';
 import { MentionResolver, MentionItem } from '../../context/mentionResolver.js';
 import { URI } from '../../../../../../base/common/uri.js';
@@ -31,6 +33,8 @@ function codicon(c: ThemeIcon): HTMLSpanElement {
 }
 
 export class ChatInput extends Component {
+	private readonly _commentTray: CodeCommentTray;
+	private _sendingComments = false;
 	private _textareaEl: HTMLTextAreaElement;
 	private _sendBtn: HTMLElement;
 	private _stopBtn: HTMLElement;
@@ -97,7 +101,11 @@ export class ChatInput extends Component {
 	get mode(): AgentMode { return this._currentMode; }
 	get resolvedMentions(): readonly ResolvedMention[] { return this._resolvedMentions; }
 
-	constructor(private readonly _chatService: ISidexChatService) {
+	constructor(
+		private readonly _chatService: ISidexChatService,
+		private readonly _comments: SidexCodeComments,
+		private readonly _submitComments: (text: string, comments: string) => Promise<boolean>,
+	) {
 		super('div', 'sc-input-area');
 		this._maxMode = this._reasoningLevel === 'Ultra';
 
@@ -481,6 +489,9 @@ export class ChatInput extends Component {
 		`;
 		document.head.appendChild(styleEl);
 
+		this._commentTray = this._register(new CodeCommentTray(this._comments, () => void this._doSend()));
+		this._commentTray.appendTo(container);
+
 		// Mention pills container — sits above the textarea
 		this._mentionPillsContainer = DOM.append(container, $('div.sc-mention-pills'));
 		this._attachmentsContainer = DOM.append(container, $('div.sc-attachment-pills'));
@@ -624,6 +635,11 @@ export class ChatInput extends Component {
 		this._stopBtn.title = 'Stop';
 		this._stopBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><path d="M5 4C4.44772 4 4 4.44772 4 5V9C4 9.5523 4.44772 10 5 10H9C9.5523 10 10 9.5523 10 9V5C10 4.44772 9.5523 4 9 4H5ZM0 7C0 3.13401 3.13401 0 7 0C10.866 0 14 3.13401 14 7C14 10.866 10.866 14 7 14C3.13401 14 0 10.866 0 7Z"/></svg>';
 		this._stopBtn.style.display = 'none';
+		this.on(this._sendBtn, 'click', () => void this._doSend());
+		this.on(this._stopBtn, 'click', () => this._onStop.fire());
+		this._register(this._comments.onDidChange(() => this._syncSendButtonState()));
+		this._syncSendButtonState();
+		this.setStreaming(this._chatService.isStreaming);
 
 		// Initialize mention system
 		this._mentionResolver = new MentionResolver({
@@ -673,6 +689,7 @@ export class ChatInput extends Component {
 		// Keyboard events — handle mention popup navigation before normal input handling
 		this.on(this._textareaEl, 'keydown', (e) => {
 			const ke = e as KeyboardEvent;
+			if (ke.isComposing || ke.keyCode === 229) { return; }
 
 			if (this._mentionPopup.isVisible) {
 				if (ke.key === 'ArrowDown') {
@@ -700,7 +717,7 @@ export class ChatInput extends Component {
 
 			if (ke.key === 'Enter' && !ke.shiftKey) {
 				ke.preventDefault();
-				this._doSend();
+				void this._doSend();
 			}
 		});
 
@@ -809,6 +826,7 @@ export class ChatInput extends Component {
 	focus(): void { this._textareaEl.focus(); }
 
 	setStreaming(streaming: boolean): void {
+		this._commentTray.setBusy(streaming || this._sendingComments);
 		this._sendBtn.style.display = streaming ? 'none' : 'flex';
 		this._stopBtn.style.display = streaming ? 'flex' : 'none';
 	}
@@ -1368,7 +1386,7 @@ export class ChatInput extends Component {
 	}
 
 	private _hasSendableContent(): boolean {
-		return this._textareaEl.value.trim().length > 0 ||
+		return this._comments.size > 0 || this._textareaEl.value.trim().length > 0 ||
 			this._resolvedMentions.length > 0 ||
 			this._attachments.length > 0;
 	}
@@ -1406,13 +1424,10 @@ export class ChatInput extends Component {
 
 	// --- Send ---
 
-	private _doSend(): void {
+	private async _doSend(): Promise<void> {
 		const text = this._textareaEl.value.trim();
-		if (!this._hasSendableContent()) { return; }
-
-		this._textareaEl.value = '';
-		this._autoResize();
-		this._sendBtn.classList.add('disabled');
+		if (!this._hasSendableContent() || this._chatService.isStreaming || this._sendingComments) { return; }
+		if (this._comments.size && !this._commentTray.canSend()) { return; }
 
 		// Build the full message with mention context prepended
 		let fullMessage = '';
@@ -1423,7 +1438,27 @@ export class ChatInput extends Component {
 		const attachmentDisplay = this._buildAttachmentDisplayMarkdown();
 		fullMessage += [text, attachmentDisplay].filter(Boolean).join('\n\n');
 
-		// Clear mentions
+		if (this._comments.size) {
+			this._sendingComments = true;
+			this._commentTray.setBusy(true);
+			this._textareaEl.readOnly = true;
+			try {
+				const sent = await this._comments.send(comments => this._submitComments(fullMessage, comments));
+				if (!sent) {
+					this._commentTray.showError('Comments not sent. Check the connection and selected model, then retry.');
+					return;
+				}
+			} finally {
+				this._sendingComments = false;
+				this._textareaEl.readOnly = false;
+				this._commentTray.setBusy(this._chatService.isStreaming);
+			}
+		} else {
+			this._onSend.fire(fullMessage);
+		}
+
+		this._textareaEl.value = '';
+		this._autoResize();
 		const mentionsCopy = [...this._resolvedMentions];
 		this._resolvedMentions = [];
 		this._attachments = [];
@@ -1431,8 +1466,8 @@ export class ChatInput extends Component {
 		this._mentionPillsContainer.style.display = 'none';
 		DOM.clearNode(this._attachmentsContainer);
 
+		this._syncSendButtonState();
 		this._onSendWithMentions.fire({ text: fullMessage, mentions: mentionsCopy });
-		this._onSend.fire(fullMessage);
 	}
 
 	private _autoResize(): void {

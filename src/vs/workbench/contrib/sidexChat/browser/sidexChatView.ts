@@ -23,6 +23,7 @@ import { URI } from '../../../../base/common/uri.js';
 import { ILanguageService } from '../../../../editor/common/languages/language.js';
 import { IModelService } from '../../../../editor/common/services/model.js';
 import { ChatHeader } from './components/toolbar/chatHeader.js';
+import { ISidexCodeComments, SidexCodeComments } from './inline/codeComments.js';
 import { ChatInput } from './components/input/chatInput.js';
 import { UserMessage } from './components/messages/userMessage.js';
 import { AssistantMessage } from './components/messages/assistantMessage.js';
@@ -72,6 +73,7 @@ export class SidexChatViewPane extends ViewPane {
 		@IThemeService themeService: IThemeService,
 		@IHoverService hoverService: IHoverService,
 		@ISidexChatService private readonly chatService: ISidexChatService,
+		@ISidexCodeComments private readonly codeComments: SidexCodeComments,
 		@IEditorService private readonly editorService: IEditorService,
 		@ILanguageService private readonly languageService: ILanguageService,
 		@IModelService private readonly modelService: IModelService,
@@ -124,7 +126,10 @@ export class SidexChatViewPane extends ViewPane {
 
 		this._welcomeEl.innerHTML = logoSvg;
 
-		this._input = new ChatInput(this.chatService);
+		this._input = new ChatInput(this.chatService, this.codeComments, (text, comments) => {
+			this._prepareTurn();
+			return this.chatService.sendCodeComments(text, comments);
+		});
 		this._input.appendTo(parent);
 		this._viewDisposables.add(this._input);
 
@@ -211,15 +216,19 @@ export class SidexChatViewPane extends ViewPane {
 		});
 	}
 
+	private _prepareTurn(): void {
+		this._turnStartTime = Date.now();
+		this._userHasScrolledUp = false;
+		this._lastDiffRebuildEditCount = 0;
+	}
+
 	private _bindEvents(): void {
 		this._viewDisposables.add(this._input.onSend(text => {
 			if (text.startsWith('/orchestrate ')) {
 				this._startOrchestration(text.slice('/orchestrate '.length));
 				return;
 			}
-			this._turnStartTime = Date.now();
-			this._userHasScrolledUp = false;
-			this._lastDiffRebuildEditCount = 0;
+			this._prepareTurn();
 			this.chatService.sendMessage(text);
 		}));
 		this._viewDisposables.add(this._input.onStop(() => this.chatService.stopStreaming()));
@@ -587,7 +596,7 @@ export class SidexChatViewPane extends ViewPane {
 				const isThinking = this.chatService.isThinking && i === messages.length - 1;
 				const comp = new AssistantMessage(msg, duration, (filePath) => {
 					this._openFile(filePath);
-				}, isThinking, messages, this.languageService, this.modelService);
+				}, isThinking, messages, this.languageService, this.modelService, comment => this.codeComments.addDiff(comment));
 				comp.appendTo(this._messagesEl);
 				this._viewDisposables.add(comp);
 				this._viewDisposables.add(comp.onCopy(text => {

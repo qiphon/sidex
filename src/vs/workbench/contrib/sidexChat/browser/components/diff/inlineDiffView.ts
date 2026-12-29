@@ -3,6 +3,9 @@
  *  Shows filename + change counts, colored diff lines, and text action buttons.
  *--------------------------------------------------------------------------------------------*/
 
+import { MutableDisposable } from '../../../../../../base/common/lifecycle.js';
+import { CodeCommentForm, maxExcerpt } from '../../inline/codeCommentForm.js';
+import type { DiffComment } from '../../inline/codeCommentContext.js';
 import { Component, DOM, $ } from '../base.js';
 import { Emitter, Event } from '../../../../../../base/common/event.js';
 import { computeDiff, groupIntoHunks, DiffHunk } from './diffAlgorithm.js';
@@ -14,6 +17,8 @@ import { getIconClasses } from '../../../../../../editor/common/services/getIcon
 import { FileKind } from '../../../../../../platform/files/common/files.js';
 
 export interface DiffCallbacks {
+	onComment?: (comment: DiffComment) => void;
+	excerpt?: boolean;
 	onAccept: (hunk: DiffHunk) => void;
 	onReject: (hunk: DiffHunk) => void;
 	onAcceptAll: () => void;
@@ -21,6 +26,7 @@ export interface DiffCallbacks {
 }
 
 export class InlineDiffView extends Component {
+	private readonly _comment = this._register(new MutableDisposable<CodeCommentForm>());
 	private readonly _hunks: DiffHunk[];
 	private readonly _callbacks: DiffCallbacks;
 	private readonly _filePath: string;
@@ -147,6 +153,26 @@ export class InlineDiffView extends Component {
 				lineEl.setAttribute('data-type', line.type === 'context' ? 'unchanged' : line.type);
 				lineEl.classList.add(line.type);
 				DOM.append(lineEl, DOM.$('div.ui-default-diff__indicator-strip'));
+				const onComment = this._callbacks.onComment;
+				const side = line.type === 'removed' ? 'original' : 'modified';
+				const number = side === 'original' ? line.oldLineNo : line.newLineNo;
+				if (onComment && number !== undefined) {
+					const add = DOM.append(lineEl, DOM.$<HTMLButtonElement>('button.sc-diff-comment-add.codicon.codicon-add'));
+					add.type = 'button';
+					add.title = 'Add AI comment';
+					add.setAttribute('aria-label', add.title + ' on ' + side + ' line ' + number);
+					add.onclick = () => {
+						const excerpt = !!this._callbacks.excerpt;
+						const label = (excerpt ? 'Excerpt line ' : 'Line ') + number;
+						const form = new CodeCommentForm(label, line.content.length > maxExcerpt, body => {
+							onComment({ path: this._filePath, line: number, side, code: line.content, excerpt, body });
+						}, () => { this._comment.clear(); add.focus({ preventScroll: true }); });
+						this._comment.value = form;
+						lineEl.after(form.element);
+						form.focus();
+						form.element.scrollIntoView({ block: 'nearest' });
+					};
+				}
 				const cont = DOM.append(lineEl, DOM.$('div.ui-default-diff__line-content'));
 				cont.textContent = line.content;
 

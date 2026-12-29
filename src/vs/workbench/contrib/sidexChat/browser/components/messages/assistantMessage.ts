@@ -1,3 +1,4 @@
+import type { DiffComment } from '../../inline/codeCommentContext.js';
 import { Component, DOM, $ } from '../base.js';
 import { Emitter, Event } from '../../../../../../base/common/event.js';
 import { Codicon } from '../../../../../../base/common/codicons.js';
@@ -22,7 +23,7 @@ export class AssistantMessage extends Component {
 
 	get thinkingBlock(): ThinkingBlock | null { return this._thinkingBlock; }
 
-	constructor(msg: IChatMessage, turnDurationMs?: number, onFileClick?: (path: string) => void, isThinking?: boolean, allMessages?: readonly IChatMessage[], languageService?: ILanguageService, modelService?: IModelService) {
+	constructor(msg: IChatMessage, turnDurationMs?: number, onFileClick?: (path: string) => void, isThinking?: boolean, allMessages?: readonly IChatMessage[], languageService?: ILanguageService, modelService?: IModelService, onComment?: (comment: DiffComment) => void) {
 		super('div', 'composer-rendered-message');
 		this.element.style.cssText = 'display: block; outline: none; padding-top: 0px; padding-bottom: 0px; background-color: var(--composer-pane-background); opacity: 1; z-index: 99; margin-bottom: 12px;';
 
@@ -72,7 +73,7 @@ export class AssistantMessage extends Component {
 			// Edit tool calls ALWAYS render with inline diffs
 			for (const tc of editCalls) {
 				const editInfo = editInfoMap.get(tc.id);
-				const item = new ToolCallItem(tc, editInfo, languageService, modelService);
+				const item = new ToolCallItem(tc, editInfo, languageService, modelService, onComment);
 				item.appendTo(this.element);
 				this._register(item);
 			}
@@ -176,7 +177,7 @@ function buildEditInfoMap(toolCalls: IToolCallInfo[]): Map<string, FileEditInfo>
 						} else {
 							// No fresh full-file content: show the exact edit chunk.
 							// This covers user/manual changes between agent edits.
-							result.set(tc.id, { filePath, oldContent: oldStr, newContent: newStr });
+							result.set(tc.id, { filePath, oldContent: oldStr, newContent: newStr, excerpt: true });
 							fileContents.set(filePath, newStr);
 							fileDirtySinceRead.add(filePath);
 							continue;
