@@ -6,7 +6,7 @@ At the beginning of every SideX task, read `.agents/skills/sidex-development/SKI
 
 ## Key Commands
 
-The default development and delivery branch is `fix-vue`. For subsequent changes, switch to `fix-vue` and verify its upstream is `origin/fix-vue` before editing, unless the user explicitly requests another branch. Do not push development changes to `fix-ts` by default.
+Develop and deliver on the highest numeric `release-<major>.<minor>.<patch>` branch on `origin` unless the user explicitly requests a different target. Follow the branch selection steps in `.agents/skills/sidex-development/SKILL.md` before editing and recheck before pushing. Verify the local branch tracks its matching remote branch.
 
 ```bash
 # Install and setup
@@ -43,8 +43,8 @@ After completing any code modification task, **must push to remote**:
 - Use project skill: `.agents/skills/sidex-development/SKILL.md`
 - Check `git status --porcelain=v1 -b` - if ahead of remote, auto push
 - Push command: `git push` or `git push -u origin <branch>`
-- After the last successful push in a development task, wait **15 minutes (900 seconds)** from push completion, then perform exactly one GitHub Actions status check for the latest remote SHA. Do not make an immediate Actions query, repeat the check, or poll while any job is queued or running. Cancel any pending check for a superseded push and reset the 15-minute timer for the new final SHA.
-- Report the result of that single check even if jobs are still running or no workflow has been dispatched. If any required job failed, inspect its available logs and repair code-caused failures; only a newly pushed repair commit starts another independent 15-minute single-check timer. Do not check the same SHA again automatically.
+- After the last successful push in a development task, wait **10 minutes (600 seconds)** from push completion, then perform exactly one GitHub Actions status check for the latest remote SHA. Do not make an immediate Actions query, repeat the check, or poll while any job is queued or running. Cancel any pending check for a superseded push and reset the 10-minute timer for the new final SHA.
+- Report the result of that single check even if jobs are still running or no workflow has been dispatched. If any required job failed, inspect its available logs and repair code-caused failures; only a newly pushed repair commit starts another independent 10-minute single-check timer. Do not check the same SHA again automatically.
 - Use workflow concurrency to handle superseded runs; do not add status polling for cancellation. Follow the canonical skill for blockers and any explicitly requested manual cancellation or verification.
 - Workflow changes (`.github/workflows/`) require explicit user approval; do not push a partial change when the matching workflow migration is necessary for CI.
 
