@@ -32,6 +32,7 @@ import { IKeybindingService } from '../../../../platform/keybinding/common/keybi
 import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { MenuId } from '../../../../platform/actions/common/actions.js';
 import { EditorCommandsContextActionRunner, EditorTabsControl } from './editorTabsControl.js';
+import { DropOverlay } from './editorDropTarget.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import {
 	IDisposable,
@@ -389,8 +390,15 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 	}
 
 	private dragEnteredTabStrip = false;
+	private static readonly tabStrips = new WeakMap<HTMLElement, MultiEditorTabsControl>();
+	private readonly pointerDrag = this._register(new MutableDisposable<DisposableStore>());
 
 	private registerTabsContainerListeners(tabsContainer: HTMLElement, tabsScrollbar: ScrollableElement): void {
+		if (this.isTauri) {
+			MultiEditorTabsControl.tabStrips.set(tabsContainer, this);
+			this._register(toDisposable(() => MultiEditorTabsControl.tabStrips.delete(tabsContainer)));
+		}
+
 		// Forward scrolling inside the container to our custom scrollbar
 		this._register(
 			addDisposableListener(tabsContainer, EventType.SCROLL, () => {
@@ -1100,6 +1108,10 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 			// Open tabs editor
 			const editor = this.tabsModel.getEditorByIndex(tabIndex);
 			if (editor) {
+				if (this.isTauri && isMouseEvent(e)) {
+					this.trackTabDrag(e, tab, editor);
+				}
+
 				if (e.shiftKey) {
 					let anchor: EditorInput;
 					if (this.lastSingleSelectSelectedEditor && this.tabsModel.isSelected(this.lastSingleSelectSelectedEditor)) {
@@ -1444,6 +1456,101 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 		return disposables;
 	}
 
+	// Tauri's native file drop handler can take over before even dragstart fires.
+	// Keep mouse drags of open tabs local, leaving external file drops untouched.
+	private trackTabDrag(start: MouseEvent, tab: HTMLElement, editor: EditorInput): void {
+		start.preventDefault();
+		const win = getWindow(tab);
+		const session = this.pointerDrag.value = new DisposableStore();
+		const overlay = session.add(new MutableDisposable<DropOverlay>());
+		let strip: MultiEditorTabsControl | undefined;
+		let pointer: number | undefined;
+
+		const cancel = () => this.pointerDrag.clear();
+		const update = (e: PointerEvent, drop: boolean) => {
+			const hit = tab.ownerDocument.elementFromPoint(e.clientX, e.clientY);
+			const container = hit?.closest<HTMLElement>('.tabs-container');
+			const nextStrip = container ? MultiEditorTabsControl.tabStrips.get(container) : undefined;
+			if (nextStrip !== strip) {
+				strip?.updateDropTarget(undefined);
+				strip = nextStrip;
+			}
+
+			if (strip && container) {
+				overlay.clear();
+				const target = hit?.closest<HTMLElement>('.tab');
+				const index = target ? Array.from(container.children).indexOf(target) : -1;
+				if (drop) {
+					const insertion = target && index >= 0 ? strip.getTabDropIndex(e, target, index) : strip.tabsModel.count;
+					void strip.onDrop(e, insertion, container);
+				} else {
+					strip.updateDropFeedback(target ?? container, true, e, index < 0 ? undefined : index);
+				}
+				return;
+			}
+
+			const group = hit && this.groupsView.groups.find(group => group.element.contains(hit));
+			if (!group || !group.groupsView.partOptions.allowDropIntoGroup ||
+				(!group.isEmpty && e.clientY < group.element.getBoundingClientRect().top + group.titleHeight.offset)) {
+				overlay.clear();
+				return;
+			}
+			if (overlay.value?.groupView !== group) {
+				overlay.value = this.instantiationService.createInstance(DropOverlay, group);
+			}
+			overlay.value.showForTabDrag(e);
+			if (drop) {
+				overlay.value.drop(e);
+			}
+		};
+
+		session.add(addDisposableListener(win, EventType.POINTER_MOVE, e => {
+			if (e.buttons !== 1 || !tab.isConnected || this.groupView.getIndexOfEditor(editor) < 0) {
+				cancel();
+				return;
+			}
+			if (pointer === undefined) {
+				if (Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY) < 5) {
+					return; // ordinary click
+				}
+				pointer = e.pointerId;
+				try { tab.setPointerCapture(pointer); } catch { /* window listeners still handle the drag */ }
+				const editors = this.tabsModel.isSelected(editor) ? this.groupView.selectedEditors : [editor];
+				this.editorTransfer.setData(editors.map(editor =>
+					new DraggedEditorIdentifier({ editor, groupId: this.groupView.id })), DraggedEditorIdentifier.prototype);
+				tab.classList.add('dragging');
+				session.add(toDisposable(() => {
+					tab.classList.remove('dragging');
+					strip?.updateDropTarget(undefined);
+					this.editorTransfer.clearData(DraggedEditorIdentifier.prototype);
+					if (pointer !== undefined && tab.hasPointerCapture(pointer)) {
+						tab.releasePointerCapture(pointer);
+					}
+				}));
+			}
+			if (e.pointerId === pointer) {
+				update(e, false);
+			}
+		}, true));
+		session.add(addDisposableListener(win, EventType.POINTER_UP, e => {
+			try {
+				if (e.pointerId === pointer && e.button === 0) {
+					update(e, true);
+				}
+			} finally {
+				cancel();
+			}
+		}, true));
+		session.add(addDisposableListener(win, 'pointercancel', cancel, true));
+		session.add(addDisposableListener(tab, 'lostpointercapture', cancel));
+		session.add(addDisposableListener(win, EventType.BLUR, cancel));
+		session.add(addDisposableListener(win, EventType.KEY_DOWN, e => {
+			if (e.key === 'Escape') {
+				cancel();
+			}
+		}, true));
+	}
+
 	private isSupportedDropTransfer(e: DragEvent): boolean {
 		if (this.groupTransfer.hasData(DraggedEditorGroupIdentifier.prototype)) {
 			const data = this.groupTransfer.getData(DraggedEditorGroupIdentifier.prototype);
@@ -1468,7 +1575,7 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 		return false;
 	}
 
-	private updateDropFeedback(element: HTMLElement, isDND: boolean, e: DragEvent, tabIndex?: number): void {
+	private updateDropFeedback(element: HTMLElement, isDND: boolean, e: MouseEvent, tabIndex?: number): void {
 		const isTab = typeof tabIndex === 'number';
 
 		let dropTarget;
@@ -1533,11 +1640,11 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 		return this.getTabDropIndex(e, tab, Array.from(tabsContainer.children).indexOf(tab));
 	}
 
-	private getTabDropIndex(e: DragEvent, tab: HTMLElement, index: number): number {
+	private getTabDropIndex(e: MouseEvent, tab: HTMLElement, index: number): number {
 		return this.getTabDragOverLocation(e, tab) === 'right' ? index + 1 : index;
 	}
 
-	private getTabDragOverLocation(e: DragEvent, tab: HTMLElement): 'left' | 'right' {
+	private getTabDragOverLocation(e: MouseEvent, tab: HTMLElement): 'left' | 'right' {
 		const rect = tab.getBoundingClientRect();
 		const offsetXRelativeToParent = e.clientX - rect.left;
 
@@ -1545,7 +1652,7 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 	}
 
 	private computeDropTarget(
-		e: DragEvent,
+		e: MouseEvent,
 		tabIndex: number,
 		targetTab: HTMLElement
 	): { leftElement: HTMLElement | undefined; rightElement: HTMLElement | undefined } | undefined {
@@ -2555,7 +2662,7 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 		return !!findParentWithClass(element, 'action-item', 'tab');
 	}
 
-	private async onDrop(e: DragEvent, targetTabIndex: number, tabsContainer: HTMLElement): Promise<void> {
+	private async onDrop(e: DragEvent | PointerEvent, targetTabIndex: number, tabsContainer: HTMLElement): Promise<void> {
 		if (e.type === EventType.DROP) {
 			EventHelper.stop(e, true);
 		}
@@ -2649,7 +2756,7 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 		}
 
 		// Check for URI transfer
-		else {
+		else if ('dataTransfer' in e) {
 			const dropHandler = this.instantiationService.createInstance(ResourcesDropHandler, { allowWorkspaceOpen: false });
 			dropHandler.handleDrop(
 				e,

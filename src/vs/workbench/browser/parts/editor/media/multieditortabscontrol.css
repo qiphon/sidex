@@ -110,6 +110,11 @@
 	transition: color 0.15s ease;
 }
 
+.monaco-workbench .part.editor .tabs-container > .tab.dragging {
+	cursor: grabbing;
+	opacity: 0.6;
+}
+
 /* Tab Background Color in/active group/tab */
 .monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab {
 	background-color: var(--vscode-tab-unfocusedInactiveBackground);

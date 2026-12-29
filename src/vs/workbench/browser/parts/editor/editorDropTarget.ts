@@ -71,7 +71,7 @@ function isDragIntoEditorEvent(e: DragEvent): boolean {
 	return e.shiftKey;
 }
 
-class DropOverlay extends Themable {
+export class DropOverlay extends Themable {
 	private static readonly OVERLAY_ID = 'monaco-workbench-editor-drop-overlay';
 
 	private container: HTMLElement | undefined;
@@ -94,7 +94,7 @@ class DropOverlay extends Themable {
 	private readonly enableDropIntoEditor: boolean;
 
 	constructor(
-		private readonly groupView: IEditorGroupView,
+		readonly groupView: IEditorGroupView,
 		@IThemeService themeService: IThemeService,
 		@IConfigurationService private readonly configurationService: IConfigurationService,
 		@IInstantiationService private readonly instantiationService: IInstantiationService,
@@ -196,40 +196,7 @@ class DropOverlay extends Themable {
 						e.dataTransfer.dropEffect = 'copy';
 					}
 
-					// Find out if operation is valid
-					let isCopy = true;
-					if (isDraggingGroup) {
-						isCopy = this.isCopyOperation(e);
-					} else if (isDraggingEditor) {
-						const data = this.editorTransfer.getData(DraggedEditorIdentifier.prototype);
-						if (Array.isArray(data) && data.length > 0) {
-							isCopy = this.isCopyOperation(e, data[0].identifier);
-						}
-					}
-
-					if (!isCopy) {
-						const sourceGroupView = this.findSourceGroupView();
-						if (sourceGroupView === this.groupView) {
-							if (isDraggingGroup || (isDraggingEditor && sourceGroupView.count < 2)) {
-								this.hideOverlay();
-								return; // do not allow to drop group/editor on itself if this results in an empty group
-							}
-						}
-					}
-
-					// Position overlay and conditionally enable or disable
-					// editor group splitting support based on setting and
-					// keymodifiers used.
-					let splitOnDragAndDrop = !!this.groupView.groupsView.partOptions.splitOnDragAndDrop;
-					if (this.isToggleSplitOperation(e)) {
-						splitOnDragAndDrop = !splitOnDragAndDrop;
-					}
-					this.positionOverlay(e.offsetX, e.offsetY, isDraggingGroup, splitOnDragAndDrop);
-
-					// Make sure to stop any running cleanup scheduler to remove the overlay
-					if (this.cleanupOverlayScheduler.isScheduled()) {
-						this.cleanupOverlayScheduler.cancel();
-					}
+					this.updateOverlay(e, e.offsetX, e.offsetY, isDraggingGroup, isDraggingEditor);
 				},
 
 				onDragLeave: _e => this.dispose(),
@@ -238,13 +205,7 @@ class DropOverlay extends Themable {
 				onDrop: e => {
 					EventHelper.stop(e, true);
 
-					// Dispose overlay
-					this.dispose();
-
-					// Handle drop if we have a valid operation
-					if (this.currentDropOperation) {
-						this.handleDrop(e, this.currentDropOperation.splitDirection);
-					}
+					this.drop(e);
 				}
 			})
 		);
@@ -263,6 +224,59 @@ class DropOverlay extends Themable {
 				}
 			})
 		);
+	}
+
+	// Pointer capture keeps events on the source tab. Use client coordinates
+	// relative to the overlay, and leave hit testing to the underlying group.
+	showForTabDrag(e: PointerEvent): void {
+		const container = assertReturnsDefined(this.container);
+		container.style.pointerEvents = 'none';
+		const bounds = container.getBoundingClientRect();
+		this.updateOverlay(e, e.clientX - bounds.left, e.clientY - bounds.top, false, true);
+	}
+
+	drop(e: DragEvent | PointerEvent): void {
+		this.dispose();
+		if (this.currentDropOperation) {
+			this.handleDrop(e, this.currentDropOperation.splitDirection);
+		}
+	}
+
+	private updateOverlay(e: MouseEvent, x: number, y: number, isDraggingGroup: boolean, isDraggingEditor: boolean): void {
+		// Find out if operation is valid
+		let isCopy = true;
+		if (isDraggingGroup) {
+			isCopy = this.isCopyOperation(e);
+		} else if (isDraggingEditor) {
+			const data = this.editorTransfer.getData(DraggedEditorIdentifier.prototype);
+			if (Array.isArray(data) && data.length > 0) {
+				isCopy = this.isCopyOperation(e, data[0].identifier);
+			}
+		}
+
+		if (!isCopy) {
+			const sourceGroupView = this.findSourceGroupView();
+			if (sourceGroupView === this.groupView) {
+				if (isDraggingGroup || (isDraggingEditor && sourceGroupView.count < 2)) {
+					this.hideOverlay();
+					return; // do not allow to drop group/editor on itself if this results in an empty group
+				}
+			}
+		}
+
+		// Position overlay and conditionally enable or disable
+		// editor group splitting support based on setting and
+		// keymodifiers used.
+		let splitOnDragAndDrop = !!this.groupView.groupsView.partOptions.splitOnDragAndDrop;
+		if (this.isToggleSplitOperation(e)) {
+			splitOnDragAndDrop = !splitOnDragAndDrop;
+		}
+		this.positionOverlay(x, y, isDraggingGroup, splitOnDragAndDrop);
+
+		// Make sure to stop any running cleanup scheduler to remove the overlay
+		if (this.cleanupOverlayScheduler.isScheduled()) {
+			this.cleanupOverlayScheduler.cancel();
+		}
 	}
 
 	private isDropIntoActiveEditorEnabled(): boolean {
@@ -289,7 +303,7 @@ class DropOverlay extends Themable {
 		return undefined;
 	}
 
-	private async handleDrop(event: DragEvent, splitDirection?: GroupDirection): Promise<void> {
+	private async handleDrop(event: DragEvent | PointerEvent, splitDirection?: GroupDirection): Promise<void> {
 		// Determine target group
 		const ensureTargetGroup = () => {
 			let targetGroup: IEditorGroup;
@@ -373,7 +387,7 @@ class DropOverlay extends Themable {
 						}
 
 						const editorsWithOptions = prepareMoveCopyEditors(
-							this.groupView,
+							sourceGroup,
 							draggedEditors.map(editor => editor.identifier.editor)
 						);
 						if (!copyEditor) {
@@ -412,7 +426,7 @@ class DropOverlay extends Themable {
 		}
 
 		// Check for URI transfer
-		else {
+		else if ('dataTransfer' in event) {
 			const dropHandler = this.instantiationService.createInstance(ResourcesDropHandler, {
 				allowWorkspaceOpen: !isWeb || isTemporaryWorkspace(this.contextService.getWorkspace())
 			});
@@ -425,7 +439,7 @@ class DropOverlay extends Themable {
 		}
 	}
 
-	private isCopyOperation(e: DragEvent, draggedEditor?: IEditorIdentifier): boolean {
+	private isCopyOperation(e: MouseEvent, draggedEditor?: IEditorIdentifier): boolean {
 		if (draggedEditor?.editor.hasCapability(EditorInputCapabilities.Singleton)) {
 			return false; // Singleton editors cannot be split
 		}
@@ -433,7 +447,7 @@ class DropOverlay extends Themable {
 		return (e.ctrlKey && !isMacintosh) || (e.altKey && isMacintosh);
 	}
 
-	private isToggleSplitOperation(e: DragEvent): boolean {
+	private isToggleSplitOperation(e: MouseEvent): boolean {
 		return (e.altKey && !isMacintosh) || (e.shiftKey && isMacintosh);
 	}
 

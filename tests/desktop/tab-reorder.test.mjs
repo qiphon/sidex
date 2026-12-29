@@ -113,3 +113,83 @@ test('a desktop move accepted over the right half of the last tab finishes witho
   await endWithoutDrop(page, 'last');
   expect(await tabs.allInnerTexts()).toEqual(['说明.txt', 'last.txt', 'first.txt']);
 }), 45000);
+
+// Native file handling may take over before the workbench sees *any* HTML drag events.
+async function blockNativeDrag(page) {
+  await page.evaluate(() => {
+    for (const type of ['dragstart', 'dragenter', 'dragover', 'drop', 'dragend']) {
+      window.addEventListener(type, event => {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }, true);
+    }
+  });
+}
+
+async function dragTab(page, tab, target, x, y) {
+  const from = await tab.boundingBox();
+  const to = await target.boundingBox();
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(to.x + to.width * x, to.y + to.height * y, { steps: 10 });
+}
+
+test('desktop tabs reorder from the label with no native drag events and Escape clears feedback', () => withTabs(async (page, tabs) => {
+  await blockNativeDrag(page);
+  await dragTab(page, tabs.first(), tabs.last(), 0.85, 0.5);
+  expect(await tabs.last().evaluate(tab => tab.classList.contains('drop-target-left'))).toBe(true);
+  await page.mouse.up();
+  expect(await tabs.allInnerTexts()).toEqual(['说明.txt', 'last.txt', 'first.txt']);
+  await dragTab(page, tabs.last(), tabs.first(), 0.15, 0.5);
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  expect(await tabs.allInnerTexts()).toEqual(['说明.txt', 'last.txt', 'first.txt']);
+  expect(await page.locator('.drop-target-left, .drop-target-right').count()).toBe(0);
+  await dragTab(page, tabs.last(), tabs.first(), 0.15, 0.5);
+  await page.mouse.up();
+  expect(await tabs.allInnerTexts()).toEqual(names);
+}), 45000);
+
+const groupsSelector = '.part.editor .editor-group-container';
+const overlay = '#monaco-workbench-editor-drop-overlay';
+
+test('desktop tab drops split on each edge and merge at the center without native drag events', () => withTabs(async (page, tabs) => {
+  await blockNativeDrag(page);
+  const groups = page.locator(groupsSelector);
+  for (const [x, y] of [[0.96, 0.5], [0.04, 0.5], [0.5, 0.96], [0.5, 0.04]]) {
+    const tab = tabs.filter({ hasText: '说明.txt' });
+    await dragTab(page, tab, groups.first().locator('.editor-container').first(), x, y);
+    expect(await page.locator(overlay + ' .editor-group-overlay-indicator').isVisible()).toBe(true);
+    await page.mouse.up();
+    await groups.nth(1).waitFor({ timeout: 3000 });
+    expect(await page.locator(overlay).count()).toBe(0);
+    const source = groups.filter({ hasText: 'first.txt' });
+    const split = groups.filter({ hasText: '说明.txt' });
+    const a = await source.boundingBox();
+    const b = await split.boundingBox();
+    expect(x === 0.5 ? (b.y - a.y) * (y - 0.5) : (b.x - a.x) * (x - 0.5)).toBeGreaterThan(0);
+    expect(await split.locator('.tab').allInnerTexts()).toEqual(['说明.txt']);
+    await dragTab(page, tab, source.locator('.editor-container').first(), 0.5, 0.5);
+    await page.mouse.up();
+    await groups.nth(1).waitFor({ state: 'detached', timeout: 3000 });
+    expect((await tabs.allInnerTexts()).sort()).toEqual([...names].sort());
+  }
+}), 60000);
+
+test('desktop drag cancels on blur and moves into another tab strip at the chosen index', () => withTabs(async (page, tabs) => {
+  await blockNativeDrag(page);
+  const groups = page.locator(groupsSelector);
+  const editor = groups.first().locator('.editor-container').first();
+  await dragTab(page, tabs.last(), editor, 0.96, 0.5);
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await page.mouse.up();
+  expect(await page.locator(overlay).count()).toBe(0);
+  expect(await groups.count()).toBe(1);
+  await dragTab(page, tabs.last(), editor, 0.96, 0.5);
+  await page.mouse.up();
+  await groups.nth(1).waitFor({ timeout: 3000 });
+  await dragTab(page, tabs.first(), groups.nth(1).locator('.tab').first(), 0.2, 0.5);
+  await page.mouse.up();
+  expect(await groups.nth(1).locator('.tab').allInnerTexts()).toEqual(['first.txt', 'last.txt']);
+  expect(await groups.first().locator('.tab').allInnerTexts()).toEqual(['说明.txt']);
+}), 45000);
