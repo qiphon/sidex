@@ -32,6 +32,7 @@ import {
 import { IUserDataProfileService } from '../../../services/userDataProfile/common/userDataProfile.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { SettingsFileSystemProvider } from './settingsFilesystemProvider.js';
+import { SettingsCompletionProvider } from './settingsCompletionProvider.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 
 export class PreferencesContribution extends Disposable implements IWorkbenchContribution {
@@ -58,6 +59,7 @@ export class PreferencesContribution extends Disposable implements IWorkbenchCon
 			})
 		);
 		this.handleSettingsEditorRegistration();
+		this._register(this.instantiationService.createInstance(SettingsCompletionProvider));
 
 		const fileSystemProvider = this._register(this.instantiationService.createInstance(SettingsFileSystemProvider));
 		this._register(fileService.registerProvider(SettingsFileSystemProvider.SCHEMA, fileSystemProvider));

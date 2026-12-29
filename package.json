@@ -65,6 +65,7 @@
     "@xterm/xterm": "^5.5.0",
     "monaco-editor": "^0.52.2",
     "tas-client": "^0.3.2",
+    "vscode-json-languageservice": "5.7.2",
     "vscode-oniguruma": "^2.0.1",
     "vscode-textmate": "^9.3.2"
   },
