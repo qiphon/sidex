@@ -139,6 +139,10 @@ async function showExtensionMessage(mode) {
         if (mode === 'busy') return new Promise(() => {});
         // GitHD registers its statistics provider before the commit provider.
         const header = { value: '[' + hash.slice(0, 9) + '](command:githd.openCommit) Alice, file history', isTrusted: { enabledCommands: ['githd.openCommit'] } };
+        if (mode === 'complete') {
+          header.value += ' (history: [*file*](command:githd.viewFileHistory) || [*line*](command:githd.viewLineHistory))';
+          header.isTrusted.enabledCommands.push('githd.viewFileHistory', 'githd.viewLineHistory');
+        }
         return { range, contents: mode === 'partial' ? [header] : [{ value: 'Committed Files\n\nextension-stats' }, header] };
       }
     });
@@ -175,7 +179,7 @@ test('GitHD can own the inline message without supplying a hover', async () => {
   }
 }, 15000);
 
-for (const mode of ['working', 'partial']) {
+for (const mode of ['working', 'partial', 'complete']) {
   test('GitHD ' + mode + ' hover keeps the link above a single file list', async () => {
     const box = await showExtensionMessage(mode);
     try {
@@ -185,8 +189,14 @@ for (const mode of ['working', 'partial']) {
       const text = await popup.innerText();
       expect(text.match(/Committed Files/g)).toHaveLength(1);
       expect(text.indexOf('file history')).toBeLessThan(text.indexOf('Committed Files'));
-      expect(text).toContain(mode === 'working' ? 'extension-stats' : '说明 文档.md');
+      expect(text).toContain(mode === 'partial' ? '说明 文档.md' : 'extension-stats');
       expect(await popup.locator('a').first().innerText()).toBe(git('rev-parse', 'HEAD').slice(0, 9));
+      for (const kind of ['file', 'line']) {
+        const link = popup.getByRole('link', { name: kind, exact: true });
+        expect(await link.count()).toBe(1);
+        const prefix = mode === 'complete' ? 'command:githd.' : 'command:sidex.git.';
+        expect(await link.getAttribute('data-href')).toStartWith(prefix);
+      }
     } finally {
       await removeExtensionMessage();
     }
@@ -229,3 +239,37 @@ test('saving an edit refreshes the SCM badge without a manual Git refresh', asyn
   const badge = page.locator('.activitybar .codicon-source-control-view-icon + .badge .badge-content');
   await badge.filter({ hasText: /^1$/ }).waitFor({ state: 'visible', timeout: 2500 });
 }, 6500);
+
+test('after a project reload file and line links open the matching history before GitHD starts', async () => {
+  for (const kind of ['file', 'line']) {
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.locator('.tab.active').filter({ hasText: 'source.txt' }).first().waitFor();
+    await page.evaluate(() => window.__sidex_editorService.activeTextEditorControl.setPosition({ lineNumber: 3, column: 1 }));
+    await leaveMessage();
+    const box = await messageBox('修复权限');
+    await page.mouse.move(box.x + box.width / 2, box.y);
+    const popup = page.locator('.monaco-hover:visible').filter({ hasText: 'Committed Files' }).first();
+    await popup.waitFor({ timeout: 4000 });
+    expect(await popup.innerText()).toContain('(history: file || line)');
+    const before = calls.length;
+    await popup.getByRole('link', { name: kind, exact: true }).click({ timeout: 3500 });
+    await page.waitForFunction(() => window.__sidex_editorService.activeTextEditorControl?.getModel()?.uri.scheme === 'sidex-git-history',
+      null, { timeout: 5000 });
+    const history = await page.evaluate(() => {
+      const editor = window.__sidex_editorService.activeTextEditorControl;
+      return { text: editor.getModel().getValue(), readOnly: editor.getRawOptions().readOnly };
+    });
+    expect(history.readOnly).toBe(true);
+    expect(history.text).toContain('修复权限');
+    const log = calls.slice(before).find(args => args[0] === 'log');
+    if (kind === 'file') {
+      expect(log).toContain('--follow');
+      expect(log.at(-1)).toBe(':(literal)source.txt');
+    } else {
+      expect(log).toContain('3,3:source.txt');
+      expect(history.text).toContain('+last line');
+      expect(history.text).not.toContain('+sample');
+    }
+    await page.evaluate(() => window.__sidex_commandService.executeCommand('workbench.action.closeActiveEditor'));
+  }
+}, 70000);

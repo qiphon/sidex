@@ -1,4 +1,5 @@
-import { MarkdownString } from '../../../../base/common/htmlContent.js';
+import { createCommandUri, MarkdownString } from '../../../../base/common/htmlContent.js';
+import { URI } from '../../../../base/common/uri.js';
 import { CursorColumns } from '../../../../editor/common/core/cursorColumns.js';
 
 export type RunGit = (args: string[]) => Promise<string | undefined>;
@@ -25,12 +26,29 @@ export async function readLineBlame(run: RunGit, file: string, line: number, tex
 	return author && Number.isFinite(new Date(time).getTime()) ? { hash, author, email, time, subject } : undefined;
 }
 
-export function historyMarkdown(info: LineBlame, stats: string): MarkdownString[] {
+export const fileHistoryCommand = 'sidex.git.viewFileHistory';
+export const lineHistoryCommand = 'sidex.git.viewLineHistory';
+
+export function historyLinks(uri: URI, line: number): MarkdownString {
+	return new MarkdownString('(history: ', { isTrusted: { enabledCommands: [fileHistoryCommand, lineHistoryCommand] } })
+		.appendLink(createCommandUri(fileHistoryCommand, uri, line), 'file', 'View file history')
+		.appendMarkdown(' || ')
+		.appendLink(createCommandUri(lineHistoryCommand, uri, line), 'line', 'View line history')
+		.appendMarkdown(')');
+}
+
+export function historyMarkdown(info: LineBlame, stats: string, target?: { uri: URI; line: number }): MarkdownString[] {
 	const header = new MarkdownString().appendMarkdown(`\`${info.hash.slice(0, 9)}\`  *`)
 		.appendText(info.author)
 		.appendText(info.email ? ` <${info.email}>` : '')
 		.appendText(` (${new Date(info.time).toLocaleDateString()})`)
-		.appendMarkdown('*\n\n### ').appendText(info.subject);
+		.appendMarkdown('*');
+	if (target) {
+		const links = historyLinks(target.uri, target.line);
+		header.isTrusted = links.isTrusted;
+		header.appendMarkdown('  ' + links.value);
+	}
+	header.appendMarkdown('\n\n### ').appendText(info.subject);
 
 	// --numstat -z --no-renames emits two counts followed by an unquoted path.
 	const rows = stats.split('\0').filter(Boolean);

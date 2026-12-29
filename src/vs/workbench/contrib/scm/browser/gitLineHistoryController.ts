@@ -1,24 +1,31 @@
 import { raceTimeout, RunOnceScheduler } from '../../../../base/common/async.js';
 import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { fromNow } from '../../../../base/common/date.js';
+import { isCancellationError } from '../../../../base/common/errors.js';
 import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
-import { isEqual, isEqualOrParent, relativePath } from '../../../../base/common/resources.js';
+import { basename, isEqual, isEqualOrParent, relativePath } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
 import { ICodeEditor, IEditorMouseEvent, isCodeEditor } from '../../../../editor/browser/editorBrowser.js';
 import { ICodeEditorService } from '../../../../editor/browser/services/codeEditorService.js';
 import { Range } from '../../../../editor/common/core/range.js';
+import { ILanguageService } from '../../../../editor/common/languages/language.js';
 import { IModelDecoration } from '../../../../editor/common/model.js';
 import { ILanguageFeaturesService } from '../../../../editor/common/services/languageFeatures.js';
+import { IModelService } from '../../../../editor/common/services/model.js';
+import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
 import { getHoverProviderResultsAsAsyncIterable } from '../../../../editor/contrib/hover/browser/getHover.js';
 import { HoverStartSource } from '../../../../editor/contrib/hover/browser/hoverOperation.js';
 import { HoverAnchor, HoverForeignElementAnchor, HoverParticipantRegistry } from '../../../../editor/contrib/hover/browser/hoverTypes.js';
 import { MarkdownHover, MarkdownHoverParticipant } from '../../../../editor/contrib/hover/browser/markdownHoverParticipant.js';
+import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+import { ILogService } from '../../../../platform/log/common/log.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
-import { historyMarkdown, readLineBlame, RunGit } from './gitLineHistory.js';
+import { fileHistoryCommand, historyLinks, historyMarkdown, lineHistoryCommand, readLineBlame, RunGit } from './gitLineHistory.js';
 
 const decoration = 'sidex-git-line-history';
+const historyScheme = 'sidex-git-history';
 
 interface LineAnnotation {
 	range: Range;
@@ -81,6 +88,10 @@ class LineHistoryHover extends MarkdownHoverParticipant {
 		if (provided && !provided.files) {
 			contents[0] = provided.header;
 		}
+		const uri = this._editor.getModel()?.uri;
+		if (provided && uri && !provided.header.value.includes('command:githd.viewFileHistory') && !provided.header.value.includes('command:githd.viewLineHistory')) {
+			contents.splice(1, 0, historyLinks(uri, anchor.range.startLineNumber));
+		}
 		if (!token.isCancellationRequested && annotations.get(this._editor) === anchor.annotation) {
 			yield new MarkdownHover(this, anchor.range, contents, false, 0);
 		}
@@ -121,12 +132,58 @@ export class GitLineHistoryController extends Disposable {
 		@ITextFileService private readonly textFiles: ITextFileService,
 		@ILanguageFeaturesService private readonly languages: ILanguageFeaturesService,
 		@IConfigurationService private readonly config: IConfigurationService,
-		@ICodeEditorService codeEditors: ICodeEditorService
+		@ICodeEditorService codeEditors: ICodeEditorService,
+		@ITextModelService resolver: ITextModelService,
+		@IModelService models: IModelService,
+		@ILanguageService languageService: ILanguageService
 	) {
 		super();
 		this._register(codeEditors.registerDecorationType(decoration, decoration, {
 			after: { fontStyle: 'italic', color: { id: 'editorCodeLens.foreground' } }
 		}));
+		this._register(resolver.registerTextModelContentProvider(historyScheme, {
+			provideTextContent: async resource => {
+				const source = resource.with({ scheme: 'file', query: null });
+				const file = relativePath(this.root, source);
+				if (!file || !isEqualOrParent(source, this.root) || !/^(file|[1-9]\d*)$/.test(resource.query)) {
+					return null;
+				}
+				const args = ['log', '--no-color', '--no-ext-diff', '--no-textconv', '--format=medium', '--max-count=100'];
+				if (resource.query === 'file') {
+					args.push('--follow', '--stat', '--', `:(literal)${file}`);
+				} else {
+					args.push('-L', `${resource.query},${resource.query}:${file}`);
+				}
+				const output = await this.run(args);
+				return output ? models.getModel(resource) ?? models.createModel(output, languageService.createById('diff'), resource) : null;
+			}
+		}));
+		for (const id of [fileHistoryCommand, lineHistoryCommand]) {
+			this._register(CommandsRegistry.registerCommand(id, async (accessor, uri: URI, line: number) => {
+				if (!URI.isUri(uri) || !isEqualOrParent(uri, this.root) || !Number.isSafeInteger(line) || line < 1) { return; }
+				const byLine = id === lineHistoryCommand;
+				const gitHD = byLine ? 'githd.viewLineHistory' : 'githd.viewFileHistory';
+				const editor = this.editors.activeTextEditorControl;
+				// GitHD reads the line from the current selection. A stale hover must
+				// still open the line it originally described.
+				const sameLine = isCodeEditor(editor) && isEqual(editor.getModel()?.uri, uri) && editor.getPosition()?.lineNumber === line;
+				if (CommandsRegistry.getCommand(gitHD) && (!byLine || sameLine)) {
+					// The host advertises manifest commands before activation completes.
+					const log = accessor.get(ILogService);
+					try {
+						return await accessor.get(ICommandService).executeCommand(gitHD, uri);
+					} catch (error) {
+						if (isCancellationError(error)) { return; }
+						log.warn(`[TauriGit] ${gitHD} failed, opening local history`, error);
+					}
+				}
+				await this.editors.openEditor({
+					resource: uri.with({ scheme: historyScheme, query: byLine ? String(line) : 'file' }),
+					label: `${basename(uri)} · ${byLine ? `Line ${line} History` : 'File History'}`,
+					options: { pinned: true }
+				});
+			}));
+		}
 		this._register(editors.onDidActiveEditorChange(() => this.refresh()));
 		this._register(config.onDidChangeConfiguration(e => {
 			if (e.affectsConfiguration('git.blame.editorDecoration')) {
@@ -185,6 +242,7 @@ export class GitLineHistoryController extends Disposable {
 				return;
 			}
 			const column = model.getLineMaxColumn(line);
+			const target = { uri: model.uri, line };
 			let stats: Promise<string | undefined> | undefined;
 			annotation = {
 				range: new Range(line, column, line, column),
@@ -192,7 +250,7 @@ export class GitLineHistoryController extends Disposable {
 				text: `\u00a0\u00a0\u00a0\u00a0${info.author} [${fromNow(info.time, true, true)}] • ${info.subject.slice(0, 160)}`,
 				contents: async () => {
 					stats ??= this.run(['show', '--format=', '--numstat', '--no-renames', '--no-ext-diff', '-z', info.hash, '--']);
-					return historyMarkdown(info, await stats.catch(() => undefined) ?? '');
+					return historyMarkdown(info, await stats.catch(() => undefined) ?? '', target);
 				}
 			};
 			if (!this.config.getValue('git.blame.editorDecoration.disableHover')) {

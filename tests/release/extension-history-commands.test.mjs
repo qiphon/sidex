@@ -73,6 +73,20 @@ test('file history receives a usable Uri without relying on a cached fsPath', ()
   `);
 });
 
+test('a GitHD hover command round-trips an extension URI through its Markdown link', () => {
+  runHost(`
+    const file = vs.Uri.file(path.join(dir, '历史 #1', '测试.ts'));
+    const query = encodeURIComponent(JSON.stringify([file]));
+    const link = URI.parse('command:githd.viewLineHistory?' + query);
+    vs.commands.registerCommand(link.path, resource => {
+      assert.ok(resource instanceof vs.Uri);
+      assert.equal(resource.fsPath, file.fsPath);
+      return resource.toString();
+    });
+    assert.deepEqual(await execute(link.path, ...JSON.parse(link.query)), { id: 1, result: file.toString() });
+  `);
+});
+
 test('SCM history revives nested resource and root URIs without changing user objects', () => {
   runHost(`
     const file = path.join(dir, '历史 #1', '测试.ts');
@@ -229,5 +243,27 @@ test('overlapping activations release only their own trees even when an extensio
     const state = (await request('getExtensionState', {})).result;
     assert.deepEqual(state.treeDataProviders.map(provider => provider.viewId), ['other.history']);
     await host._activateExtension('fixture.history');
+  `);
+});
+
+test('reloading an editor with the same ID publishes its new active instance to GitHD', () => {
+  runHost(`
+    const uri = URI.file(path.join(dir, '历史 #1', '测试.ts')).toString();
+    const events = [];
+    vs.window.onDidChangeActiveTextEditor(editor => events.push(editor));
+    const add = line => {
+      const pos = { line, character: 1 };
+      request('documentOpened', { uri, text: 'a\\nb\\nc', languageId: 'typescript', version: 1 });
+      request('editorsDelta', { addedEditors: [{ id: 'editor,1', documentUri: uri,
+        selections: [{ anchor: pos, active: pos }] }], newActiveEditor: 'editor,1' });
+    };
+    add(0);
+    add(2);
+    request('editorsDelta', { newActiveEditor: 'editor,1' });
+    assert.equal(events.length, 2);
+    assert.notEqual(events[0], events[1]);
+    assert.equal(events[1], vs.window.activeTextEditor);
+    assert.equal(events[1].selection.active.line, 2);
+    assert.equal(events[1].document.uri.toString(), uri);
   `);
 });

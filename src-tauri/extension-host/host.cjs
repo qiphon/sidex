@@ -712,6 +712,7 @@ class ExtensionHost extends EventEmitter {
 
   _handleEditorsDelta(id, params) {
     const { removedEditors, addedEditors, newActiveEditor } = params || {};
+    const previousActive = this._editorValues.get(this._activeEditorId);
     const wasInitialized = this._initialEditorsReceived;
     this._initialEditorsReceived = true;
     if (this._pendingStartupFinished) {
@@ -750,10 +751,12 @@ class ExtensionHost extends EventEmitter {
     }
 
     if (newActiveEditor !== undefined) {
-      const oldActiveId = this._activeEditorId;
       this._activeEditorId = newActiveEditor;
-      if (oldActiveId !== newActiveEditor) {
-        this._onActiveEditorChangeEvent?.fire(newActiveEditor ? this._editorValues.get(newActiveEditor) : undefined);
+      // A restored workbench can reuse both the editor ID and the model ID.
+      // Blame providers need to decorate the replacement editor instance.
+      const current = this._editorValues.get(newActiveEditor);
+      if (previousActive !== current) {
+        this._onActiveEditorChangeEvent?.fire(current);
       }
     }
 
@@ -2418,6 +2421,7 @@ class VscUri {
   }
   toJSON() {
     return {
+      $mid: 1, // MarshalledId.Uri, also used by command links in extension hovers.
       scheme: this.scheme,
       authority: this.authority,
       path: this.path,
@@ -3645,7 +3649,7 @@ function createVscodeShim() {
           if (resolveCount != null && typeof resolveCount !== 'number') throw new TypeError('Invalid item resolve count');
           options.push(...args.slice(2, 4));
         }
-        args = [{ $mid: 1, ...VscUri.from(uri).toJSON() }, { lineNumber: position.line + 1, column: position.character + 1 }, ...options];
+        args = [VscUri.from(uri).toJSON(), { lineNumber: position.line + 1, column: position.character + 1 }, ...options];
         id = '_' + id.slice('vscode.'.length);
       } else if (id !== '_sidex.getCommands') {
         const fn = await host._resolveCommand(id);
