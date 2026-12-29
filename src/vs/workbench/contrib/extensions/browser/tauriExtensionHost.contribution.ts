@@ -47,6 +47,7 @@ import type {
 	DocumentSymbol,
 	CodeActionList,
 	CodeLensList,
+	FormattingOptions,
 	TextEdit,
 	SignatureHelpResult,
 	DocumentHighlight,
@@ -173,7 +174,15 @@ interface HandshakeMessage {
 	extensions: { id: string; name: string; commands?: string[] }[];
 }
 
-type ProviderCapabilities = Record<string, Array<unknown[] | { selector: unknown; documentWide?: boolean }>>;
+interface ProviderRegistration {
+	selector: unknown;
+	extensionId?: string;
+	displayName?: string;
+	providerId?: number;
+	documentWide?: boolean;
+}
+
+type ProviderCapabilities = Record<string, Array<unknown[] | ProviderRegistration>>;
 
 interface WindowRegistrations {
 	statusBarItems?: { id: string; text: string; alignment: number; priority: number }[];
@@ -2210,11 +2219,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 		// SideX: New capability format — `{selector, extensionId, displayName}[]`.
 		// Old format was just `selector[][]` (arrays of selectors). Normalize.
-		const normalizeProviders = (raw: any): Array<{ selector: unknown[]; extensionId?: string; displayName?: string }> => {
+		const normalizeProviders = (raw: unknown): ProviderRegistration[] => {
 			if (!Array.isArray(raw)) { return []; }
-			return raw.map((entry: any) => {
+			return raw.map(entry => {
 				if (entry && typeof entry === 'object' && 'selector' in entry) {
-					return { selector: entry.selector, extensionId: entry.extensionId, displayName: entry.displayName };
+					return entry;
 				}
 				// Legacy: the entry IS the selector array
 				return { selector: entry };
@@ -2329,12 +2338,12 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			const formatters = normalizeProviders(caps.formatting);
 			for (const f of formatters) {
 				this._providerRegistrations.push(
-					this.languageFeatures.documentFormattingEditProvider.register(selectors([f.selector as unknown[]]), {
+					this.languageFeatures.documentFormattingEditProvider.register(selectors([f]), {
 						extensionId: f.extensionId ? new ExtensionIdentifier(f.extensionId) : undefined,
 						displayName: f.displayName,
-						provideDocumentFormattingEdits: (model, options, _token) =>
-							this._provideFormatting(model, options),
-					} as any)
+						provideDocumentFormattingEdits: (model, options, token) =>
+							this._provideFormatting(f, model, options, token),
+					})
 				);
 			}
 		}
@@ -2343,12 +2352,12 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			const formatters = normalizeProviders(caps.rangeFormatting);
 			for (const f of formatters) {
 				this._providerRegistrations.push(
-					this.languageFeatures.documentRangeFormattingEditProvider.register(selectors([f.selector as unknown[]]), {
+					this.languageFeatures.documentRangeFormattingEditProvider.register(selectors([f]), {
 						extensionId: f.extensionId ? new ExtensionIdentifier(f.extensionId) : undefined,
 						displayName: f.displayName,
-						provideDocumentRangeFormattingEdits: (model, range, options, _token) =>
-							this._provideRangeFormatting(model, range, options),
-					} as any)
+						provideDocumentRangeFormattingEdits: (model, range, options, token) =>
+							this._provideFormatting(f, model, options, token, range),
+					})
 				);
 			}
 		}
@@ -2809,41 +2818,36 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 	}
 
-	private async _provideFormatting(model: ITextModel, options: any): Promise<TextEdit[] | null> {
+	private async _provideFormatting(
+		formatter: ProviderRegistration, model: ITextModel, options: FormattingOptions, token: _CancellationToken, range?: Range
+	): Promise<TextEdit[] | null> {
+		const version = model.getVersionId();
+		const stale = () => token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== version;
+		if (stale()) { return null; }
 		try {
-			const result = await this._request<any[]>('provideFormatting', {
+			const result = await this._request<any[]>(range ? 'provideRangeFormatting' : 'provideFormatting', {
+				providerId: formatter.providerId,
+				extensionId: formatter.extensionId,
 				uri: model.uri.toString(),
 				languageId: model.getLanguageId(),
-				version: model.getVersionId(),
+				version,
 				options,
+				range: range && {
+					start: { line: range.startLineNumber - 1, character: range.startColumn - 1 },
+					end: { line: range.endLineNumber - 1, character: range.endColumn - 1 },
+				},
 			});
-			if (!Array.isArray(result) || !result.length) {
-				return null;
+			if (stale() || !result?.length) { return null; }
+			if (result.some(edit => !isWireRange(edit?.range) || typeof edit.newText !== 'string')) {
+				throw new Error(localize('invalidFormatEdits', 'The formatter returned invalid text edits.'));
 			}
 			return result.map(e => ({ range: toVscRange(e.range), text: e.newText }));
-		} catch {
-			return null;
-		}
-	}
-
-	private async _provideRangeFormatting(model: ITextModel, range: any, options: any): Promise<TextEdit[] | null> {
-		try {
-			const r = {
-				start: { line: range.startLineNumber - 1, character: range.startColumn - 1 },
-				end: { line: range.endLineNumber - 1, character: range.endColumn - 1 },
-			};
-			const result = await this._request<any[]>('provideRangeFormatting', {
-				uri: model.uri.toString(),
-				languageId: model.getLanguageId(),
-				version: model.getVersionId(),
-				range: r,
-				options,
-			});
-			if (!Array.isArray(result) || !result.length) {
-				return null;
+		} catch (error) {
+			if (!stale()) {
+				const name = formatter.displayName || formatter.extensionId || model.getLanguageId();
+				this.notificationService.error(localize('formatterFailed', 'Formatting with {0} failed: {1}', name,
+					error instanceof Error ? error.message : String(error)));
 			}
-			return result.map(e => ({ range: toVscRange(e.range), text: e.newText }));
-		} catch {
 			return null;
 		}
 	}

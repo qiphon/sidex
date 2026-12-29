@@ -265,17 +265,13 @@ class FormatDocumentAction extends EditorAction {
 		if (editor.hasModel()) {
 			const instaService = accessor.get(IInstantiationService);
 			const languageFeaturesService = accessor.get(ILanguageFeaturesService);
-			const commandService = accessor.get(ICommandService);
 			const extensionsWorkbenchService = accessor.get(IExtensionsWorkbenchService);
 			const notificationService = accessor.get(INotificationService);
 			const dialogService = accessor.get(IDialogService);
 
 			const model = editor.getModel();
-			const formatterCount = languageFeaturesService.documentFormattingEditProvider.all(model).length;
-
-			if (formatterCount > 1) {
-				return commandService.executeCommand('editor.action.formatDocument.multiple');
-			} else if (formatterCount === 1) {
+			if (languageFeaturesService.documentFormattingEditProvider.has(model) ||
+				languageFeaturesService.documentRangeFormattingEditProvider.has(model)) {
 				const progressService = accessor.get(IEditorProgressService);
 				await progressService.showWhile(
 					instaService.invokeFunction(

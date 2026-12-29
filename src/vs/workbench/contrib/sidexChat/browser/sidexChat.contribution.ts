@@ -17,6 +17,8 @@ import { registerIcon } from '../../../../platform/theme/common/iconRegistry.js'
 import { Codicon } from '../../../../base/common/codicons.js';
 import { registerAction2, Action2, MenuId } from '../../../../platform/actions/common/actions.js';
 import { KeyMod, KeyCode } from '../../../../base/common/keyCodes.js';
+import { isLinux } from '../../../../base/common/platform.js';
+import { EditorContextKeys } from '../../../../editor/common/editorContextKeys.js';
 import { KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
 import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
@@ -81,6 +83,8 @@ registerAction2(class extends Action2 {
 			title: nls.localize2('toggleSidex', 'Toggle Sidex'),
 			keybinding: {
 				primary: KeyMod.CtrlCmd | KeyMod.Shift | KeyCode.KeyI,
+				// Ctrl+Shift+I is Format Document in the Linux editor.
+				when: isLinux ? EditorContextKeys.editorTextFocus.toNegated() : undefined,
 				weight: KeybindingWeight.WorkbenchContrib,
 			},
 			f1: true,
@@ -115,7 +119,6 @@ import { IConfigurationService } from '../../../../platform/configuration/common
 import { ICodeEditorService } from '../../../../editor/browser/services/codeEditorService.js';
 import { InlineEditController } from './inline/inlineEditController.js';
 import { isCodeEditor } from '../../../../editor/browser/editorBrowser.js';
-import { EditorContextKeys } from '../../../../editor/common/editorContextKeys.js';
 
 class SidexStatusBarContribution implements IWorkbenchContribution {
 	static readonly ID = 'sidex.statusbar';

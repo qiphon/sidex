@@ -176,6 +176,7 @@ class ExtensionHost extends EventEmitter {
       workspaceSymbol: [],
     };
     this._reqId = 0;
+    this._nextFormatterId = 0;
     this._pendingRequests = new Map();
     this._quickInputs = new Map();
     this._disposables = [];
@@ -1127,6 +1128,7 @@ class ExtensionHost extends EventEmitter {
           selector: p.selector,
           extensionId: p.extensionId,
           displayName: p.displayName,
+          ...(p.providerId !== undefined ? { providerId: p.providerId } : {}),
           ...(p.documentWide ? { documentWide: true } : {}),
           ...(p.triggerCharacters?.length ? { triggerCharacters: p.triggerCharacters } : {}),
         }));
@@ -1321,7 +1323,8 @@ class ExtensionHost extends EventEmitter {
 
   _invokeProviders(kind, id, params) {
     const providers = this._providers[kind] || [];
-    if (!providers.length) {
+    const formatting = kind === 'formatting' || kind === 'rangeFormatting';
+    if (!providers.length && !formatting) {
       const empty =
         kind === 'hover' ||
         kind === 'definition' ||
@@ -1446,6 +1449,24 @@ class ExtensionHost extends EventEmitter {
     const callFn = providerFnMap[kind];
     if (!callFn) return { id, result: null };
 
+    // A formatter owns the entire edit set. Never merge another provider's
+    // edits, even if the selected provider returns no changes or fails.
+    if (formatting) {
+      const selected = providers.find(p =>
+        (params.providerId === undefined || p.providerId === params.providerId)
+        && (params.extensionId === undefined || p.extensionId === params.extensionId)
+        && this._matchSelector(p.selector, doc));
+      if (!selected) {
+        return { id, error: 'The selected formatter is no longer available.' };
+      }
+      Promise.resolve()
+        .then(() => callFn(selected.provider))
+        .then(edits => (edits ?? []).map(({ range, newText }) => ({ range, newText })))
+        .then(result => this.emit('event', { id, result }))
+        .catch(error => this.emit('event', { id, error: error?.message || String(error) }));
+      return undefined;
+    }
+
     const matchingProviders = providers.filter(p => this._matchSelector(p.selector, doc)
       && (kind !== 'hover' || params.documentWide === undefined || p.documentWide === params.documentWide)
       && (kind !== 'completion' || params.triggerKind !== 1 || !params.triggerCharacter
@@ -1508,9 +1529,6 @@ class ExtensionHost extends EventEmitter {
           } else if (kind === 'codeLens') {
             const items = Array.isArray(r) ? r : [];
             merged = (merged || []).concat(items.map((l) => ({ range: l.range, command: l.command })));
-          } else if (kind === 'formatting' || kind === 'rangeFormatting') {
-            const items = Array.isArray(r) ? r : [];
-            merged = (merged || []).concat(items.map((e) => ({ range: e.range, newText: e.newText })));
           } else if (kind === 'signatureHelp') {
             merged = r
               ? {
@@ -3324,6 +3342,8 @@ function createVscodeShim() {
     const entry = {
       selector,
       provider,
+      // One extension can register several formatters. Array indexes shift on disposal.
+      providerId: kind === 'formatting' || kind === 'rangeFormatting' ? ++host._nextFormatterId : undefined,
       // File-wide providers (e.g. inline blame) must not wait for language servers.
       documentWide: kind === 'hover' && [selector].flat().every(s => s?.scheme === 'file' && !s.language && !s.pattern),
       triggerCharacters,
