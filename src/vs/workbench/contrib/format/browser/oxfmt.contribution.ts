@@ -1,12 +1,18 @@
 import { invoke } from '@tauri-apps/api/core';
-import { Disposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
+import { format as formatJson } from '../../../../base/common/jsonFormatter.js';
+import { combinedDisposable, Disposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { dirname } from '../../../../base/common/resources.js';
+import { URI } from '../../../../base/common/uri.js';
+import { Range } from '../../../../editor/common/core/range.js';
+import { DocumentFormattingEditProvider } from '../../../../editor/common/languages.js';
 import { ILanguageFeaturesService } from '../../../../editor/common/services/languageFeatures.js';
 import { localize } from '../../../../nls.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { ConfigurationScope, Extensions, IConfigurationNode, IConfigurationRegistry } from '../../../../platform/configuration/common/configurationRegistry.js';
 import { ExtensionIdentifier } from '../../../../platform/extensions/common/extensions.js';
+import { TauriUserDataProvider } from '../../../../platform/files/browser/tauriUserDataProvider.js';
+import { IFileService } from '../../../../platform/files/common/files.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { Registry } from '../../../../platform/registry/common/platform.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
@@ -16,6 +22,12 @@ import { IExtensionService } from '../../../services/extensions/common/extension
 
 export const oxfmtId = 'sidex.oxfmt';
 export const oxcExtensionId = 'oxc.oxc-vscode';
+export const jsonFormatterId = 'vscode.json-language-features';
+// Extension hosts don't receive profile documents. A language-only selector can
+// still match JSONC, so keep both document and selection formatting local.
+const profileJson = ['json', 'jsonc'].map(language => ({
+	language, scheme: Schemas.vscodeUserData, exclusive: true
+}));
 const languages = [
 	'javascript', 'javascriptreact', 'typescript', 'typescriptreact', 'vue', 'svelte', 'astro',
 	'json', 'jsonc', 'json5', 'css', 'scss', 'less', 'html', 'markdown', 'mdx', 'yaml', 'toml',
@@ -55,6 +67,7 @@ class OxfmtContribution extends Disposable {
 		@IWorkspaceContextService workspace: IWorkspaceContextService,
 		@IWorkspaceTrustManagementService trust: IWorkspaceTrustManagementService,
 		@IConfigurationService config: IConfigurationService,
+		@IFileService files: IFileService,
 		@INotificationService notifications: INotificationService,
 		@IExtensionService extensions: IExtensionService
 	) {
@@ -64,7 +77,24 @@ class OxfmtContribution extends Disposable {
 		}
 		void extensions.whenInstalledExtensionsRegistered().then(registerSettings);
 		const provider = this._register(new MutableDisposable());
+		const jsonProvider = this._register(new MutableDisposable());
 		const update = () => {
+			if (config.getValue('json.format.enable') === false) {
+				jsonProvider.clear();
+			} else if (!jsonProvider.value) {
+				jsonProvider.value = features.documentRangeFormattingEditProvider.register(profileJson, {
+					extensionId: new ExtensionIdentifier(jsonFormatterId),
+					displayName: 'JSON Language Features',
+					provideDocumentRangeFormattingEdits(model, range, options) {
+						const offset = model.getOffsetAt(range.getStartPosition());
+						const length = model.getOffsetAt(range.getEndPosition()) - offset;
+						return formatJson(model.getValue(), { offset, length }, { ...options, eol: model.getEOL() }).map(edit => ({
+							range: Range.fromPositions(model.getPositionAt(edit.offset), model.getPositionAt(edit.offset + edit.length)),
+							text: edit.content
+						}));
+					}
+				});
+			}
 			// Project configuration can contain executable JavaScript or TypeScript.
 			if (!trust.isWorkspaceTrusted() || config.getValue('oxc.enable.oxfmt') === false || config.getValue('oxc.enable') === false) {
 				provider.clear();
@@ -74,7 +104,7 @@ class OxfmtContribution extends Disposable {
 				return;
 			}
 			const selector = languages.map(language => ({ language, scheme: Schemas.file }));
-			provider.value = features.documentFormattingEditProvider.register(selector, {
+			const formatter: DocumentFormattingEditProvider = {
 				extensionId: new ExtensionIdentifier(oxfmtId),
 				displayName: 'Oxfmt (SideX)',
 				provideDocumentFormattingEdits: async (model, _options, token) => {
@@ -83,12 +113,27 @@ class OxfmtContribution extends Disposable {
 					const resource = model.uri;
 					const text = model.getValue();
 					try {
+						const profile = resource.scheme === Schemas.vscodeUserData;
+						let file = resource;
+						if (profile) {
+							const data = files.getProvider(resource.scheme);
+							if (!(data instanceof TauriUserDataProvider)) {
+								return null;
+							}
+							file = URI.file(await data.resolveFilePath(resource));
+							if (stale()) {
+								return null;
+							}
+						}
+						// Never load workspace-supplied formatter scripts for user settings.
+						const setting = <T>(key: string) => profile
+							? config.inspect<T>(key, { resource }).userValue
+							: config.getValue<T>(key, { resource });
+						const root = profile ? dirname(file) : workspace.getWorkspaceFolder(file)?.uri ?? dirname(file);
 						const formatted = await invoke<string>('oxfmt_format', {
-							root: (workspace.getWorkspaceFolder(resource)?.uri ?? dirname(resource)).fsPath,
-							file: resource.fsPath,
-							text,
-							configPath: config.getValue<string | null>('oxc.fmt.configPath', { resource }) ?? null,
-							disableNestedConfig: config.getValue<boolean>('oxc.fmt.disableNestedConfig', { resource }) ?? false
+							root: root.fsPath, file: file.fsPath, text,
+							configPath: setting<string | null>('oxc.fmt.configPath') ?? null,
+							disableNestedConfig: setting<boolean>('oxc.fmt.disableNestedConfig') ?? false
 						});
 						if (!stale() && typeof formatted === 'string' && formatted !== text) {
 							return [{ range: model.getFullModelRange(), text: formatted }];
@@ -100,11 +145,15 @@ class OxfmtContribution extends Disposable {
 					}
 					return null;
 				}
-			});
+			};
+			provider.value = combinedDisposable(
+				features.documentFormattingEditProvider.register(selector, formatter),
+				features.documentFormattingEditProvider.register(profileJson, formatter)
+			);
 		};
 		this._register(trust.onDidChangeTrust(update));
 		this._register(config.onDidChangeConfiguration(e => {
-			if (e.affectsConfiguration('oxc.enable')) {
+			if (e.affectsConfiguration('oxc.enable') || e.affectsConfiguration('json.format.enable')) {
 				update();
 			}
 		}));

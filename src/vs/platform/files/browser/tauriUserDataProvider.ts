@@ -31,7 +31,7 @@ export class TauriUserDataProvider extends TauriFileSystemProvider {
 	 * Map a `vscode-userdata:` URI to the equivalent `file://` URI under
 	 * the app-data directory. All I/O then flows through the parent class.
 	 */
-	protected override async resolveFilePath(resource: URI): Promise<string> {
+	override async resolveFilePath(resource: URI): Promise<string> {
 		const root = await this.resolveRoot();
 		const file = URI.joinPath(root, extUri.normalizePath(resource).path);
 		if (!extUri.isEqualOrParent(file, root)) {

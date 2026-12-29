@@ -11,6 +11,7 @@ const path = join(folder, 'sample.ts');
 const origin = 'https://tauri.localhost/';
 const text = 'const x="文"';
 const result = "const x = '文'\n";
+const userSettings = '{\n  // 注释\n  "editor.formatOnSave": true\n}\n';
 let browser;
 beforeAll(async () => {
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || Bun.which('chromium') || undefined });
@@ -28,7 +29,7 @@ async function open(settings) {
   await page.addInitScript(installDesktop, {
     folder, files: [path, '/data/User/settings.json'], launches: [{ path, isDirectory: false }], content: 'const saved = true;'
   });
-  await page.addInitScript(({ settings, result }) => {
+  await page.addInitScript(({ settings, result, userSettings }) => {
     window.requests = [];
     window.saveTestFile = bytes => { window.saved = new TextDecoder().decode(new Uint8Array(bytes)); };
     const invoke = window.__TAURI_INTERNALS__.invoke;
@@ -38,9 +39,9 @@ async function open(settings) {
       window.requests.push(args);
       if (args.text === 'wait') await new Promise(resolve => { window.finish = resolve; });
       if (args.configPath === 'missing.json') throw Error('Could not read missing.json');
-      return result;
+      return args.file === '/data/User/settings.json' ? userSettings : result;
     };
-  }, { settings, result });
+  }, { settings, result, userSettings });
   await page.goto(origin + '?folder=' + encodeURIComponent(URI.file(folder).toString()), { waitUntil: 'domcontentloaded' });
   await page.locator('.tab.active').filter({ hasText: 'sample.ts' }).first().waitFor({ timeout: 15000 });
   return page;
@@ -77,6 +78,37 @@ test('format on save uses the bundled formatter and leaves config discovery enab
     expect(await page.evaluate(() => window.requests)).toEqual([{ root: folder, file: path, text,
       configPath: null, disableNestedConfig: false }]);
     expect(await page.evaluate(() => window.saved)).toBe(result);
+  } finally { await page.close(); }
+}, 30000);
+
+test('saving user settings formats the dirty JSONC with the user configuration before writing', async () => {
+  const configPath = '/Users/test/cfg/.oxfmtrc.json';
+  const page = await open({ 'editor.defaultFormatter': 'sidex.oxfmt', 'editor.formatOnSave': true,
+    'oxc.fmt.configPath': configPath, 'oxc.fmt.disableNestedConfig': true });
+  try {
+    await page.evaluate(() => window.__sidex_commandService.executeCommand('workbench.action.openSettingsJson'));
+    const dirty = '{\n// 注释\n       "editor.formatOnSave":true,\n}';
+    await run(page, dirty, 'workbench.action.files.save');
+    await page.evaluate(() => window.done);
+    expect(await page.evaluate(() => window.requests)).toEqual([{ root: '/data/User', file: '/data/User/settings.json',
+      text: dirty, configPath, disableNestedConfig: true }]);
+    expect(await page.evaluate(() => window.saved)).toBe(userSettings);
+  } finally { await page.close(); }
+}, 30000);
+
+test('user settings have a local JSONC formatter even with Oxfmt disabled', async () => {
+  const page = await open({ 'oxc.enable.oxfmt': false, 'json.format.enable': true });
+  try {
+    await page.evaluate(async () => {
+      await window.__sidex_commandService.executeCommand('workbench.action.openSettingsJson');
+      const editor = window.__sidex_editorService.activeTextEditorControl;
+      editor.getModel().setValue('{\n// 注释\n"editor.fontSize":14,\n}');
+      editor.focus();
+      await window.__sidex_commandService.executeCommand('editor.action.formatDocument');
+    });
+    expect(await page.evaluate(() => window.__sidex_editorService.activeTextEditorControl.getValue()))
+      .toMatch(/\n[ \t]+\/\/ 注释\n[ \t]+"editor.fontSize": 14,\n/);
+    expect(await page.evaluate(() => window.requests)).toEqual([]);
   } finally { await page.close(); }
 }, 30000);
 

@@ -11,7 +11,8 @@ const file = join(folder, 'demo.ts');
 const content = 'let x=1';
 const providers = [
   { selector: 'typescript', extensionId: 'ts.preview', displayName: 'TypeScript 7', providerId: 11 },
-  { selector: [{ scheme: 'file', pattern: '**/*.{ts,tsx}' }], extensionId: 'oxc.oxc-vscode', displayName: 'Oxc', providerId: 17 }
+  { selector: [{ scheme: 'file', pattern: '**/*.{ts,tsx}' }, { language: 'jsonc' }, { language: 'json' }],
+    extensionId: 'oxc.oxc-vscode', displayName: 'Oxc', providerId: 17 }
 ];
 const requests = [];
 let scopes;
@@ -67,7 +68,13 @@ beforeAll(async () => {
     const invoke = window.__TAURI_INTERNALS__.invoke;
     window.__TAURI_INTERNALS__.invoke = async (cmd, args, opts) => {
       if (cmd === 'settings_get' && args.scope === 'user') {
-        return { '[typescript]': { 'editor.defaultFormatter': 'oxc.oxc-vscode' }, 'oxc.fmt.configPath': 'config/local.json' };
+        return { '[typescript]': { 'editor.defaultFormatter': 'oxc.oxc-vscode' }, 'oxc.fmt.configPath': 'config/local.json',
+          'editor.defaultFormatter': 'oxc.oxc-vscode', 'editor.formatOnSave': true, 'files.autoSave': 'off',
+          'json.format.enable': true, 'oxc.fmt.disableNestedConfig': true };
+      }
+      if (cmd === 'oxfmt_format') {
+        window.oxfmtRequest = args;
+        return '{\n  // Keep this\n  "editor.formatOnSave": true\n}\n';
       }
       if (cmd === 'extension_platform_bootstrap') {
         return { runtime: { engine: 'bun' }, transport: { kind: 'websocket', endpoint }, extensions: [] };
@@ -145,3 +152,21 @@ test('the Linux format shortcut reaches the default formatter when editing text'
   await page.waitForFunction(() => window.__sidex_editorService.activeTextEditorControl.getValue() === 'let x = 1;', null, { timeout: 4500 });
   expect(requests.map(r => r.providerId)).toEqual([17]);
 }, 8000);
+
+test('user settings use the profile path and stay out of the external Oxc host', async () => {
+  requests.length = 0;
+  const value = '{\n// Keep this\n         "editor.formatOnSave":true,\n}';
+  const state = await page.evaluate(async value => {
+    await window.__sidex_commandService.executeCommand('workbench.action.openSettingsJson');
+    const editor = window.__sidex_editorService.activeTextEditorControl;
+    editor.getModel().setValue(value);
+    editor.focus();
+    await window.__sidex_commandService.executeCommand('editor.action.formatDocument');
+    return { uri: editor.getModel().uri.toString(), text: editor.getValue(), request: window.oxfmtRequest };
+  }, value);
+  expect(state.uri).toBe('vscode-userdata:/User/settings.json');
+  expect(requests).toHaveLength(0);
+  expect(state.request).toMatchObject({ root: '/data/User', file: '/data/User/settings.json', text: value,
+    configPath: 'config/local.json', disableNestedConfig: true });
+  expect(state.text).toBe('{\n  // Keep this\n  "editor.formatOnSave": true\n}\n');
+}, 15000);

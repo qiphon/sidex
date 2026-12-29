@@ -14,6 +14,7 @@ import * as nls from '../../../../nls.js';
 import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
 import { IQuickInputService, IQuickPickItem } from '../../../../platform/quickinput/common/quickInput.js';
 import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
+import { Schemas } from '../../../../base/common/network.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import {
 	formatDocumentRangesWithProvider,
@@ -49,11 +50,14 @@ import { ILanguageStatusService } from '../../../services/languageStatus/common/
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
-import { oxcExtensionId, oxfmtId } from './oxfmt.contribution.js';
+import { jsonFormatterId, oxcExtensionId, oxfmtId } from './oxfmt.contribution.js';
 
 type FormattingEditProvider = DocumentFormattingEditProvider | DocumentRangeFormattingEditProvider;
 
-function resolveFormatter<T extends FormattingEditProvider>(providers: T[], id: string | null): T | undefined {
+function resolveFormatter<T extends FormattingEditProvider>(providers: T[], id: string | null, model: ITextModel): T | undefined {
+	if (!id && model.uri.scheme === Schemas.vscodeUserData) {
+		return providers.find(provider => ExtensionIdentifier.equals(provider.extensionId, jsonFormatterId));
+	}
 	if (id) {
 		const chosen = providers.find(provider => ExtensionIdentifier.equals(provider.extensionId, id));
 		// Respect an installed Oxc provider. Imported VS Code settings also work without it.
@@ -194,7 +198,7 @@ export class DefaultFormatter extends Disposable implements IWorkbenchContributi
 			overrideIdentifier: document.getLanguageId()
 		});
 
-		const defaultFormatter = resolveFormatter(formatter, defaultFormatterId);
+		const defaultFormatter = resolveFormatter(formatter, defaultFormatterId, document);
 		if (defaultFormatter) {
 			return defaultFormatter;
 		}
@@ -400,7 +404,7 @@ async function showFormatterPick(
 	const languageService = accessor.get(ILanguageService);
 
 	const overrides = { resource: model.uri, overrideIdentifier: model.getLanguageId() };
-	const defaultFormatter = resolveFormatter(formatters, configService.getValue<string>(DefaultFormatter.configName, overrides));
+	const defaultFormatter = resolveFormatter(formatters, configService.getValue<string>(DefaultFormatter.configName, overrides), model);
 
 	let defaultFormatterPick: IIndexedPick | undefined;
 
