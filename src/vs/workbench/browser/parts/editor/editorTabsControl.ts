@@ -405,6 +405,12 @@ export abstract class EditorTabsControl extends Themable implements IEditorTabsC
 		e: DragEvent,
 		offsetElement: HTMLElement
 	): Promise<IAuxiliaryEditorPart | undefined> {
+		// Tauri cannot detach editors via window.open. Keep the drag-start options
+		// intact because they also control which file formats are sent to the OS.
+		if (this.isTauri) {
+			return undefined;
+		}
+
 		const { point, display } = (await this.hostService.getCursorScreenPoint()) ?? {
 			point: { x: e.screenX, y: e.screenY }
 		};
@@ -439,6 +445,10 @@ export abstract class EditorTabsControl extends Themable implements IEditorTabsC
 		}
 
 		return this.editorPartsView.createAuxiliaryEditorPart({ bounds });
+	}
+
+	protected get isTauri(): boolean {
+		return '__TAURI_INTERNALS__' in getWindow(this.parent);
 	}
 
 	protected isNewWindowOperation(e: DragEvent): boolean {

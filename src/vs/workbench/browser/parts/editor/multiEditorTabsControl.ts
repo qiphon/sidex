@@ -388,6 +388,8 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 		}
 	}
 
+	private dragEnteredTabStrip = false;
+
 	private registerTabsContainerListeners(tabsContainer: HTMLElement, tabsScrollbar: ScrollableElement): void {
 		// Forward scrolling inside the container to our custom scrollbar
 		this._register(
@@ -461,6 +463,7 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 		this._register(
 			new DragAndDropObserver(tabsContainer, {
 				onDragStart: e => {
+					this.dragEnteredTabStrip = false;
 					isNewWindowOperation = this.onGroupDragStart(e, tabsContainer);
 				},
 
@@ -469,6 +472,7 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 				},
 
 				onDragEnter: e => {
+					this.dragEnteredTabStrip = true;
 					// Always enable support to scroll while dragging
 					tabsContainer.classList.add('scroll');
 
@@ -1396,6 +1400,15 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 				onDragEnd: async e => {
 					this.updateDropFeedback(tab, false, e, tabIndex);
 					const draggedEditors = this.editorTransfer.getData(DraggedEditorIdentifier.prototype);
+
+					// A normal drop already consumed the local transfer.
+					if (this.isTauri && draggedEditors?.length) {
+						const index = this.getNativeTabDropIndex(e, tab, tabsContainer);
+						if (index !== undefined) {
+							return this.onDrop(e, index, tabsContainer);
+						}
+					}
+
 					this.editorTransfer.clearData(DraggedEditorIdentifier.prototype);
 
 					if (!isNewWindowOperation || isWindowDraggedOver() || !draggedEditors || draggedEditors.length === 0) {
@@ -1423,14 +1436,7 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 
 				onDrop: e => {
 					this.updateDropFeedback(tab, false, e, tabIndex);
-
-					// compute the target index
-					let targetIndex = tabIndex;
-					if (this.getTabDragOverLocation(e, tab) === 'right') {
-						targetIndex++;
-					}
-
-					this.onDrop(e, targetIndex, tabsContainer);
+					this.onDrop(e, this.getTabDropIndex(e, tab, tabIndex), tabsContainer);
 				}
 			})
 		);
@@ -1508,6 +1514,27 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 		}
 
 		this.dropTarget = newTarget;
+	}
+
+	private getNativeTabDropIndex(e: DragEvent, source: HTMLElement, tabsContainer: HTMLElement): number | undefined {
+		// Tauri's native file handler can consume the entire DOM drop sequence.
+		// If the strip did receive dragenter, require a confirmed move so Escape cancels.
+		if (this.dragEnteredTabStrip && e.dataTransfer?.dropEffect !== 'move') {
+			return undefined;
+		}
+		const target = tabsContainer.ownerDocument.elementFromPoint(e.clientX, e.clientY);
+		if (target === tabsContainer) {
+			return this.tabsModel.count;
+		}
+		const tab = target?.closest<HTMLElement>('.tab');
+		if (!tab || tab === source || tab.parentElement !== tabsContainer) {
+			return undefined;
+		}
+		return this.getTabDropIndex(e, tab, Array.from(tabsContainer.children).indexOf(tab));
+	}
+
+	private getTabDropIndex(e: DragEvent, tab: HTMLElement, index: number): number {
+		return this.getTabDragOverLocation(e, tab) === 'right' ? index + 1 : index;
 	}
 
 	private getTabDragOverLocation(e: DragEvent, tab: HTMLElement): 'left' | 'right' {
@@ -2529,7 +2556,9 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 	}
 
 	private async onDrop(e: DragEvent, targetTabIndex: number, tabsContainer: HTMLElement): Promise<void> {
-		EventHelper.stop(e, true);
+		if (e.type === EventType.DROP) {
+			EventHelper.stop(e, true);
+		}
 
 		this.updateDropFeedback(tabsContainer, false, e, targetTabIndex);
 		tabsContainer.classList.remove('scroll');
