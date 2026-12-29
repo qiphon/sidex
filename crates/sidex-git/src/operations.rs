@@ -915,6 +915,7 @@ const ALLOWED_GIT_SUBCOMMANDS: &[&str] = &[
     "remote",
     "reset",
     "revert",
+    "rev-list",
     "rev-parse",
     "shortlog",
     "show",
@@ -1030,6 +1031,35 @@ mod tests {
         stage(tmp.path(), &[new_path]).unwrap();
         let hash = commit(tmp.path(), "add new file").unwrap();
         assert_ne!(hash, "");
+    }
+
+    #[test]
+    fn scm_counts_outgoing_commits_through_the_git_run_command() {
+        let tmp = init_repo_with_commit();
+        let repo = tmp.path();
+        let remote = TempDir::new().unwrap();
+        run_git(remote.path(), &["init", "--bare"]).unwrap();
+        run_git(
+            repo,
+            &["remote", "add", "origin", remote.path().to_str().unwrap()],
+        )
+        .unwrap();
+        run(repo, &["push", "--set-upstream", "origin", "main"]).unwrap();
+        let counts = || {
+            run(
+                repo,
+                &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+            )
+            .unwrap()
+        };
+        assert_eq!(counts().trim(), "0\t0");
+
+        fs::write(repo.join("init.txt"), "updated").unwrap();
+        stage(repo, &[Path::new("init.txt")]).unwrap();
+        commit(repo, "change").unwrap();
+        assert_eq!(counts().trim(), "1\t0");
+        push(repo, None, None).unwrap();
+        assert_eq!(counts().trim(), "0\t0");
     }
 
     #[test]

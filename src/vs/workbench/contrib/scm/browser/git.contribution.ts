@@ -42,6 +42,7 @@ import { ILanguageService } from '../../../../editor/common/languages/language.j
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+import { readGitBranchStatus } from './gitBranchStatus.js';
 import { GitLineHistoryController } from './gitLineHistoryController.js';
 import { GitMergeController } from './gitMergeController.js';
 import { scanConflicts } from './gitMergeConflicts.js';
@@ -1064,7 +1065,8 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 	private readonly _onDidChangeResources = new Emitter<void>();
 	readonly onDidChangeResources: Event<void> = this._onDidChangeResources.event;
 
-	private _branch = '';
+	private _refreshId = 0;
+	unpublishedBranch: { branch: string; remotes: string[] } | undefined;
 
 	constructor(
 		rootUri: URI,
@@ -1119,6 +1121,7 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 	}
 
 	async refresh(): Promise<void> {
+		const refreshId = ++this._refreshId;
 		const rootPath = this.rootUri.fsPath;
 		let status: TauriGitStatus | undefined;
 		try {
@@ -1128,21 +1131,28 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 			return;
 		}
 
-		if (!status) {
+		if (!status || refreshId !== this._refreshId) {
 			return;
 		}
 
-		this._branch = status.branch;
-
-		if (this._historyProviderInstance) {
-			try {
-				const logEntries = await invokeGit<TauriGitLogEntry[]>('git_log', { path: rootPath, limit: 1 });
-				const headHash = logEntries?.[0]?.hash;
-				this._historyProviderInstance.updateRef(this._branch, headHash);
-			} catch {
-				this._historyProviderInstance.updateRef(this._branch);
-			}
+		const { branch } = status;
+		const [tracking, log] = await Promise.all([
+			readGitBranchStatus(args => invokeGit<string>('git_run', { path: rootPath, args }), branch)
+				.catch(err => {
+					this.logService.warn('[TauriGit] Cannot read branch status', err);
+					return undefined;
+				}),
+			this._historyProviderInstance
+				? invokeGit<TauriGitLogEntry[]>('git_log', { path: rootPath, limit: 1 }).catch(() => undefined)
+				: undefined
+		]);
+		// A poll started before a commit or push must not overwrite its refresh.
+		if (refreshId !== this._refreshId) {
+			return;
 		}
+		const { ahead = 0, behind = 0, publishRemotes = [] } = tracking ?? {};
+		this.unpublishedBranch = publishRemotes.length ? { branch, remotes: publishRemotes } : undefined;
+		this._historyProviderInstance?.updateRef(branch, log?.[0]?.hash);
 
 		const mergeResources: ISCMResource[] = [];
 		const stagedResources: ISCMResource[] = [];
@@ -1175,31 +1185,12 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 		const total = new Set(status.changes.map(change => change.path)).size;
 		this._count.set(total, undefined);
 
-		let ahead = 0;
-		let behind = 0;
-		try {
-			const invoke = await getTauriInvoke();
-			if (invoke) {
-				const output = (
-					(await invoke('git_run', {
-						path: rootPath,
-						args: ['rev-list', '--left-right', '--count', `HEAD...@{upstream}`]
-					})) as string
-				).trim();
-				const parts = output.split(/\s+/);
-				ahead = parseInt(parts[0], 10) || 0;
-				behind = parseInt(parts[1], 10) || 0;
-			}
-		} catch {
-			// No upstream configured or remote unreachable
-		}
-
 		this._statusBarCommands.set(
 			[
 				{
 					id: 'git.checkoutTo',
-					title: `$(git-branch) ${this._branch}${total > 0 ? '*' : ''}`,
-					tooltip: `Branch: ${this._branch}${total > 0 ? ' (modified)' : ''}`
+					title: `$(git-branch) ${branch}${total > 0 ? '*' : ''}`,
+					tooltip: `Branch: ${branch}${total > 0 ? ' (modified)' : ''}`
 				},
 				{
 					id: 'git.sync',
@@ -1219,25 +1210,27 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 				},
 				enabled: mergeResources.length === 0
 			}, undefined);
-		} else if (total === 0 && ahead > 0) {
-			const syncLabel =
-				behind > 0
-					? `$(sync) Sync Changes ${behind}$(arrow-down) ${ahead}$(arrow-up)`
-					: `$(sync) Sync Changes ${ahead}$(arrow-up)`;
-			this._actionButton.set(
-				{
-					command: { id: 'git.sync', title: syncLabel },
-					secondaryCommands: [
-						[
-							{ id: 'git.sync', title: 'Sync' },
-							{ id: 'git.push', title: 'Push' },
-							{ id: 'git.pull', title: 'Pull' }
-						]
-					],
-					enabled: true
+		} else if (total === 0 && this.unpublishedBranch) {
+			this._actionButton.set({
+				command: {
+					id: 'git.push',
+					title: '$(cloud-upload) Push',
+					tooltip: localize('git.publishTooltip', 'Push branch "{0}" and set its upstream', branch)
 				},
-				undefined
-			);
+				enabled: true
+			}, undefined);
+		} else if (total === 0 && ahead > 0) {
+			this._actionButton.set({
+				command: behind > 0
+					? { id: 'git.sync', title: `$(sync) Sync Changes ${behind}$(arrow-down) ${ahead}$(arrow-up)` }
+					: { id: 'git.push', title: `$(repo-push) Push ${ahead}$(arrow-up)` },
+				secondaryCommands: [[
+					{ id: 'git.sync', title: 'Sync' },
+					{ id: 'git.push', title: 'Push' },
+					{ id: 'git.pull', title: 'Pull' }
+				]],
+				enabled: true
+			}, undefined);
 		} else {
 			this._actionButton.set(
 				{
@@ -1425,7 +1418,7 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 		@ILogService private readonly logService: ILogService,
 		@IFileService private readonly fileService: IFileService,
 		@IDecorationsService private readonly decorationsService: IDecorationsService,
-		@IQuickInputService quickInputService: IQuickInputService,
+		@IQuickInputService private readonly quickInputService: IQuickInputService,
 		@IInstantiationService private readonly instantiationService: IInstantiationService,
 		@INotificationService private readonly notifications: INotificationService,
 		@ITextFileService private readonly textFiles: ITextFileService,
@@ -1534,6 +1527,7 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 
 		this._registerDiffCommands(provider);
 		this._registerCommitCommand(provider, finalRepoPath);
+		this._registerRemoteCommands(provider);
 
 		provider.setupHistoryProvider();
 		this._register(this.instantiationService.createInstance(GitMergeController, provider.mergeGroup));
@@ -1632,6 +1626,41 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 		} finally {
 			reference.dispose();
 		}
+	}
+
+	private _registerRemoteCommands(provider: TauriGitSCMProvider): void {
+		const path = provider.rootUri.fsPath;
+		const register = (id: string, operation: () => Promise<unknown>) => {
+			this._register(CommandsRegistry.registerCommand(id, async () => {
+				try {
+					await operation();
+				} catch (err) {
+					this.notifications.error(String(err));
+				} finally {
+					await provider.refresh();
+				}
+			}));
+		};
+		register('git.fetch', () => invokeGit('git_fetch', { path }));
+		register('git.pull', () => invokeGit('git_pull', { path }));
+		register('git.sync', async () => {
+			await invokeGit('git_pull', { path });
+			await invokeGit('git_push', { path });
+		});
+		register('git.push', async () => {
+			const target = provider.unpublishedBranch;
+			if (!target) {
+				return invokeGit('git_push', { path });
+			}
+			const { branch, remotes } = target;
+			const remote = remotes.length === 1 ? remotes[0] : (await this.quickInputService.pick(
+				remotes.map(label => ({ label })),
+				{ placeHolder: localize('git.pickPublishRemote', 'Select a remote for branch "{0}"', branch) }
+			))?.label;
+			if (remote) {
+				await invokeGit('git_run', { path, args: ['push', '--set-upstream', '--', remote, `refs/heads/${branch}`] });
+			}
+		});
 	}
 
 	private _registerCommitCommand(provider: TauriGitSCMProvider, rootPath: string): void {
@@ -1895,45 +1924,6 @@ function getWorkspacePath(): string | undefined {
 	return folders && folders.length > 0 ? folders[0] : undefined;
 }
 
-CommandsRegistry.registerCommand('git.pull', async () => {
-	const path = getWorkspacePath();
-	if (!path) {
-		return;
-	}
-	try {
-		const result = await invokeGit<string>('git_pull', { path });
-		console.log('[TauriGit] pull:', result);
-	} catch (err) {
-		console.error('[TauriGit] pull failed:', err);
-	}
-});
-
-CommandsRegistry.registerCommand('git.push', async () => {
-	const path = getWorkspacePath();
-	if (!path) {
-		return;
-	}
-	try {
-		const result = await invokeGit<string>('git_push', { path });
-		console.log('[TauriGit] push:', result);
-	} catch (err) {
-		console.error('[TauriGit] push failed:', err);
-	}
-});
-
-CommandsRegistry.registerCommand('git.fetch', async () => {
-	const path = getWorkspacePath();
-	if (!path) {
-		return;
-	}
-	try {
-		const result = await invokeGit<string>('git_fetch', { path });
-		console.log('[TauriGit] fetch:', result);
-	} catch (err) {
-		console.error('[TauriGit] fetch failed:', err);
-	}
-});
-
 async function doGitClone(): Promise<void> {
 	try {
 		const quickInputService = (globalThis as any).__sidex_quickInputService;
@@ -2147,20 +2137,6 @@ CommandsRegistry.registerCommand('git.createBranch', async () => {
 		console.log('[TauriGit] created branch', name);
 	} catch (err) {
 		console.error('[TauriGit] create branch failed:', err);
-	}
-});
-
-CommandsRegistry.registerCommand('git.sync', async () => {
-	const path = getWorkspacePath();
-	if (!path) {
-		return;
-	}
-	try {
-		await invokeGit<string>('git_pull', { path });
-		await invokeGit<string>('git_push', { path });
-		console.log('[TauriGit] sync complete');
-	} catch (err) {
-		console.error('[TauriGit] sync failed:', err);
 	}
 });
 
