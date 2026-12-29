@@ -472,6 +472,9 @@ function setupTauriFolderDrop() {
 }
 
 function setupTauriExternalOpener() {
+	if (!(globalThis as any).__TAURI_INTERNALS__) {
+		return;
+	}
 	import('@tauri-apps/plugin-shell')
 		.then(shell => {
 			(window as any).__sidex_shellOpen = (url: string) => {

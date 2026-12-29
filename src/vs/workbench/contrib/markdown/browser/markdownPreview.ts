@@ -4,7 +4,10 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
+import { matchesSomeScheme, Schemas } from '../../../../base/common/network.js';
 import { URI } from '../../../../base/common/uri.js';
+import { INotificationService } from '../../../../platform/notification/common/notification.js';
+import { IOpenerService } from '../../../../platform/opener/common/opener.js';
 import { IEditorService, SIDE_GROUP } from '../../../services/editor/common/editorService.js';
 import { IWebviewWorkbenchService } from '../../webviewPanel/browser/webviewWorkbenchService.js';
 import { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
@@ -53,6 +56,8 @@ export class MarkdownPreviewManager extends Disposable {
 		@IEditorService private readonly _editorService: IEditorService,
 		@IWebviewWorkbenchService private readonly _webviewWorkbenchService: IWebviewWorkbenchService,
 		@ITextFileService private readonly _textFileService: ITextFileService,
+		@IOpenerService private readonly _openerService: IOpenerService,
+		@INotificationService private readonly _notifications: INotificationService,
 		@ILogService private readonly _logService: ILogService,
 		@IStorageService private readonly _storageService: IStorageService
 	) {
@@ -142,17 +147,37 @@ export class MarkdownPreviewManager extends Disposable {
 		}
 
 		this._renderContent();
-		this._listenToContentChanges();
+		this._bindPreview();
 	}
 
-	private _listenToContentChanges(): void {
+	private async _openLink(resource: URI, link: string): Promise<void> {
+		if (!matchesSomeScheme(link, Schemas.http, Schemas.https, Schemas.mailto)) {
+			return;
+		}
+		const target = URI.parse(link);
+		const options = { fromUserGesture: true, fromWorkspace: true, allowCommands: false };
+		// Relative links are resolved against the preview's virtual resource URL.
+		if (resource.scheme === Schemas.file && target.authority === asWebviewUri(resource).authority) {
+			await this._openerService.open(target.with({ scheme: resource.scheme, authority: resource.authority }), options);
+		} else {
+			// Keep the original escapes in signed URLs, query parameters and fragments.
+			await this._openerService.open(link, { ...options, openExternal: true });
+		}
+	}
+
+	private _bindPreview(): void {
 		this._previewDisposables.clear();
 
-		if (!this._currentResource) {
+		const resource = this._currentResource;
+		if (!resource || !this._webviewInput) {
 			return;
 		}
 
-		const fileModel = this._textFileService.files.get(this._currentResource);
+		this._previewDisposables.add(this._webviewInput.webview.onDidClickLink(link => {
+			this._openLink(resource, link).catch(error => this._notifications.error(String(error)));
+		}));
+
+		const fileModel = this._textFileService.files.get(resource);
 		if (!fileModel) {
 			return;
 		}
@@ -161,7 +186,7 @@ export class MarkdownPreviewManager extends Disposable {
 			this._previewDisposables.add(
 				this._textFileService.files.onDidResolve(e => {
 					if (this._currentResource && e.model.resource.toString() === this._currentResource.toString()) {
-						this._listenToContentChanges();
+						this._bindPreview();
 						this._renderContent();
 					}
 				})
@@ -202,6 +227,8 @@ export class MarkdownPreviewManager extends Disposable {
 <html>
 <head>
 	<meta charset="UTF-8">
+	<meta http-equiv="Content-Security-Policy" content="script-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'">
+	<base href="${asWebviewUri(this._currentResource).toString()}">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
 	<style>
 		:root {

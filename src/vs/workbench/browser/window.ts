@@ -29,7 +29,7 @@ import {
 import { timeout } from '../../base/common/async.js';
 import { Event } from '../../base/common/event.js';
 import { Disposable, IDisposable, dispose, toDisposable } from '../../base/common/lifecycle.js';
-import { matchesScheme, Schemas } from '../../base/common/network.js';
+import { matchesScheme, matchesSomeScheme, Schemas } from '../../base/common/network.js';
 import { isIOS, isMacintosh } from '../../base/common/platform.js';
 import Severity from '../../base/common/severity.js';
 import { URI } from '../../base/common/uri.js';
@@ -385,6 +385,13 @@ export class BrowserWindow extends BaseWindow {
 		// will trigger the `beforeunload`.
 		this.openerService.setDefaultExternalOpener({
 			openExternal: async (href: string) => {
+				// Webview clicks arrive by message, after the browser's popup gesture has expired.
+				if ((globalThis as any).__TAURI_INTERNALS__ && matchesSomeScheme(href, Schemas.http, Schemas.https, Schemas.mailto)) {
+					const { invoke } = await import('@tauri-apps/api/core');
+					await invoke('open_external_url', { url: href });
+					return true;
+				}
+
 				let isAllowedOpener = false;
 				if (this.browserEnvironmentService.options?.openerAllowedExternalUrlPrefixes) {
 					for (const trustedPopupPrefix of this.browserEnvironmentService.options.openerAllowedExternalUrlPrefixes) {
