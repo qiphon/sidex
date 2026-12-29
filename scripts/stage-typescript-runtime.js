@@ -60,11 +60,51 @@ function unpackRuntimePackage(spec, destination) {
   }
 }
 
+// The CLI loads a sibling N-API binding before looking for node_modules. Cross
+// builds need the binding for the installed application, not the build host.
+export async function stageOxlintResources({ root = process.cwd(), platform = process.platform, unpack = unpackRuntimePackage } = {}) {
+  const suffix = { darwin: '', linux: '-gnu', win32: '-msvc' }[platform];
+  if (suffix === undefined) throw new Error(`Unsupported Oxlint platform: ${platform}`);
+  const modules = path.join(root, 'node_modules');
+  const cli = path.join(modules, 'oxlint');
+  requireFile(path.join(cli, 'dist/cli.js'), 'Oxlint CLI');
+  const { version } = JSON.parse(fs.readFileSync(path.join(cli, 'package.json'), 'utf8'));
+  for (const arch of ['x64', 'arm64']) {
+    const target = `${platform}-${arch}${suffix}`;
+    const name = `@oxlint/binding-${target}`;
+    const binary = `oxlint.${target}.node`;
+    const out = path.join(root, 'src-tauri/extension-host/runtime', `${platform}-${arch}`, 'oxlint');
+    const marker = path.join(out, 'package.json');
+    const binding = path.join(out, 'dist', binary);
+    if (fs.existsSync(marker) && JSON.parse(fs.readFileSync(marker, 'utf8')).version === version
+      && fs.existsSync(binding) && fs.statSync(binding).size && fs.existsSync(path.join(out, 'dist/cli.js'))) continue;
+    fs.rmSync(out, { recursive: true, force: true });
+    fs.cpSync(path.join(cli, 'dist'), path.join(out, 'dist'), { recursive: true, dereference: true });
+    fs.copyFileSync(path.join(cli, 'LICENSE'), path.join(out, 'LICENSE'));
+    const installed = path.join(modules, name);
+    const manifest = path.join(installed, 'package.json');
+    if (fs.existsSync(manifest) && JSON.parse(fs.readFileSync(manifest, 'utf8')).version === version) {
+      fs.copyFileSync(path.join(installed, binary), binding);
+    } else {
+      const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'sidex-oxlint-'));
+      try {
+        await unpack(`${name}@${version}`, temp);
+        fs.copyFileSync(path.join(temp, binary), binding);
+      } finally {
+        fs.rmSync(temp, { recursive: true, force: true });
+      }
+    }
+    requireFile(binding, 'Oxlint native binding');
+    fs.copyFileSync(path.join(cli, 'package.json'), marker);
+  }
+}
+
 export async function stageDesktopLanguageResources({ root = process.cwd(), platform = process.platform, unpack = unpackRuntimePackage } = {}) {
   if (!['darwin', 'win32', 'linux'].includes(platform)) throw new Error(`Unsupported desktop platform: ${platform}`);
   const host = path.join(root, 'src-tauri', 'extension-host');
   stageComponents(root, host);
   requireFile(path.join(host, 'typescript/lib/tsserver.js'), 'bundled tsserver.js');
+  await stageOxlintResources({ root, platform, unpack });
   // A reused checkout can contain runtime folders for multiple targets.
   // The Tauri resource glob includes all of them, not just the build host.
   for (const os of ['darwin','win32','linux']) {

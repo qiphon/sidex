@@ -323,7 +323,7 @@ pub fn resolve_builtin_extensions_dir(app: &AppHandle) -> PathBuf {
 }
 
 /// Resource target is the installed executable's target, not the CI build host.
-fn desktop_runtime_dir(app: &AppHandle) -> Option<PathBuf> {
+pub(super) fn desktop_runtime_dir(app: &AppHandle) -> Option<PathBuf> {
     let platform = match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",

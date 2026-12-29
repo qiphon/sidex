@@ -484,6 +484,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 window.state::<Arc<TerminalStore>>().close_window(window.label());
+                window.state::<Arc<LspState>>().close_window(window.label().to_owned());
             }
         })
         .manage(startup::managed("terminal", || Arc::new(TerminalStore::new())))
@@ -1086,6 +1087,9 @@ pub fn run() {
             commands::lsp_send_request,
             commands::lsp_stop_server,
             commands::lsp_list_servers,
+            commands::oxlint_diagnostics,
+            commands::oxlint_quick_fixes,
+            commands::oxlint_close,
             // Syntax / language info
             commands::syntax_get_languages,
             commands::syntax_detect_language,

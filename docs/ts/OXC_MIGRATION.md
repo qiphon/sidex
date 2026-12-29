@@ -98,6 +98,34 @@ changes, cross-file definition/references/rename, completion and type
 diagnostics. Unit tests cover Unicode, CRLF, malformed framing, exact response
 IDs, timed-out requests, syntax analysis and rename ranges.
 
+## Oxlint in the desktop editor
+
+SideX runs the bundled Oxlint language server for open JavaScript, JSX,
+TypeScript, TSX, Vue, Svelte and Astro files in trusted local workspace folders.
+The editor checks the unsaved buffer and shows rule IDs and messages in the
+editor and Problems panel alongside TypeScript diagnostics. Use Quick Fix
+on a diagnostic to review and apply an edit to the current file.
+
+The default settings are
+
+```json
+{
+  "sidex.oxlint.enabled": true,
+  "sidex.oxlint.run": "onType"
+}
+```
+
+Set `sidex.oxlint.run` to `"onSave"` to check on open and save. Set
+`sidex.oxlint.enabled` to `false` if another extension already runs Oxlint.
+Each workspace folder has its own server. Configure rules in the project's
+`.oxlintrc.json`, for example `{"rules":{"no-debugger":"error"}}`.
+Saving a new configuration refreshes the diagnostics. The packaged server
+uses SideX's Bun runtime and a matching native binding. No global CLI is required.
+
+Run `cargo test -p sidex-lsp --test oxlint` after `bun install --frozen-lockfile`
+to check real project rules and fixes, and `bun test tests/desktop/oxlint.test.mjs`
+after the frontend build to check editor interactions.
+
 ## Remaining work
 
 - End-to-end desktop smoke tests, including Linux/Windows/macOS and a packaged
@@ -107,7 +135,7 @@ IDs, timed-out requests, syntax analysis and rename ranges.
   initial LSP session uses the first workspace root.
 - Full completion item edits/auto-imports, snippets and completion resolve:
   the current WIT completion record cannot encode all these operations.
-- Oxlint and Oxfmt integration, project configuration, additional code actions,
+- Oxfmt integration, project-wide linting, additional code actions,
   semantic tokens and other features still required for complete parity.
 - Extract the other WASM language servers onto the new transport, move
   long-running provider calls outside the global WASM runtime lock, and

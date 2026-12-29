@@ -55,6 +55,22 @@ impl StdioProcess {
         args: &[&str],
         root_uri: &str,
     ) -> Result<Self, String> {
+        Self::start_with_workspace_capabilities(
+            name,
+            executable,
+            args,
+            root_uri,
+            &json!({"workspaceFolders": true, "configuration": true}),
+        )
+    }
+
+    pub(crate) fn start_with_workspace_capabilities(
+        name: &str,
+        executable: &str,
+        args: &[&str],
+        root_uri: &str,
+        workspace: &Value,
+    ) -> Result<Self, String> {
         let started = std::time::Instant::now();
         let failure = crate::startup_log::StartupFailure::new("lsp-stdio", started);
         log::info!(target: "sidex_navigation", "[Startup] service=lsp-stdio state=starting elapsed_ms=0");
@@ -115,7 +131,7 @@ impl StdioProcess {
             "capabilities": {"general": {"positionEncodings": ["utf-16"]},
                 "textDocument": {"completion": {"completionItem": {"snippetSupport": false}},
                     "hover": {"contentFormat": ["markdown", "plaintext"]}, "diagnostic": {"dynamicRegistration": false}},
-                "workspace": {"workspaceFolders": true, "configuration": true}}
+                "workspace": workspace}
         }))?;
         client.capabilities = response.get("capabilities").cloned().unwrap_or_default();
         client.notify("initialized", json!({}))?;

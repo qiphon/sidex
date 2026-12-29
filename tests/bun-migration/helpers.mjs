@@ -31,6 +31,19 @@ export function fixture(prefix) {
     dispose() { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); },
   };
 }
+export function installedOxlint(write, platform) {
+  const manifest = JSON.stringify({ version: '1.100.0', type: 'module' });
+  write('node_modules/oxlint/package.json', manifest);
+  write('node_modules/oxlint/dist/cli.js', 'cli');
+  write('node_modules/oxlint/LICENSE', 'license');
+  for (const arch of ['x64', 'arm64']) {
+    const target = platform + '-' + arch + ({ linux: '-gnu', darwin: '', win32: '-msvc' })[platform];
+    const dir = `node_modules/@oxlint/binding-${target}`;
+    write(`${dir}/package.json`, manifest);
+    write(`${dir}/oxlint.${target}.node`, 'native');
+  }
+}
+
 export function deadline(promise, label, ms = 10000) {
   let timer;
   return Promise.race([promise, new Promise((_, reject) => {

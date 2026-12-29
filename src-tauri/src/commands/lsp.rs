@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sidex_lsp::oxlint::OxlintSession;
 use sidex_lsp::{LspClient, ServerConfig, ServerRegistry};
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
@@ -11,6 +12,7 @@ pub struct LspState {
     registry: ServerRegistry,
     clients: Mutex<HashMap<u32, Arc<LspClient>>>,
     next_id: Mutex<u32>,
+    oxlint: std::sync::Mutex<HashMap<(String, String), OxlintSession>>,
 }
 
 impl LspState {
@@ -19,8 +21,107 @@ impl LspState {
             registry: ServerRegistry::new(),
             clients: Mutex::new(HashMap::new()),
             next_id: Mutex::new(1),
+            oxlint: std::sync::Mutex::default(),
         }
     }
+
+    pub fn close_window(self: &Arc<Self>, label: String) {
+        let state = self.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Ok(mut sessions) = state.oxlint.lock() {
+                sessions.retain(|(window, _), _| window != &label);
+            }
+        });
+    }
+}
+
+fn start_oxlint(app: &AppHandle, root_uri: &str) -> Result<OxlintSession, String> {
+    use super::extension_platform::{desktop_runtime_dir, resolve_extension_runtime};
+    let cli = desktop_runtime_dir(app)
+        .map(|dir| dir.join("oxlint/dist/cli.js"))
+        .filter(|path| path.is_file());
+    #[cfg(debug_assertions)]
+    let cli = cli.or_else(|| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../node_modules/oxlint/dist/cli.js");
+        path.is_file().then_some(path)
+    });
+    let cli = cli.ok_or("Bundled Oxlint CLI is unavailable")?;
+    OxlintSession::start(&resolve_extension_runtime(app)?.path, &cli, root_uri)
+}
+
+#[tauri::command]
+pub async fn oxlint_diagnostics(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    state: State<'_, Arc<LspState>>,
+    root_uri: String,
+    uri: String,
+    language_id: String,
+    text: String,
+) -> Result<Vec<Value>, String> {
+    let state = state.inner().clone();
+    let key = (window.label().to_owned(), root_uri);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut sessions = state.oxlint.lock().map_err(|e| e.to_string())?;
+        let session = match sessions.entry(key.clone()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(start_oxlint(&app, &key.1)?)
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        };
+        let result = session.lint(&uri, &language_id, &text);
+        if result.is_err() {
+            sessions.remove(&key);
+        }
+        result
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn oxlint_quick_fixes(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<LspState>>,
+    root_uri: String,
+    uri: String,
+    range: Value,
+) -> Result<Vec<Value>, String> {
+    let state = state.inner().clone();
+    let key = (window.label().to_owned(), root_uri);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut sessions = state.oxlint.lock().map_err(|e| e.to_string())?;
+        match sessions.get_mut(&key) {
+            Some(session) => session.quick_fixes(&uri, &range),
+            None => Ok(Vec::new()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn oxlint_close(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<LspState>>,
+    root_uri: String,
+    uri: Option<String>,
+) -> Result<(), String> {
+    let state = state.inner().clone();
+    let key = (window.label().to_owned(), root_uri);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut sessions = state.oxlint.lock().map_err(|e| e.to_string())?;
+        if let (Some(session), Some(uri)) = (sessions.get_mut(&key), uri) {
+            if session.close(&uri).is_ok() && !session.is_empty() {
+                return Ok(());
+            }
+        }
+        sessions.remove(&key);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[derive(Debug, Clone, Serialize)]
