@@ -194,6 +194,7 @@ class ExtensionHost extends EventEmitter {
     this._configuration = new Map();
     this._configurationScopes = new Map();
     this._languageConfigurations = new Map();
+    this._visibleStatusBarItems = new Map();
     this._fileWatchers = new Map();
     this._nextWatcherId = 1;
     this._activationPromises = new Map();
@@ -1150,6 +1151,13 @@ class ExtensionHost extends EventEmitter {
       result: {
         commands, webviewViewProviders, customEditorProviders, virtualDocumentSchemes, treeDataProviders,
         providerCapabilities: this._providerCapabilities(),
+        // Restored windows may attach after activation. Only send live registrations,
+        // never replay the events (commands, messages, panels) that created them.
+        statusBarItems: [...this._visibleStatusBarItems.values()],
+        fileWatches: Array.from(this._fileWatchers.values(), watcher => watcher.registration),
+        languageConfigurations: Array.from(this._languageConfigurations, ([language, configs]) =>
+          ({ language, configuration: configs.at(-1) })),
+        decorationTypes: Array.from(this._decorationTypes, ([key, options]) => ({ key, options })),
       },
     };
   }
@@ -3914,16 +3922,16 @@ function createVscodeShim() {
       const onCreate = new VscEventEmitter();
       const onChange = new VscEventEmitter();
       const onDelete = new VscEventEmitter();
-      host._fileWatchers.set(id, {
-        roots, glob: new Bun.Glob(pattern), absolute: path.isAbsolute(pattern), onCreate, onChange, onDelete,
-      });
-      host.emit('event', {
-        type: 'startFileWatch',
+      const registration = {
         watcherId: id,
         paths: watchPaths,
         pattern,
         recursive: watchPaths !== roots || pattern.includes('**') || pattern.includes('/'),
+      };
+      host._fileWatchers.set(id, {
+        registration, roots, glob: new Bun.Glob(pattern), absolute: path.isAbsolute(pattern), onCreate, onChange, onDelete,
       });
+      host.emit('event', { type: 'startFileWatch', ...registration });
       return {
         onDidCreate: ignoreCreateEvents ? noopEvent : onCreate.event,
         onDidChange: ignoreChangeEvents ? noopEvent : onChange.event,
@@ -4364,10 +4372,9 @@ function createVscodeShim() {
       let _accessibilityInformation = undefined;
       let _visible = false;
 
-      const emitUpdate = () => {
-        if (!_visible) return;
-        host.emit('event', {
-          type: 'statusBarItemUpdate',
+      const emitUpdate = (type = 'statusBarItemUpdate') => {
+        if (!_visible) { return; }
+        const entry = {
           id: itemId,
           text: _text,
           tooltip: typeof _tooltip === 'string' ? _tooltip : (_tooltip?.value ?? ''),
@@ -4377,7 +4384,9 @@ function createVscodeShim() {
           name: _name || itemId,
           alignment,
           priority,
-        });
+        };
+        host._visibleStatusBarItems.set(itemId, entry);
+        host.emit('event', { type, ...entry });
       };
 
       const item = {
@@ -4400,26 +4409,17 @@ function createVscodeShim() {
         set accessibilityInformation(v) { _accessibilityInformation = v; },
         show() {
           _visible = true;
-          host.emit('event', {
-            type: 'statusBarItemShow',
-            id: itemId,
-            text: _text,
-            tooltip: typeof _tooltip === 'string' ? _tooltip : (_tooltip?.value ?? ''),
-            command: typeof _command === 'string' ? _command : _command?.command ?? '',
-            color: _color,
-            backgroundColor: _backgroundColor,
-            name: _name || itemId,
-            alignment,
-            priority,
-          });
+          emitUpdate('statusBarItemShow');
         },
         hide() {
-          if (!_visible) return;
+          if (!_visible) { return; }
           _visible = false;
+          host._visibleStatusBarItems.delete(itemId);
           host.emit('event', { type: 'statusBarItemHide', id: itemId });
         },
         dispose() {
           _visible = false;
+          host._visibleStatusBarItems.delete(itemId);
           host.emit('event', { type: 'statusBarItemRemove', id: itemId });
         },
       };

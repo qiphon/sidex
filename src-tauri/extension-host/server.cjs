@@ -224,7 +224,7 @@ class ExtensionHostManager {
     };
     const heartbeat = setInterval(sendHeartbeat, 250);
     heartbeat.unref?.();
-    const entry = { child, listeners: new Set(), cleanup: () => { clearInterval(heartbeat); cleanup(); } };
+    const entry = { child, nextRequestId: 0, listeners: new Set(), cleanup: () => { clearInterval(heartbeat); cleanup(); } };
     this._sharedEntry = entry;
 
     child.once('disconnect', () => this._retireWorker(entry));
@@ -342,7 +342,7 @@ class ClientConnection {
     this._buffer = Buffer.alloc(0);
     this._disposed = false;
     this._messageListener = null;
-    this._pendingClientIds = new Set();
+    this._pendingClientIds = new Map();
   }
 
   start() {
@@ -455,26 +455,17 @@ class ClientConnection {
         return;
       }
 
-      if (msg && msg.type === 'sidex:host-event') {
-        const event = msg.event;
-        if (event && event.id !== undefined && this._pendingClientIds.has(event.id)) {
-          this._pendingClientIds.delete(event.id);
-          this._sendJson(event);
-        } else if (event && event.id === undefined) {
-          this._sendJson(event);
-        } else if (event && event.type) {
-          this._sendJson(event);
-        }
+      // Async providers also return replies through host-event. Typed events
+      // can have their own IDs (e.g. status bar items) unrelated to requests.
+      if (msg?.type === 'sidex:host-event' && msg.event?.type) {
+        this._sendJson(msg.event);
         return;
       }
-
-      if (msg && msg.type === 'sidex:host-reply') {
-        const reply = msg.reply;
-        if (reply && reply.id !== undefined && this._pendingClientIds.has(reply.id)) {
-          this._pendingClientIds.delete(reply.id);
-          this._sendJson(reply);
-        }
-        return;
+      const reply = msg?.type === 'sidex:host-event' ? msg.event : msg?.reply;
+      if (reply && this._pendingClientIds.has(reply.id)) {
+        const id = this._pendingClientIds.get(reply.id);
+        this._pendingClientIds.delete(reply.id);
+        this._sendJson({ ...reply, id });
       }
     };
 
@@ -491,6 +482,7 @@ class ClientConnection {
       this._buffer = this._buffer.slice(frame.totalLength);
 
       if (frame.opcode === 0x08) {
+        this._dispose();
         this._socket.write(encodeFrame(0x08, Buffer.alloc(0)));
         this._socket.end();
         return;
@@ -516,6 +508,16 @@ class ClientConnection {
 
     const { id, type, method, params } = msg;
     const handler = type || method;
+
+    // A restored window shares live panels and watches with existing windows.
+    // Each window receives native changes, but only the oldest connected one
+    // forwards them. Set iteration automatically hands off when it disconnects.
+    const listeners = this._worker.listeners;
+    if ((handler === 'resetPanels' && listeners.size > 1) ||
+        (handler === 'fileWatchEvent' && listeners.values().next().value !== this._messageListener)) {
+      if (id !== undefined) { this._sendJson({ id, result: true }); }
+      return;
+    }
 
     switch (handler) {
       case 'ping':
@@ -570,10 +572,14 @@ class ClientConnection {
   }
 
   _forwardToExtHost(id, msg) {
+    // Request numbers start at 1 in every window. Allocate them per worker
+    // and translate back only in the socket that initiated the call.
     if (id !== undefined) {
-      this._pendingClientIds.add(id);
+      const workerId = ++this._worker.nextRequestId;
+      this._pendingClientIds.set(workerId, id);
+      msg = { ...msg, id: workerId };
     }
-    hostManager.sendToHost(this._worker, { ...msg, _clientId: id });
+    hostManager.sendToHost(this._worker, msg);
   }
 
   _sendJson(obj) {

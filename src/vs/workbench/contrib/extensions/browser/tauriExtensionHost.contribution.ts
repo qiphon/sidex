@@ -175,6 +175,18 @@ interface HandshakeMessage {
 
 type ProviderCapabilities = Record<string, Array<unknown[] | { selector: unknown; documentWide?: boolean }>>;
 
+interface WindowRegistrations {
+	statusBarItems?: { id: string; text: string; alignment: number; priority: number }[];
+	fileWatches?: { watcherId: number; paths: string[]; pattern: string; recursive: boolean }[];
+	languageConfigurations?: { language: string; configuration: unknown }[];
+	decorationTypes?: { key: string; options: unknown }[];
+}
+
+interface ExtensionFileWatch {
+	nativeId?: number;
+	pendingSocket?: WebSocket;
+}
+
 class TauriExtensionHostContribution extends Disposable implements IWorkbenchContribution {
 
 	static readonly ID = 'workbench.contrib.tauriExtensionHost';
@@ -1015,12 +1027,14 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _restartDesktopHost(): Promise<void> {
 		if (!this._desktopRestart) {
 			this._desktopRestart = (async () => {
-				const ready = this._restartWorkerReady = new DeferredPromise<boolean>();
 				const status = await restartExtensionPlatform();
 				if (!this._acceptRestartedHost(status)) {
 					throw new Error('SideX could not start the JavaScript extension host.');
 				}
-				if (!await raceTimeout(ready.p, 40000)) {
+				// A slow bootstrap may finish while native restart is still queued.
+				// Only wait on the replacement, which may already be ready via the native event.
+				const ready = this._restartWorkerReady = new DeferredPromise<boolean>();
+				if (!this._workerReady && !await raceTimeout(ready.p, 40000)) {
 					throw new Error('The restarted JavaScript extension host did not respond. See the SideX logs for details.');
 				}
 				this.logService.info('[ExtHost] JavaScript extension host restarted');
@@ -1110,6 +1124,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					this.logService.warn(this._connected
 						? '[ExtHost] handshake still pending after 10000ms'
 						: '[ExtHost] WebSocket connection still pending after 10000ms');
+					ws.close(4002, 'handshake timeout');
 				}
 			}, 10000);
 
@@ -1305,7 +1320,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		if (msg.type === 'statusBarItemShow' || msg.type === 'statusBarItemUpdate') {
 			this.logService.info(`[ExtHost] RECV ${msg.type}: id=${msg.id} text="${msg.text}"`);
 		}
-		if (msg.id !== undefined && this._pendingCallbacks.has(msg.id)) {
+		if (!msg.type && msg.id !== undefined && this._pendingCallbacks.has(msg.id)) {
 			const cb = this._pendingCallbacks.get(msg.id)!;
 			this._pendingCallbacks.delete(msg.id);
 			clearTimeout(cb.timeoutHandle);
@@ -1973,6 +1988,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 							void waitForWorker(attempt + 1).catch(error => this.logService.warn('[ExtHost] Worker readiness retry failed', error));
 						}
 					}, 1000);
+				} else {
+					// Let the existing bounded reconnect policy retry this window.
+					// Other windows may already be using the shared process.
+					this.logService.warn('[ExtHost] Worker readiness timed out, reconnecting this window');
+					socket?.close(4002, 'worker readiness timeout');
 				}
 				return;
 			}
@@ -1996,7 +2016,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		const trace = startupSpan('extension-client');
 		const socket = this._ws;
 		const started = Date.now();
-		return this._request<{
+		return this._request<WindowRegistrations & {
 			commands: string[];
 			webviewViewProviders: string[];
 			customEditorProviders: string[];
@@ -2015,7 +2035,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					this._onCommandRegistered(cmd);
 				}
 				for (const viewId of state.webviewViewProviders) {
-					this._onRegisterWebviewViewProvider(viewId);
+					try {
+						this._onRegisterWebviewViewProvider(viewId);
+					} catch (error) {
+						this.logService.warn(`[ExtHost] Could not register webview ${viewId}`, error);
+					}
 				}
 				// A shared worker can register or dispose providers while this window is disconnected.
 				// Restore its document schemes before _syncOpenDocuments filters existing models.
@@ -2038,6 +2062,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				if (state.providerCapabilities) {
 					this._acceptProviderSnapshot(state.providerCapabilities);
 				}
+				this._restoreWindowRegistrations(state);
 				const kiloCmds = state.commands.filter(c => c.startsWith('kilo-code'));
 				this._workerReady = true;
 				this._workerReadySince = Date.now();
@@ -2060,6 +2085,48 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				return false;
 			}
 		);
+	}
+
+	private _restoreWindowRegistrations(state: WindowRegistrations): void {
+		// An older worker may omit a field. Only an explicit snapshot can
+		// tell us which registrations disappeared while disconnected.
+		if (state.statusBarItems) {
+			const ids = new Set(state.statusBarItems.map(item => item.id));
+			for (const id of this._statusBarItems.keys()) {
+				if (!ids.has(id)) { this._onStatusBarItemHide(id); }
+			}
+			for (const item of state.statusBarItems) { this._onStatusBarItemShow(item); }
+		}
+		if (state.fileWatches) {
+			const ids = new Set(state.fileWatches.map(watch => watch.watcherId));
+			for (const id of this._activeWatches.keys()) {
+				if (!ids.has(id)) { void this._onStopFileWatch(id); }
+			}
+			for (const { watcherId, paths, pattern, recursive } of state.fileWatches) {
+				// A live startFileWatch can precede this reply. A pending start from
+				// an older socket, however, will discard its result when it arrives.
+				const watch = this._activeWatches.get(watcherId);
+				if (!watch || (watch.pendingSocket && watch.pendingSocket !== this._ws)) {
+					void this._onStartFileWatch(watcherId, paths, pattern, recursive);
+				}
+			}
+		}
+		if (state.languageConfigurations) {
+			const languages = new Set(state.languageConfigurations.map(entry => entry.language));
+			for (const language of this._langConfigDisposables.keys()) {
+				if (!languages.has(language)) { this._onLanguageConfigurationChanged(language, null); }
+			}
+			for (const { language, configuration } of state.languageConfigurations) {
+				this._onLanguageConfigurationChanged(language, configuration);
+			}
+		}
+		if (state.decorationTypes) {
+			const keys = new Set(state.decorationTypes.map(entry => entry.key));
+			for (const key of this._decorationTypes.keys()) {
+				if (!keys.has(key)) { this._onRemoveDecorationType(key); }
+			}
+			for (const { key, options } of state.decorationTypes) { this._onRegisterDecorationType(key, options); }
+		}
 	}
 
 	private _acceptProviderSnapshot(caps: ProviderCapabilities): void {
@@ -3579,7 +3646,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 
-	private _activeWatches = new Map<number, { nativeId?: number }>();
+	private _activeWatches = new Map<number, ExtensionFileWatch>();
 	private _tauriWatchUnlisten: (() => void) | undefined;
 
 	private async _onStartFileWatch(watcherId: number, paths: string[], pattern: string, recursive: boolean): Promise<void> {
@@ -3588,7 +3655,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		if (this._activeWatches.has(watcherId)) {
 			void this._onStopFileWatch(watcherId);
 		}
-		const watch: { nativeId?: number } = {};
+		const watch: ExtensionFileWatch = { pendingSocket: socket };
 		this._activeWatches.set(watcherId, watch);
 		const isCurrent = () => this._ws === socket && this._activeWatches.get(watcherId) === watch;
 		try {
@@ -3620,6 +3687,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				return;
 			}
 			watch.nativeId = tauriWatchId;
+			watch.pendingSocket = undefined;
 			this.logService.info(`[ExtHost] File watch ${watcherId} started (tauri=${tauriWatchId}) for ${pattern}`);
 
 			if (!this._tauriWatchUnlisten && !this._tauriWatchListenerPromise) {

@@ -1943,8 +1943,7 @@ fn extract_json_string_array(json: &str, key: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 struct LoadedWasmExtension {
-    #[allow(dead_code)]
-    id: String,
+    bundled_path: Option<std::path::PathBuf>,
     store: Store<WasmHostState>,
     bindings: SidexExtension,
 }
@@ -2033,6 +2032,22 @@ impl WasmExtensionRuntime {
             .ok_or("manifest has no wasm_binary")?;
         let wasm_path = Path::new(&manifest.path).join(wasm_file);
 
+        // The runtime is shared across restored windows. Bundled binaries are
+        // immutable for the life of this process. Keep the activated instance
+        // and its language server instead of compiling it again on every attach.
+        if manifest.builtin {
+            let existing = {
+                let guard = self.inner.lock().map_err(|e| e.to_string())?;
+                guard.extensions.get(&manifest.id).cloned()
+            };
+            if existing.is_some_and(|slot| {
+                slot.lock().bundled_path.as_deref() == Some(wasm_path.as_path())
+            }) {
+                startup.ready();
+                return Ok(());
+            }
+        }
+
         log::info!(
             "loading WASM extension: {} from {}",
             manifest.id,
@@ -2092,7 +2107,7 @@ impl WasmExtensionRuntime {
         guard.extensions.insert(
             manifest.id.clone(),
             Arc::new(ProviderSlot::new(languages, LoadedWasmExtension {
-                id: manifest.id.clone(),
+                bundled_path: manifest.builtin.then_some(wasm_path),
                 store,
                 bindings,
             })),
