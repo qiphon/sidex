@@ -1,4 +1,6 @@
 pub mod baidu;
+pub mod full;
+mod login;
 pub mod runtime;
 pub mod scheduler;
 pub mod snapshot;

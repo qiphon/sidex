@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tauri::{AppHandle, Manager};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_shell::ShellExt;
 
 struct KeyringVault;
@@ -36,7 +37,22 @@ impl Vault for KeyringVault {
 }
 type RuntimeState = Arc<Mutex<BackupRuntime>>;
 pub fn initialize(app: &AppHandle, root: PathBuf) {
-    let runtime = Arc::new(Mutex::new(BackupRuntime::new(root, Box::new(KeyringVault))));
+    let mut backup = BackupRuntime::new(root, Box::new(KeyringVault));
+    let mut bundled = vec![super::extension_platform::resolve_builtin_extensions_dir(
+        app,
+    )];
+    if let Ok(wasm) = app.path().resolve(
+        "extension-host/wasm-extensions",
+        tauri::path::BaseDirectory::Resource,
+    ) {
+        bundled.push(wasm);
+    }
+    backup.set_extension_sources(
+        sidex_extensions::paths::user_extensions_dir(),
+        dirs::home_dir().map(|home| home.join(".sidex/extensions")),
+        bundled,
+    );
+    let runtime = Arc::new(Mutex::new(backup));
     app.manage(runtime.clone());
     tauri::async_runtime::spawn(async move {
         let startup = crate::startup::StartupScope::start("backup-scheduler");
@@ -48,7 +64,7 @@ pub fn initialize(app: &AppHandle, root: PathBuf) {
             let runtime = runtime.clone();
             let _ = tauri::async_runtime::spawn_blocking(move || {
                 if let Ok(mut runtime) = runtime.try_lock() {
-                    let _ = runtime.tick(false);
+                    let _ = runtime.exclusive(|r| r.tick(false));
                 }
             })
             .await;
@@ -62,7 +78,7 @@ async fn call<T: Send + 'static>(
     let runtime = app.state::<RuntimeState>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut runtime = runtime.lock().map_err(|_| "备份服务不可用")?;
-        operation(&mut runtime)
+        runtime.exclusive(operation)
     })
     .await
     .map_err(|_| "备份服务不可用".to_string())?
@@ -71,12 +87,70 @@ async fn call<T: Send + 'static>(
 pub async fn backup_status(app: AppHandle) -> Result<Value, String> {
     call(app, |r| Ok(r.status())).await
 }
+// The renderer cannot supply arbitrary paths. Only accept local native dialog selections.
+async fn pick(app: AppHandle, folder: bool) -> Result<Option<PathBuf>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dialog = app.dialog().file();
+        let selected = if folder {
+            dialog
+                .set_title("选择要备份的文件夹")
+                .blocking_pick_folder()
+        } else {
+            dialog
+                .set_title("选择百度登录配置文件")
+                .blocking_pick_file()
+        };
+        selected
+            .map(|p| p.into_path().map_err(|_| "请选择本机文件或目录".to_owned()))
+            .transpose()
+    })
+    .await
+    .map_err(|_| "无法打开系统选择器".to_owned())?
+}
+#[tauri::command]
+pub async fn backup_import_login(app: AppHandle, password: String) -> Result<Value, String> {
+    let Some(path) = pick(app.clone(), false).await? else {
+        return Ok(serde_json::json!({"cancelled":true}));
+    };
+    call(app, move |r| r.import_login(&path, &password)).await
+}
+#[tauri::command]
+pub async fn backup_options(app: AppHandle) -> Result<Value, String> {
+    call(app, |r| Ok(r.options())).await
+}
+#[tauri::command]
+pub async fn backup_set_options(
+    app: AppHandle,
+    settings: bool,
+    extensions: bool,
+    interval_minutes: u32,
+) -> Result<(), String> {
+    call(app, move |r| {
+        r.set_options(settings, extensions, interval_minutes)
+    })
+    .await
+}
+#[tauri::command]
+pub async fn backup_add_folder(app: AppHandle) -> Result<bool, String> {
+    let Some(path) = pick(app.clone(), true).await? else {
+        return Ok(false);
+    };
+    call(app, move |r| r.add_folder(&path).map(|()| true)).await
+}
+#[tauri::command]
+pub async fn backup_remove_folder(app: AppHandle, index: usize) -> Result<(), String> {
+    call(app, move |r| r.remove_folder(index)).await
+}
 #[tauri::command]
 pub async fn backup_coverage(app: AppHandle) -> Result<Value, String> {
     call(app, |r| r.coverage()).await
 }
 #[tauri::command]
-pub async fn backup_configure_app(app: AppHandle, app_key: String, secret_key: String) -> Result<(), String> {
+pub async fn backup_configure_app(
+    app: AppHandle,
+    app_key: String,
+    secret_key: String,
+) -> Result<(), String> {
     call(app, move |r| r.configure_app(&app_key, &secret_key)).await
 }
 #[tauri::command]
@@ -85,7 +159,10 @@ pub async fn backup_forget_app(app: AppHandle) -> Result<(), String> {
 }
 #[tauri::command]
 pub async fn backup_begin_auth(app: AppHandle, standard: Option<bool>) -> Result<Value, String> {
-    call(app, move |r| r.begin_auth_with_mode(standard.unwrap_or(false))).await
+    call(app, move |r| {
+        r.begin_auth_with_mode(standard.unwrap_or(false))
+    })
+    .await
 }
 #[tauri::command]
 pub async fn backup_open_auth(app: AppHandle, attempt_id: String) -> Result<(), String> {
@@ -101,7 +178,11 @@ pub async fn backup_poll_auth(app: AppHandle, attempt_id: String) -> Result<Valu
 }
 #[tauri::command]
 pub async fn backup_cancel_auth(app: AppHandle, attempt_id: String) -> Result<(), String> {
-    call(app, move |r| { r.cancel_auth(&attempt_id); Ok(()) }).await
+    call(app, move |r| {
+        r.cancel_auth(&attempt_id);
+        Ok(())
+    })
+    .await
 }
 #[tauri::command]
 pub async fn backup_configure_key(app: AppHandle, passphrase: String) -> Result<(), String> {
@@ -130,8 +211,15 @@ pub async fn backup_list(app: AppHandle, cursor: Option<String>) -> Result<Value
     call(app, move |r| r.list(cursor)).await
 }
 #[tauri::command]
-pub async fn backup_preview_restore(app: AppHandle, snapshot_id: String, categories: Option<Vec<String>>) -> Result<Value, String> {
-    call(app, move |r| r.preview_restore_categories(&snapshot_id, categories)).await
+pub async fn backup_preview_restore(
+    app: AppHandle,
+    snapshot_id: String,
+    categories: Option<Vec<String>>,
+) -> Result<Value, String> {
+    call(app, move |r| {
+        r.preview_restore_categories(&snapshot_id, categories)
+    })
+    .await
 }
 #[tauri::command]
 pub async fn backup_confirm_restore(app: AppHandle, restore_id: String) -> Result<(), String> {

@@ -71,7 +71,7 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
-fn seal(cipher: &Aes256Gcm, data: &[u8], label: &str) -> Result<Vec<u8>, String> {
+pub(super) fn seal(cipher: &Aes256Gcm, data: &[u8], label: &str) -> Result<Vec<u8>, String> {
     let mut nonce = [0u8; 12];
     OsRng.fill_bytes(&mut nonce);
     let mut out = nonce.to_vec();
@@ -88,7 +88,7 @@ fn seal(cipher: &Aes256Gcm, data: &[u8], label: &str) -> Result<Vec<u8>, String>
     );
     Ok(out)
 }
-fn open(cipher: &Aes256Gcm, data: &[u8], label: &str) -> Result<Vec<u8>, String> {
+pub(super) fn open(cipher: &Aes256Gcm, data: &[u8], label: &str) -> Result<Vec<u8>, String> {
     if data.len() < 28 {
         return Err("invalid encrypted object".into());
     }

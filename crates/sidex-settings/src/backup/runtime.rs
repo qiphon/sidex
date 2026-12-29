@@ -1,18 +1,24 @@
 //! Desktop orchestration. Credentials are delegated to an OS-backed vault.
+use super::loopback::{Attempt, REDIRECT};
 use super::{
     baidu::{plan_upload, validate_grant, BaiduClient, ReqwestTransport},
     scheduler::{BackupScheduler, Decision, Trigger},
     snapshot::snapshot_digest,
-    v2_archive::{pack_config_backup, prepare_config_archive, restore_archive, confirm_archive, CONFIG_CATEGORIES},
+    v2_archive::{
+        confirm_archive, pack_config_backup, prepare_config_archive, restore_archive,
+        CONFIG_CATEGORIES,
+    },
+};
+use super::{
+    full::{self, Options, Snapshot, Sources},
+    login::{self, AppCredentials},
 };
 use serde_json::{json, Value};
-use super::loopback::{Attempt, REDIRECT};
 use std::{
     collections::BTreeMap,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
-use serde::{Deserialize, Serialize};
 
 pub trait Vault: Send {
     fn get(&self, key: &str) -> Result<Option<String>, String>;
@@ -23,7 +29,9 @@ fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as u64
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 pub(super) fn random_id() -> String {
     format!("{:032x}", rand::random::<u128>())
@@ -42,8 +50,11 @@ fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .create_new(true)
         .open(&tmp)
         .map_err(|_| "cannot create backup metadata")?;
-    use std::io::Write;
-    if file.write_all(bytes).and_then(|_| file.sync_all()).is_err() {
+    if file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .is_err()
+    {
         let _ = std::fs::remove_file(&tmp);
         return Err("cannot write backup metadata".into());
     }
@@ -67,20 +78,35 @@ pub(crate) fn read_json(path: &Path) -> Result<Value, String> {
         return Err("settings too large".into());
     }
     let text = std::str::from_utf8(&bytes).map_err(|_| "invalid settings encoding")?;
+    let text = text.trim_start_matches('\u{feff}');
+    if crate::strip_comments(text).trim().is_empty() {
+        return Ok(if path.ends_with("keybindings.json") {
+            json!([])
+        } else {
+            json!({})
+        });
+    }
     crate::parse_jsonc(text).map_err(|_| "invalid settings JSON".into())
 }
-#[derive(Serialize, Deserialize, PartialEq)]
-struct AppCredentials {
-    app_key: String,
-    secret_key: String,
+struct RestorePending {
+    id: String,
+    archive: PathBuf,
+    account: String,
+    full: Option<full::Preview>,
 }
-struct RestorePending { id: String, archive: PathBuf, account: String }
 impl Drop for RestorePending {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.archive); }
+    fn drop(&mut self) {
+        if !self.archive.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.archive);
+        }
+    }
 }
 pub struct BackupRuntime {
     root: PathBuf,
     vault: Box<dyn Vault>,
+    options: Option<Options>,
+    sources: Sources,
+    persisted: Value,
     scheduler: BackupScheduler,
     account: Option<String>,
     attempt: Option<Attempt>,
@@ -90,45 +116,181 @@ pub struct BackupRuntime {
 impl BackupRuntime {
     pub fn new(root: PathBuf, vault: Box<dyn Vault>) -> Self {
         let state = read_json(&root.join("backup/state.json")).unwrap_or(json!({}));
+        let sources = Sources::new(root.clone(), root.join("extensions"), vec![]);
+        let mut runtime = Self {
+            root,
+            vault,
+            sources,
+            options: None,
+            persisted: Value::Null,
+            scheduler: BackupScheduler::new(),
+            account: None,
+            attempt: None,
+            error: None,
+            restore: None,
+        };
+        runtime.apply_state(state);
+        runtime
+    }
+    fn apply_state(&mut self, state: Value) {
         let account = state["account"].as_str().map(str::to_owned);
         let scheduler = if state["schemaVersion"] == 2 {
             BackupScheduler::from_state(state["scheduler"].clone()).unwrap_or_default()
         } else {
             BackupScheduler::new()
         };
-        Self {
-            root,
-            vault,
-            scheduler,
-            account,
-            attempt: None,
-            error: None,
-            restore: None,
+        // A pre-existing account must opt in before its first file backup.
+        let options = if state.get("fileOptions").is_some() {
+            serde_json::from_value::<Options>(state["fileOptions"].clone())
+                .ok()
+                .filter(|o| o.validate().is_ok())
+        } else if state.get("schemaVersion").is_some() || state.get("account").is_some() {
+            None
+        } else {
+            Some(Options::default())
+        };
+        self.sources.excluded =
+            serde_json::from_value(state["excludedLogins"].clone()).unwrap_or_default();
+        self.sources.folders = options
+            .as_ref()
+            .map(|o| o.folders.clone())
+            .unwrap_or_default();
+        self.options = options;
+        self.scheduler = scheduler;
+        self.account = account;
+        self.persisted = state;
+        self.attempt = None;
+        self.restore = None;
+        self.error = None;
+    }
+    /// Desktop windows can run in separate processes. Hold the same OS lock from
+    /// reading the current scope and schedule until the last metadata write.
+    pub fn exclusive<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let path = super::v2::checked(&self.root, "backup/runtime.lock")?;
+        std::fs::create_dir_all(self.root.join("backup")).map_err(|_| "无法创建备份目录")?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|_| "无法打开备份锁")?;
+        lock.try_lock()
+            .map_err(|_| "另一个窗口正在处理备份，请稍后重试")?;
+        let state = read_json(&super::v2::checked(&self.root, "backup/state.json")?)?;
+        if state != self.persisted {
+            self.apply_state(state);
         }
+        operation(self)
+    }
+    pub fn set_extension_sources(
+        &mut self,
+        installed: PathBuf,
+        legacy: Option<PathBuf>,
+        bundled: Vec<PathBuf>,
+    ) {
+        self.sources.extensions = installed;
+        self.sources.bundled = bundled;
+        self.sources.legacy = legacy;
+    }
+    pub fn options(&self) -> Value {
+        let mut opts = json!(self.options.clone().unwrap_or_default());
+        opts["legacy"] = json!(self.options.is_none());
+        opts
+    }
+    fn update_options(&mut self, opts: Options) -> Result<(), String> {
+        opts.validate()?;
+        let old = self.options.replace(opts);
+        self.scheduler.reset_scan();
+        if let Err(e) = self.save() {
+            self.options = old;
+            return Err(e);
+        }
+        self.sources
+            .folders
+            .clone_from(&self.options.as_ref().unwrap().folders);
+        self.restore = None;
+        Ok(())
+    }
+    pub fn set_options(
+        &mut self,
+        settings: bool,
+        extensions: bool,
+        interval_minutes: u32,
+    ) -> Result<(), String> {
+        self.update_options(Options {
+            settings,
+            extensions,
+            interval_minutes,
+            folders: self.sources.folders.clone(),
+        })
+    }
+    pub fn add_folder(&mut self, path: &Path) -> Result<(), String> {
+        let dir = path.canonicalize().map_err(|_| "无法访问所选文件夹")?;
+        self.sources.check_folder(&dir)?;
+        let mut opts = self.options.clone().unwrap_or_default();
+        if opts
+            .folders
+            .iter()
+            .any(|p| dir.starts_with(p) || p.starts_with(&dir))
+        {
+            return Err("文件夹与现有备份范围重叠".into());
+        }
+        opts.folders.push(dir);
+        self.update_options(opts)
+    }
+    pub fn remove_folder(&mut self, index: usize) -> Result<(), String> {
+        let mut opts = self.options.clone().unwrap_or_default();
+        if index >= opts.folders.len() {
+            return Err("未找到该文件夹".into());
+        }
+        opts.folders.remove(index);
+        self.update_options(opts)
     }
     fn settings_path(&self) -> PathBuf {
         self.root.join("UserData/User/settings.json")
     }
     fn capture_state(&self) -> Result<Value, String> {
         let old = read_json(&self.root.join("backup/state.json"))?;
-        let mut state = json!({"schemaVersion":2,"categories":["settings","keybindings","snippets"]});
+        let mut state =
+            json!({"schemaVersion":2,"categories":["settings","keybindings","snippets"]});
         if old["schemaVersion"] == 2 {
             for key in ["categories", "extensionStorageAllowlist"] {
-                if let Some(value) = old.get(key) { state[key] = value.clone(); }
+                if let Some(value) = old.get(key) {
+                    state[key] = value.clone();
+                }
             }
         }
         Ok(state)
     }
-    fn save(&self) -> Result<(), String> {
+    fn save(&mut self) -> Result<(), String> {
         let mut state = self.capture_state()?;
+        if let Some(opts) = &self.options {
+            state["fileOptions"] = json!(opts);
+        }
+        state["excludedLogins"] = json!(self.sources.excluded);
         state["account"] = json!(self.account);
         state["enabled"] = json!(self.scheduler.enabled());
         state["scheduler"] = self.scheduler.snapshot_state()?;
-        atomic_json(&self.root.join("backup/state.json"), &state)
+        atomic_json(&self.root.join("backup/state.json"), &state)?;
+        self.persisted = state;
+        Ok(())
     }
-    fn app_name() -> Result<String, String> {
-        Self::registered_app_name(std::env::var("SIDEX_BAIDU_APP_NAME").ok()
-            .or_else(|| option_env!("SIDEX_BAIDU_APP_NAME").map(str::to_owned)))
+    fn app_name(&self) -> Result<String, String> {
+        if let Some(name) = self.credentials()?.app_name {
+            return Self::registered_app_name(Some(name));
+        }
+        Self::default_name()
+    }
+    fn default_name() -> Result<String, String> {
+        Self::registered_app_name(
+            std::env::var("SIDEX_BAIDU_APP_NAME")
+                .ok()
+                .or_else(|| option_env!("SIDEX_BAIDU_APP_NAME").map(str::to_owned)),
+        )
     }
     fn registered_app_name(configured: Option<String>) -> Result<String, String> {
         let name = configured.unwrap_or_else(|| "sidex".to_owned());
@@ -141,14 +303,70 @@ impl BackupRuntime {
     }
 
     pub fn configure_app(&mut self, app_key: &str, secret_key: &str) -> Result<(), String> {
-        let valid = |s: &str| !s.is_empty() && s.len() <= 512 && s.bytes().all(|b| b.is_ascii_graphic());
-        let (app_key, secret_key) = (app_key.trim(), secret_key.trim());
-        if !valid(app_key) || !valid(secret_key) { return Err("请输入有效的 AppKey 和 SecretKey".into()); }
-        let creds = AppCredentials { app_key: app_key.into(), secret_key: secret_key.into() };
-        let raw = serde_json::to_string(&creds).map_err(|_| "无法保存百度应用凭据")?;
-        if self.vault.get("oauth-app")?.as_deref() == Some(&raw) { return Ok(()); }
+        let creds = AppCredentials {
+            app_key: app_key.into(),
+            secret_key: secret_key.into(),
+            app_name: None,
+        }
+        .validate()?;
+        self.store_app(&creds)
+    }
+    fn store_app(&mut self, creds: &AppCredentials) -> Result<(), String> {
+        let raw = serde_json::to_string(creds).map_err(|_| "无法保存百度应用凭据")?;
+        if self.vault.get("oauth-app")?.as_deref() == Some(&raw) {
+            return Ok(());
+        }
         self.disconnect()?;
         self.vault.set("oauth-app", &raw)
+    }
+
+    pub fn import_login(&mut self, path: &Path, password: &str) -> Result<Value, String> {
+        self.import_login_with(path, password, Self::verify_account)
+    }
+    fn import_login_with(
+        &mut self,
+        path: &Path,
+        password: &str,
+        verify: impl FnOnce(&str, &str) -> Result<String, String>,
+    ) -> Result<Value, String> {
+        let path = path.canonicalize().map_err(|_| "无法读取所选文件")?;
+        let profile = login::read(&path, password)?;
+        let name = match &profile.app.app_name {
+            Some(name) => name.clone(),
+            None => Self::default_name()?,
+        };
+        let mut verified = None;
+        if let Some(tokens) = profile.tokens {
+            let mut access = tokens.access_token;
+            let mut refresh = tokens.refresh_token.filter(|s| !s.is_empty());
+            let mut expiry = profile.expires_at_ms.unwrap_or_else(|| now() + 3_600_000);
+            if expiry <= now().saturating_add(300_000) {
+                if let Some(token) = &refresh {
+                    let response = Self::renew(&profile.app, token)?;
+                    let grant = Self::local_token(&response)?;
+                    access = grant.access_token;
+                    expiry = grant.expires_at_ms;
+                    if let Some(new) = response["refresh_token"].as_str() {
+                        refresh = Some(new.into());
+                    }
+                }
+            }
+            if expiry > now() {
+                let account = verify(&access, &name)?;
+                verified = Some((account, access, refresh, expiry));
+            }
+        }
+        let hash = full::path_id(&path);
+        if !self.sources.excluded.contains(&hash) {
+            self.sources.excluded.push(hash);
+        }
+        self.store_app(&profile.app)?;
+        self.attempt = None;
+        if let Some((account, access, refresh, expiry)) = verified {
+            return self.store_grant(account, &access, refresh.as_deref(), expiry);
+        }
+        self.save()?;
+        Ok(json!({"linked":self.grant().is_ok()}))
     }
 
     pub fn forget_app(&mut self) -> Result<(), String> {
@@ -159,25 +377,55 @@ impl BackupRuntime {
         let account = self.account.as_deref().ok_or("请先登录百度网盘")?;
         let raw = self.vault.get("grant")?.ok_or("请先登录百度网盘")?;
         let grant: Value = serde_json::from_str(&raw).map_err(|_| "请重新登录百度网盘")?;
-        if grant["account"].as_str()!=Some(account) || !grant["accessToken"].as_str().is_some_and(|s| !s.is_empty()) || grant["mode"] != "loopback" || grant["expiresAtMs"].as_u64().is_none() {
+        if grant["account"].as_str() != Some(account)
+            || grant["accessToken"].as_str().is_none_or(str::is_empty)
+            || grant["mode"] != "loopback"
+            || grant["expiresAtMs"].as_u64().is_none()
+        {
             return Err("请重新登录百度网盘".into());
+        }
+        if grant["expiresAtMs"].as_u64().unwrap_or(0) <= now()
+            && grant["refreshToken"].as_str().is_none_or(str::is_empty)
+        {
+            return Err("授权已过期，请重新登录百度网盘".into());
         }
         Ok(grant)
     }
     fn key(&self) -> Result<String, String> {
-        self.vault.get("key")?.filter(|s| (8..=1024).contains(&s.len())).ok_or("请先设置备份密码".into())
+        self.vault
+            .get("key")?
+            .filter(|s| (8..=1024).contains(&s.len()))
+            .ok_or("请先设置备份密码".into())
+    }
+    fn renew(creds: &AppCredentials, refresh: &str) -> Result<Value, String> {
+        ReqwestTransport::new()?
+            .0
+            .post("https://openapi.baidu.com/oauth/2.0/token")
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh),
+                ("client_id", &creds.app_key),
+                ("client_secret", &creds.secret_key),
+            ])
+            .send()
+            .map_err(|_| "百度令牌刷新网络错误")?
+            .error_for_status()
+            .map_err(|_| "无法续期，请重新登录百度网盘")?
+            .json::<Value>()
+            .map_err(|_| "百度响应无效".to_owned())
     }
     fn refresh_access_token(&self, grant: &Value) -> Result<String, String> {
         let creds = self.credentials()?;
-        let refresh = grant["refreshToken"].as_str().filter(|s| !s.is_empty()).ok_or("授权已过期，请重新登录百度网盘")?;
-        let response = ReqwestTransport::new()?.0.post("https://openapi.baidu.com/oauth/2.0/token")
-            .form(&[("grant_type", "refresh_token"), ("refresh_token", refresh),
-                ("client_id", &creds.app_key), ("client_secret", &creds.secret_key)])
-            .send().map_err(|_| "百度令牌刷新网络错误")?.error_for_status()
-            .map_err(|_| "无法续期，请重新登录百度网盘")?.json::<Value>().map_err(|_| "百度响应无效")?;
+        let refresh = grant["refreshToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("授权已过期，请重新登录百度网盘")?;
+        let response = Self::renew(&creds, refresh)?;
         let auth = Self::local_token(&response)?;
-        let account = Self::verify_account(&auth.access_token)?;
-        if Some(account.as_str()) != grant["account"].as_str() { return Err("百度账号不匹配，请重新登录".into()); }
+        let account = Self::verify_account(&auth.access_token, &self.app_name()?)?;
+        if Some(account.as_str()) != grant["account"].as_str() {
+            return Err("百度账号不匹配，请重新登录".into());
+        }
         self.vault.set("grant", &json!({"account":account, "accessToken":auth.access_token,
             "mode":"loopback","expiresAtMs":auth.expires_at_ms,"refreshToken":response["refresh_token"].as_str().unwrap_or(refresh)}).to_string())?;
         Ok(auth.access_token)
@@ -185,36 +433,71 @@ impl BackupRuntime {
 
     fn client(&self) -> Result<BaiduClient<'_, ReqwestTransport>, String> {
         let grant = self.grant()?;
-        let token = if grant["expiresAtMs"].as_u64().unwrap_or(0) <= now().saturating_add(300_000) {
+        let token = if grant["refreshToken"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+            && grant["expiresAtMs"].as_u64().unwrap_or(0) <= now().saturating_add(300_000)
+        {
             self.refresh_access_token(&grant)?
         } else {
-            grant["accessToken"].as_str().ok_or("missing access token")?.to_owned()
+            grant["accessToken"]
+                .as_str()
+                .ok_or("missing access token")?
+                .to_owned()
         };
         Ok(BaiduClient::new(ReqwestTransport::new()?, token)
             .with_refresh(|| self.refresh_access_token(&self.grant()?)))
     }
 
-    fn cloud_dir() -> Result<String, String> {
-        Ok(format!("/apps/{}/SideX-backups/v2/config", Self::app_name()?))
+    fn cloud_dir(&self) -> Result<String, String> {
+        Ok(format!(
+            "/apps/{}/SideX-backups/v2/config",
+            self.app_name()?
+        ))
     }
-    fn ensure_cloud_dir(client: &mut BaiduClient<ReqwestTransport>) -> Result<String, String> {
-        let app = Self::app_name()?;
-        let dir = Self::cloud_dir()?;
-        for p in [format!("/apps/{app}/SideX-backups"), format!("/apps/{app}/SideX-backups/v2"), dir.clone()] { client.ensure_directory(&p)?; }
+    fn ensure_cloud_dir(
+        &self,
+        client: &mut BaiduClient<ReqwestTransport>,
+    ) -> Result<String, String> {
+        let app = self.app_name()?;
+        let dir = self.cloud_dir()?;
+        for p in [
+            format!("/apps/{app}/SideX-backups"),
+            format!("/apps/{app}/SideX-backups/v2"),
+            dir.clone(),
+        ] {
+            client.ensure_directory(&p)?;
+        }
         Ok(dir)
     }
     pub fn status(&self) -> Value {
         let linked = self.grant().is_ok();
-        let configured = Self::app_name().is_ok() && self.credentials().is_ok();
-        let label = if linked { self.account.as_ref().map(|s| format!("百度网盘 · {}", s.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>())) } else { None };
-        json!({"linked":linked,"accountLabel":label,"enabled":linked && self.scheduler.enabled(),"state":if linked {"idle"}else{"login_required"},"cloudAvailable":configured,"authConfigured":configured,"keyConfigured":self.key().is_ok(),"schemaVersion":2,"lastSuccessMs":if linked {self.scheduler.last_success_ms()}else{None},"errorCode":self.error})
+        let app_name = self.app_name().ok();
+        let configured = app_name.is_some();
+        let label = if linked {
+            self.account.as_ref().map(|s| {
+                format!(
+                    "百度网盘 · {}",
+                    s.chars()
+                        .rev()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<String>()
+                )
+            })
+        } else {
+            None
+        };
+        json!({"linked":linked,"appName":app_name,"accountLabel":label,"enabled":linked && self.scheduler.enabled(),"state":if linked {"idle"}else{"login_required"},"cloudAvailable":configured,"authConfigured":configured,"keyConfigured":self.key().is_ok(),"schemaVersion":2,"lastSuccessMs":if linked {self.scheduler.last_success_ms()}else{None},"errorCode":self.error})
     }
     pub fn begin_auth(&mut self) -> Result<Value, String> {
         self.begin_auth_with_mode(false)
     }
 
     pub fn begin_auth_with_mode(&mut self, standard: bool) -> Result<Value, String> {
-        Self::app_name()?;
+        self.app_name()?;
         let creds = self.credentials()?;
         self.attempt = None;
         let attempt = Attempt::start(&creds.app_key, standard)?;
@@ -223,35 +506,59 @@ impl BackupRuntime {
         Ok(json!({"attemptId":id}))
     }
     pub fn auth_url(&self, id: &str) -> Result<String, String> {
-        self.attempt.as_ref().filter(|a| a.id == id && std::time::Instant::now() < a.deadline)
-            .map(|a| a.url.to_string()).ok_or("授权会话已过期".into())
+        self.attempt
+            .as_ref()
+            .filter(|a| a.id == id && std::time::Instant::now() < a.deadline)
+            .map(|a| a.url.to_string())
+            .ok_or("授权会话已过期".into())
     }
     pub fn cancel_auth(&mut self, id: &str) {
-        if self.attempt.as_ref().is_some_and(|a| a.id == id) { self.attempt = None; }
+        if self.attempt.as_ref().is_some_and(|a| a.id == id) {
+            self.attempt = None;
+        }
     }
 
-    fn verify_account(token: &str) -> Result<String, String> {
+    fn verify_account(token: &str, app: &str) -> Result<String, String> {
         let mut c = BaiduClient::new(ReqwestTransport::new()?, token.to_owned());
-        let info = c.request("GET", "https://pan.baidu.com/rest/2.0/xpan/nas", "uinfo",
-            BTreeMap::new(), BTreeMap::new(), None)?;
-        let account = info["uk"].as_u64().map(|id| id.to_string())
-            .or_else(|| info["uk"].as_str().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).map(str::to_owned))
+        let info = c.request(
+            "GET",
+            "https://pan.baidu.com/rest/2.0/xpan/nas",
+            "uinfo",
+            BTreeMap::new(),
+            BTreeMap::new(),
+            None,
+        )?;
+        let account = info["uk"]
+            .as_u64()
+            .map(|id| id.to_string())
+            .or_else(|| {
+                info["uk"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                    .map(str::to_owned)
+            })
             .ok_or("无法验证百度账号")?;
-        c.verify_directory(&format!("/apps/{}", Self::app_name()?))?;
+        c.verify_directory(&format!("/apps/{app}"))?;
         Ok(account)
     }
 
     fn exchange_data<'a>(reply: &'a Value, state: &str) -> Result<&'a Value, String> {
-        if reply.get("error").is_some() || reply.get("errno").is_some_and(|v| v.as_i64() != Some(0)) {
+        if reply.get("error").is_some() || reply.get("errno").is_some_and(|v| v.as_i64() != Some(0))
+        {
             return Err("百度授权失败，请核对应用凭据和回调地址".into());
         }
         let data = reply.get("data").unwrap_or(reply);
         if let Some(raw) = data["redirect_uri"].as_str().filter(|s| !s.is_empty()) {
             let mut url = url::Url::parse(raw).map_err(|_| "百度返回的回调地址无效")?;
-            let matches = url.query_pairs().filter(|(k, _)| k == "state").map(|(_, v)| v)
+            let matches = url
+                .query_pairs()
+                .filter(|(k, _)| k == "state")
+                .map(|(_, v)| v)
                 .eq(std::iter::once(std::borrow::Cow::Borrowed(state)));
             url.set_query(None);
-            if url.as_str() != REDIRECT || !matches { return Err("百度授权会话不匹配".into()); }
+            if url.as_str() != REDIRECT || !matches {
+                return Err("百度授权会话不匹配".into());
+            }
         }
         Ok(data)
     }
@@ -259,7 +566,9 @@ impl BackupRuntime {
     fn local_token(response: &Value) -> Result<super::baidu::AuthState, String> {
         let mut token = response.clone();
         let scope = response["scope"].as_str().unwrap_or_default();
-        let scopes: Vec<_> = scope.split(|c: char| c == ',' || c.is_whitespace()).collect();
+        let scopes: Vec<_> = scope
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .collect();
         if scopes.contains(&"nd_open_read") && scopes.contains(&"nd_open_write") {
             token["scope"] = json!("basic,netdisk");
         }
@@ -267,34 +576,72 @@ impl BackupRuntime {
     }
 
     pub fn poll_auth(&mut self, id: &str) -> Result<Value, String> {
-        let attempt = self.attempt.as_ref().filter(|a| a.id == id).ok_or("无效的授权会话")?;
+        let attempt = self
+            .attempt
+            .as_ref()
+            .filter(|a| a.id == id)
+            .ok_or("无效的授权会话")?;
         let code = match attempt.poll() {
             Ok(None) => return Ok(json!({"linked":false,"state":"pending"})),
             Ok(Some(code)) => code,
-            Err(e) => { self.attempt = None; return Err(e); }
+            Err(e) => {
+                self.attempt = None;
+                return Err(e);
+            }
         };
         let standard = attempt.standard;
         let state = attempt.state.clone();
         self.attempt = None;
         let creds = self.credentials()?;
         let client = ReqwestTransport::new()?.0;
-        let mut params = vec![("client_id", creds.app_key.as_str()), ("client_secret", creds.secret_key.as_str()),
-            ("redirect_uri", REDIRECT), ("code", code.as_str())];
+        let mut params = vec![
+            ("client_id", creds.app_key.as_str()),
+            ("client_secret", creds.secret_key.as_str()),
+            ("redirect_uri", REDIRECT),
+            ("code", code.as_str()),
+        ];
         let request = if standard {
             params.push(("grant_type", "authorization_code"));
-            client.post("https://openapi.baidu.com/oauth/2.0/token").form(&params)
+            client
+                .post("https://openapi.baidu.com/oauth/2.0/token")
+                .form(&params)
         } else {
-            client.get("https://pan.baidu.com/xpan/oauth/get")
-                .query(&params).query(&[("method", "token"), ("state", state.as_str())])
+            client
+                .get("https://pan.baidu.com/xpan/oauth/get")
+                .query(&params)
+                .query(&[("method", "token"), ("state", state.as_str())])
         };
-        let reply = request.send().map_err(|_| "连接百度失败")?
-            .error_for_status().map_err(|_| "百度拒绝授权请求，请检查应用凭据及回调地址")?
-            .json::<Value>().map_err(|_| "百度响应无效")?;
+        let reply = request
+            .send()
+            .map_err(|_| "连接百度失败")?
+            .error_for_status()
+            .map_err(|_| "百度拒绝授权请求，请检查应用凭据及回调地址")?
+            .json::<Value>()
+            .map_err(|_| "百度响应无效")?;
         let data = Self::exchange_data(&reply, &state)?;
         let auth = Self::local_token(data)?;
-        let account = Self::verify_account(&auth.access_token)?;
-        self.vault.set("grant", &json!({"mode":"loopback","account":account,"accessToken":auth.access_token,
-            "expiresAtMs":auth.expires_at_ms,"refreshToken":data["refresh_token"].as_str()}).to_string())?;
+        let account = Self::verify_account(&auth.access_token, &self.app_name()?)?;
+        let refresh = if standard {
+            data["refresh_token"].as_str()
+        } else {
+            None
+        };
+        self.store_grant(account, &auth.access_token, refresh, auth.expires_at_ms)
+    }
+
+    fn store_grant(
+        &mut self,
+        account: String,
+        access: &str,
+        refresh: Option<&str>,
+        expiry: u64,
+    ) -> Result<Value, String> {
+        self.vault.set(
+            "grant",
+            &json!({"mode":"loopback","account":account,"accessToken":access,
+            "expiresAtMs":expiry,"refreshToken":refresh})
+            .to_string(),
+        )?;
         self.scheduler.link(account.clone());
         self.scheduler.enable(false, now())?;
         self.account = Some(account);
@@ -314,10 +661,15 @@ impl BackupRuntime {
     }
     pub fn enable(&mut self, enabled: bool) -> Result<(), String> {
         if enabled {
-            self.grant()?; self.key()?; Self::app_name()?; self.credentials()?;
-            self.scheduler.link(self.account.clone().ok_or("请先登录百度网盘")?);
+            self.grant()?;
+            self.key()?;
+            self.app_name()?;
+            self.credentials()?;
+            self.scheduler
+                .link(self.account.clone().ok_or("请先登录百度网盘")?);
         }
         self.scheduler.enable(enabled, now())?;
+        self.scheduler.reset_scan();
         self.error = None;
         self.save()
     }
@@ -325,10 +677,15 @@ impl BackupRuntime {
         super::v2::capture(&self.root, &self.capture_state()?)
     }
     pub fn coverage(&self) -> Result<Value, String> {
+        if let Some(opts) = &self.options {
+            return Ok(
+                Snapshot::collect(&self.sources, opts.settings, opts.extensions)?.coverage(),
+            );
+        }
         let snapshot = self.portable_snapshot()?;
         let categories: Vec<_> = snapshot.as_object().into_iter().flatten()
             .filter(|(key, _)| key.as_str() != "schema_version")
-            .map(|(key, value)| json!({"id":key,"count":value.as_array().map(Vec::len).or_else(||value.as_object().map(serde_json::Map::len)).unwrap_or(0),"bytes":serde_json::to_vec(value).map(|v|v.len()).unwrap_or(0)}))
+            .map(|(key, value)| json!({"id":key,"count":value.as_array().map(Vec::len).or_else(||value.as_object().map(serde_json::Map::len)).unwrap_or(0),"bytes":serde_json::to_vec(value).map_or(0,|v|v.len())}))
             .collect();
         Ok(json!({"schemaVersion":snapshot["schema_version"],"categories":categories}))
     }
@@ -345,70 +702,189 @@ impl BackupRuntime {
         atomic_json(&self.settings_path(), &settings)
     }
     pub fn tick(&mut self, manual: bool) -> Result<Value, String> {
-        if !manual && !self.scheduler.enabled() { return Ok(json!({"state":"disabled"})); }
+        if !manual && !self.scheduler.enabled() {
+            return Ok(json!({"state":"disabled"}));
+        }
+        let current = now();
+        if !manual
+            && self
+                .options
+                .as_ref()
+                .is_some_and(|opts| !self.scheduler.scan_due(current, opts.interval_minutes))
+        {
+            return Ok(json!({"state":"waiting"}));
+        }
         self.grant()?;
         let pass = self.key()?;
-        Self::app_name()?; self.credentials()?;
-        self.scheduler.link(self.account.clone().ok_or("请先登录百度网盘")?);
-        let state = self.capture_state()?;
-        if state["categories"].as_array().is_none_or(|a|a.iter().any(|v|!v.as_str().is_some_and(|s| CONFIG_CATEGORIES.contains(&s)))) { return Err("当前仅支持用户配置备份，请检查备份分类".into()); }
-        let snapshot = super::v2::capture(&self.root, &state)?;
-        self.scheduler.changed(snapshot_digest(&snapshot)?, now());
-        let trigger = if manual { Trigger::Manual } else { Trigger::Auto };
+        let app = self.app_name()?;
+        self.scheduler
+            .link(self.account.clone().ok_or("请先登录百度网盘")?);
+        let mut config = None;
+        let mut files = None;
+        let digest = if let Some(opts) = &self.options {
+            self.scheduler.scanned(current);
+            let snapshot = Snapshot::collect(&self.sources, opts.settings, opts.extensions)
+                .inspect_err(|e| self.error = Some(e.clone()))?;
+            let digest = snapshot.digest()?;
+            files = Some(snapshot);
+            digest
+        } else {
+            let snapshot = self.portable_snapshot()?;
+            let digest = snapshot_digest(&snapshot)?;
+            config = Some(snapshot);
+            digest
+        };
+        self.scheduler.changed(digest, current);
+        let trigger = if manual {
+            Trigger::Manual
+        } else if files.is_some() {
+            Trigger::Scheduled
+        } else {
+            Trigger::Auto
+        };
         let job_id = match self.scheduler.decide(now(), true, trigger) {
-            Decision::Start{job_id,..} => job_id,
-            Decision::Unchanged => return Ok(json!({"state":"unchanged"})),
-            Decision::RetryAt(at) | Decision::WaitUntil(at) => return Ok(json!({"state":"waiting","retryAtMs":at})),
+            Decision::Start { job_id, .. } => job_id,
+            Decision::Unchanged => {
+                self.error = None;
+                if files.is_some() {
+                    self.save()?;
+                }
+                return Ok(json!({"state":"unchanged"}));
+            }
+            Decision::RetryAt(at) | Decision::WaitUntil(at) => {
+                return Ok(json!({"state":"waiting","retryAtMs":at}))
+            }
             _ => return Ok(json!({"state":"idle"})),
         };
         log::info!("[Backup] phase=upload state=starting");
-        let result = (|| -> Result<(),String> {
-            let blob = pack_config_backup(&snapshot, &pass)?;
+        let result = (|| -> Result<(), String> {
             let mut c = self.client()?;
-            Self::ensure_cloud_dir(&mut c)?;
-            let id = format!("cfg-{}-{}",now(),random_id());
-            let plan = plan_upload(&Self::app_name()?,"config",&id,&blob)?;
-            c.upload(&plan,&blob)?;
+            self.ensure_cloud_dir(&mut c)?;
+            let blob = if let Some(snapshot) = files {
+                c.ensure_directory(&format!("/apps/{app}/SideX-backups/v2/objects"))?;
+                snapshot.pack(&pass, |name, body| {
+                    let plan = plan_upload(&app, "objects", name, body)?;
+                    Ok(c.upload(&plan, body)?.fs_id)
+                })?
+            } else {
+                pack_config_backup(&config.ok_or("缺少配置快照")?, &pass)?
+            };
+            let id = format!("cfg-{}-{}", now(), random_id());
+            let plan = plan_upload(&app, "config", &id, &blob)?;
+            c.upload(&plan, &blob)?;
             Ok(())
         })();
-        self.scheduler.complete(&job_id,result.is_ok(),now())?;
-        self.error = result.as_ref().err().map(|_| "备份失败，请检查网络、授权和网盘容量".into());
+        self.scheduler.complete(&job_id, result.is_ok(), now())?;
+        self.error = result
+            .as_ref()
+            .err()
+            .map(|_| "备份失败，请检查网络、授权和网盘容量".into());
         self.save()?;
-        log::info!("[Backup] phase=upload state={}", if result.is_ok(){"ready"}else{"failed"});
+        log::info!(
+            "[Backup] phase=upload state={}",
+            if result.is_ok() { "ready" } else { "failed" }
+        );
         result?;
         Ok(json!({"jobId":job_id,"state":"success"}))
     }
     pub fn list(&mut self, cursor: Option<String>) -> Result<Value, String> {
-        let mut client=self.client()?;
-        let dir=Self::cloud_dir()?;
-        client.list_config_backups(&dir,cursor)
+        let mut client = self.client()?;
+        let dir = self.cloud_dir()?;
+        client.list_config_backups(&dir, cursor)
     }
     pub fn preview_restore(&mut self, id: &str) -> Result<Value, String> {
         self.preview_restore_categories(id, None)
     }
-    pub fn preview_restore_categories(&mut self, id: &str, categories: Option<Vec<String>>) -> Result<Value,String> {
-        let id = id.parse::<u64>().ok().filter(|n|*n>0).ok_or("invalid backup ID")?;
-        let pass=self.key()?; let account=self.account.clone().ok_or("请先登录百度网盘")?;
-        let selected=categories.unwrap_or_else(||CONFIG_CATEGORIES.iter().map(|s|s.to_string()).collect());
-        if selected.is_empty() || selected.iter().any(|s|!CONFIG_CATEGORIES.contains(&s.as_str())) { return Err("invalid restore categories".into()); }
-        self.restore=None;
-        let blob=self.client()?.download_config(&Self::cloud_dir()?, id)?;
-        let parent=self.root.join("backup"); std::fs::create_dir_all(&parent).map_err(|_|"cannot create backup directory")?;
-        let archive=parent.join(format!("restore-{}", random_id()));
-        let mut pending=RestorePending{id:String::new(),archive,account};
-        prepare_config_archive(&pending.archive,&blob,&pass)?;
-        let preview=restore_archive(&self.root,&pending.archive,&json!(selected),&pass,false,false)?;
-        pending.id=preview["restoreId"].as_str().ok_or("invalid restore preview")?.to_owned();
-        let result=json!({"restoreId":pending.id,"summary":format!("将合并云端配置（{}）。同名设置或代码片段可能被覆盖，未选择内容保留。建议先备份当前配置，恢复后重启 SideX。",selected.join(", ")),"reviewRequired":true});
-        self.restore=Some(pending);
+    pub fn preview_restore_categories(
+        &mut self,
+        id: &str,
+        categories: Option<Vec<String>>,
+    ) -> Result<Value, String> {
+        let id = id
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or("invalid backup ID")?;
+        let pass = self.key()?;
+        let account = self.account.clone().ok_or("请先登录百度网盘")?;
+        let explicit = categories.is_some();
+        let selected = categories
+            .unwrap_or_else(|| CONFIG_CATEGORIES.iter().map(ToString::to_string).collect());
+        if selected.is_empty()
+            || selected
+                .iter()
+                .any(|s| !CONFIG_CATEGORIES.contains(&s.as_str()))
+        {
+            return Err("invalid restore categories".into());
+        }
+        self.restore = None;
+        let blob = self.client()?.download_config(&self.cloud_dir()?, id)?;
+        if blob.starts_with(full::MAGIC) {
+            if explicit {
+                return Err("请按完整快照恢复文件备份".into());
+            }
+            let restore_id = random_id();
+            let mut targets = self.sources.clone();
+            targets.folders = vec![super::v2::checked(
+                &self.root,
+                &format!("backup/recovered/{restore_id}"),
+            )?];
+            let full = full::Preview::open(&blob, &pass, &targets)?;
+            let summary = full.summary();
+            self.restore = Some(RestorePending {
+                id: restore_id.clone(),
+                archive: PathBuf::new(),
+                account,
+                full: Some(full),
+            });
+            return Ok(json!({"restoreId":restore_id,"summary":summary,"reviewRequired":true}));
+        }
+        let parent = self.root.join("backup");
+        std::fs::create_dir_all(&parent).map_err(|_| "cannot create backup directory")?;
+        let archive = parent.join(format!("restore-{}", random_id()));
+        let mut pending = RestorePending {
+            id: String::new(),
+            archive,
+            account,
+            full: None,
+        };
+        prepare_config_archive(&pending.archive, &blob, &pass)?;
+        let preview = restore_archive(
+            &self.root,
+            &pending.archive,
+            &json!(selected),
+            &pass,
+            false,
+            false,
+        )?;
+        preview["restoreId"]
+            .as_str()
+            .ok_or("invalid restore preview")?
+            .clone_into(&mut pending.id);
+        let result = json!({"restoreId":pending.id,"summary":format!("将合并云端配置（{}）。同名设置或代码片段可能被覆盖，未选择内容保留。建议先备份当前配置，恢复后重启 SideX。",selected.join(", ")),"reviewRequired":true});
+        self.restore = Some(pending);
         Ok(result)
     }
     pub fn confirm_restore(&mut self, id: &str) -> Result<(), String> {
-        self.grant()?; let pass=self.key()?;
-        if !self.restore.as_ref().is_some_and(|p|p.id==id && Some(&p.account)==self.account.as_ref()) { return Err("恢复预览已失效，请重新预览".into()); }
-        let pending=self.restore.take().unwrap();
-        let result=confirm_archive(&self.root,&pending.archive,id,&pass)?;
-        if result["committed"]!=true { return Err("恢复未完成，已回滚".into()); }
+        self.grant()?;
+        let pass = self.key()?;
+        if !self
+            .restore
+            .as_ref()
+            .is_some_and(|p| p.id == id && Some(&p.account) == self.account.as_ref())
+        {
+            return Err("恢复预览已失效，请重新预览".into());
+        }
+        let mut pending = self.restore.take().unwrap();
+        if let Some(full) = pending.full.take() {
+            let dir = format!("/apps/{}/SideX-backups/v2/objects", self.app_name()?);
+            let mut client = self.client()?;
+            return full.confirm(|name, id| client.download_volume(&dir, name, id));
+        }
+        let result = confirm_archive(&self.root, &pending.archive, id, &pass)?;
+        if result["committed"] != true {
+            return Err("恢复未完成，已回滚".into());
+        }
         Ok(())
     }
     pub fn disconnect(&mut self) -> Result<(), String> {
@@ -426,6 +902,60 @@ impl BackupRuntime {
 #[cfg(test)]
 mod baidu_config_tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Memory(std::cell::RefCell<BTreeMap<String, String>>);
+    impl Vault for Memory {
+        fn get(&self, key: &str) -> Result<Option<String>, String> {
+            Ok(self.0.borrow().get(key).cloned())
+        }
+        fn set(&self, key: &str, value: &str) -> Result<(), String> {
+            self.0.borrow_mut().insert(key.into(), value.into());
+            Ok(())
+        }
+        fn delete(&self, key: &str) -> Result<(), String> {
+            self.0.borrow_mut().remove(key);
+            Ok(())
+        }
+    }
+    #[test]
+    fn imported_session_must_be_verified_and_directory_session_cannot_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("login.json");
+        let mut profile = json!({"version":2,"folder":"BaiduTest","record":{
+            "app":{"client_id":"test-app","client_secret":"test-secret","directory":true},
+            "tokens":{"access_token":"fixture-access","refresh_token":"fixture-refresh"},
+            "expires_at":now()/1000 + 3600}});
+        std::fs::write(&path, profile.to_string()).unwrap();
+        let mut r = BackupRuntime::new(temp.path().join("config"), Box::<Memory>::default());
+        r.configure_app("old-client", "old-secret").unwrap();
+        assert!(r
+            .import_login_with(&path, "", |_, _| Err("account rejected".into()))
+            .is_err());
+        assert_eq!(r.credentials().unwrap().app_key, "old-client");
+        let result = r
+            .import_login_with(&path, "", |token, name| {
+                assert_eq!(token, "fixture-access");
+                assert_eq!(name, "BaiduTest");
+                Ok("123456".into())
+            })
+            .unwrap();
+        assert_eq!(result["linked"], true);
+        assert_eq!(r.status()["enabled"], false);
+        assert!(r.grant().unwrap()["refreshToken"].is_null());
+        assert!(!r.status().to_string().contains("fixture"));
+        r.add_folder(&folder).unwrap();
+        assert_eq!(r.coverage().unwrap()["categories"][2]["count"], 0);
+        profile["record"]["expires_at"] = json!(1);
+        std::fs::write(&path, profile.to_string()).unwrap();
+        r.disconnect().unwrap();
+        let expired = r
+            .import_login_with(&path, "", |_, _| panic!("must request browser login"))
+            .unwrap();
+        assert_eq!(expired["linked"], false);
+    }
 
     #[test]
     fn flat_oauth_response_still_requires_permissions_and_rejects_errors() {
@@ -454,7 +984,10 @@ mod baidu_config_tests {
     #[test]
     fn registered_app_directory_defaults_to_sidex_and_preserves_overrides() {
         assert_eq!(BackupRuntime::registered_app_name(None).unwrap(), "sidex");
-        assert_eq!(BackupRuntime::registered_app_name(Some("OldApp".into())).unwrap(), "OldApp");
+        assert_eq!(
+            BackupRuntime::registered_app_name(Some("OldApp".into())).unwrap(),
+            "OldApp"
+        );
         assert!(BackupRuntime::registered_app_name(Some("../other".into())).is_err());
     }
 }

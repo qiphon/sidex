@@ -313,40 +313,129 @@ impl<'a, T: HttpTransport> BaiduClient<'a, T> {
         Ok(json!({"items":items,"cursor":if files.len()>=100 {Some((start+100).to_string())}else{None}}))
     }
 
-    pub fn config_download_metadata(&mut self, dir: &str, id: u64) -> Result<(String, usize), String> {
-        let q = BTreeMap::from([("fsids".into(),json!([id]).to_string()),("dlink".into(),"1".into())]);
-        let response = self.request("GET", "https://pan.baidu.com/rest/2.0/xpan/multimedia", "filemetas", q, BTreeMap::new(), None)?;
-        let entry = response["list"].as_array().and_then(|a| a.iter().find(|v|v["fs_id"].as_u64()==Some(id))).ok_or("backup not found")?;
-        if !config_file(entry, dir) { return Err("invalid backup metadata".into()); }
+    pub fn config_download_metadata(
+        &mut self,
+        dir: &str,
+        id: u64,
+    ) -> Result<(String, usize), String> {
+        self.download_metadata(dir, None, id)
+    }
+    pub fn volume_metadata(
+        &mut self,
+        dir: &str,
+        name: &str,
+        id: u64,
+    ) -> Result<(String, usize), String> {
+        if !super::v2::safe_id(name) || id == 0 {
+            return Err("invalid backup volume".into());
+        }
+        self.download_metadata(dir, Some(name), id)
+    }
+    fn download_metadata(
+        &mut self,
+        dir: &str,
+        volume: Option<&str>,
+        id: u64,
+    ) -> Result<(String, usize), String> {
+        let q = BTreeMap::from([
+            ("fsids".into(), json!([id]).to_string()),
+            ("dlink".into(), "1".into()),
+        ]);
+        let response = self.request(
+            "GET",
+            "https://pan.baidu.com/rest/2.0/xpan/multimedia",
+            "filemetas",
+            q,
+            BTreeMap::new(),
+            None,
+        )?;
+        let entry = response["list"]
+            .as_array()
+            .and_then(|a| a.iter().find(|v| v["fs_id"].as_u64() == Some(id)))
+            .ok_or("backup not found")?;
+        let valid = match volume {
+            None => config_file(entry, dir),
+            Some(name) => {
+                entry["isdir"] == 0
+                    && entry["path"] == format!("{dir}/{name}.sidexbackup")
+                    && entry["size"].as_u64().is_some_and(|size| {
+                        (28..=super::v2_archive::MAX_CONFIG_BACKUP as u64).contains(&size)
+                    })
+            }
+        };
+        if !valid {
+            return Err("invalid backup metadata".into());
+        }
         let link = entry["dlink"].as_str().ok_or("missing download link")?;
         validate_download_url(link)?;
-        Ok((link.to_owned(), entry["size"].as_u64().unwrap() as usize))
+        Ok((
+            link.to_owned(),
+            usize::try_from(entry["size"].as_u64().ok_or("invalid backup size")?)
+                .map_err(|_| "invalid backup size")?,
+        ))
     }
 }
 
 fn config_file(v: &Value, dir: &str) -> bool {
-    v["isdir"].as_u64() == Some(0) && v["fs_id"].as_u64().is_some_and(|n| n>0)
-        && v["size"].as_u64().is_some_and(|n| n>=52 && n<=super::v2_archive::MAX_CONFIG_BACKUP as u64)
-        && v["path"].as_str().and_then(|p| p.strip_prefix(&format!("{dir}/cfg-"))).and_then(|p| p.strip_suffix(".sidexbackup")).is_some_and(super::v2::safe_id)
+    v["isdir"].as_u64() == Some(0)
+        && v["fs_id"].as_u64().is_some_and(|n| n > 0)
+        && v["size"]
+            .as_u64()
+            .is_some_and(|n| n >= 52 && n <= super::v2_archive::MAX_CONFIG_BACKUP as u64)
+        && v["path"]
+            .as_str()
+            .and_then(|p| p.strip_prefix(&format!("{dir}/cfg-")))
+            .and_then(|p| p.strip_suffix(".sidexbackup"))
+            .is_some_and(super::v2::safe_id)
 }
 
 impl BaiduClient<'_, ReqwestTransport> {
     pub fn download_config(&mut self, dir: &str, id: u64) -> Result<Vec<u8>, String> {
-        use std::io::Read;
         let (link, size) = self.config_download_metadata(dir, id)?;
-        let mut url = validate_download_url(&link)?;
-        if url.query_pairs().any(|(k,_)| k=="access_token") { return Err("invalid download link".into()); }
-        url.query_pairs_mut().append_pair("access_token", &self.token);
+        self.download(&link, size)
+    }
+    pub fn download_volume(&mut self, dir: &str, name: &str, id: u64) -> Result<Vec<u8>, String> {
+        let (link, size) = self.volume_metadata(dir, name, id)?;
+        self.download(&link, size)
+    }
+    fn download(&self, link: &str, size: usize) -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        let mut url = validate_download_url(link)?;
+        if url.query_pairs().any(|(k, _)| k == "access_token") {
+            return Err("invalid download link".into());
+        }
+        url.query_pairs_mut()
+            .append_pair("access_token", &self.token);
         for _ in 0..5 {
-            let response = self.transport.0.get(url.clone()).header("User-Agent", "pan.baidu.com").send().map_err(|_| "backup download failed")?;
+            let response = self
+                .transport
+                .0
+                .get(url.clone())
+                .header("User-Agent", "pan.baidu.com")
+                .send()
+                .map_err(|_| "backup download failed")?;
             if response.status().is_redirection() {
-                let location = response.headers().get(reqwest::header::LOCATION).and_then(|v|v.to_str().ok()).ok_or("missing redirect")?;
-                url = validate_download_url(url.join(location).map_err(|_| "invalid redirect")?.as_str())?;
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or("missing redirect")?;
+                url = validate_download_url(
+                    url.join(location).map_err(|_| "invalid redirect")?.as_str(),
+                )?;
                 continue;
             }
-            if !response.status().is_success() { return Err("backup download failed".into()); }
-            let mut bytes = Vec::new(); response.take(size as u64 + 1).read_to_end(&mut bytes).map_err(|_| "backup download failed")?;
-            if bytes.len()!=size { return Err("backup download size mismatch".into()); }
+            if !response.status().is_success() {
+                return Err("backup download failed".into());
+            }
+            let mut bytes = Vec::new();
+            response
+                .take(size as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "backup download failed")?;
+            if bytes.len() != size {
+                return Err("backup download size mismatch".into());
+            }
             return Ok(bytes);
         }
         Err("too many download redirects".into())

@@ -162,3 +162,23 @@ fn netdisk_repeated_auth_rejection_stops_after_one_refresh() {
     assert_eq!(client.verify_connection().unwrap_err(), "auth_expired");
     assert_eq!(client.into_transport().requests.len(), 2);
 }
+
+#[test]
+fn remote_volume_metadata_is_bound_to_exact_snapshot_and_part() {
+    let dir = "/apps/Example/SideX-backups/v2/objects";
+    let reply = || HttpResponse {
+        status: 200,
+        body: json!({"list":[{"fs_id":16,"size":120,"isdir":0,
+        "path":format!("{dir}/object-0001.sidexbackup"),"dlink":"https://d.pcs.baidu.com/file"}]}),
+    };
+    let mock = Mock {
+        requests: vec![],
+        responses: [reply(), reply()].into_iter().collect(),
+    };
+    let mut client = BaiduClient::new(mock, "token".into());
+    assert!(client.volume_metadata(dir, "object-0002", 16).is_err());
+    assert_eq!(
+        client.volume_metadata(dir, "object-0001", 16).unwrap().1,
+        120
+    );
+}

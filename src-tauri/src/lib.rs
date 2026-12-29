@@ -890,6 +890,11 @@ pub fn run() {
             // Layered settings
             commands::settings_get,
             commands::backup::backup_status,
+            commands::backup::backup_import_login,
+            commands::backup::backup_options,
+            commands::backup::backup_set_options,
+            commands::backup::backup_add_folder,
+            commands::backup::backup_remove_folder,
             commands::backup::backup_coverage,
             commands::backup::backup_configure_app,
             commands::backup::backup_forget_app,

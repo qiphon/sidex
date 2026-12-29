@@ -68,3 +68,21 @@ test('standard Baidu authorization requires explicit selection and returns only 
   await api.beginAuth(true);
   assert.deepEqual(calls, [['backup_begin_auth', { standard: false }], ['backup_begin_auth', { standard: true }]]);
 });
+
+test('native backup pickers return only login state and selected local options', async () => {
+  const calls = [];
+  const api = new BackupPlatformClient(async (cmd, args) => {
+    calls.push([cmd, args]);
+    return {linked: true, token: 'private', intervalMinutes: 32, settings: true, extensions: false, folders: ['/project', 42]};
+  });
+  assert.deepEqual(await api.importLogin('file password'), {linked:true});
+  assert.deepEqual(await api.options(), {intervalMinutes:32, settings:true, extensions:false, folders:['/project']});
+  await api.addFolder();
+  await api.removeFolder(0);
+  await api.setOptions(true, true, 32);
+  assert.deepEqual(calls, [
+    ['backup_import_login', {password:'file password'}], ['backup_options', undefined],
+    ['backup_add_folder', undefined], ['backup_remove_folder',{index:0}],
+    ['backup_set_options',{settings:true,extensions:true,intervalMinutes:32}],
+  ]);
+});

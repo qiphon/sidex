@@ -20,7 +20,24 @@ function pick(value: unknown, keys: readonly string[]): Fields {
 }
 export class BackupPlatformClient {
 	constructor(private readonly invoke: BackupInvoke) {}
-	async status() { return pick(await this.invoke('backup_status'), ['linked', 'enabled', 'state', 'lastSuccessMs', 'accountLabel', 'errorCode', 'cloudAvailable', 'schemaVersion', 'keyConfigured', 'authConfigured']); }
+	async status() { return pick(await this.invoke('backup_status'), ['linked', 'enabled', 'state', 'lastSuccessMs', 'accountLabel', 'appName', 'errorCode', 'cloudAvailable', 'schemaVersion', 'keyConfigured', 'authConfigured']); }
+	async importLogin(password: string) {
+		return pick(await this.invoke('backup_import_login', { password }), ['linked', 'cancelled']);
+	}
+	async options() {
+		const data = await this.invoke('backup_options') as Fields;
+		if (!data || !Array.isArray(data.folders)) { throw new Error('无法读取备份范围'); }
+		return {
+			settings: data.settings === true, extensions: data.extensions === true,
+			intervalMinutes: Number(data.intervalMinutes), ...(data.legacy === true ? { legacy: true } : {}),
+			folders: data.folders.filter((item): item is string => typeof item === 'string')
+		};
+	}
+	async setOptions(settings: boolean, extensions: boolean, intervalMinutes: number) {
+		await this.invoke('backup_set_options', { settings, extensions, intervalMinutes });
+	}
+	async addFolder() { return await this.invoke('backup_add_folder') === true; }
+	async removeFolder(index: number) { await this.invoke('backup_remove_folder', { index }); }
 	async coverage() {
 		const result = await this.invoke('backup_coverage') as { schemaVersion?: unknown; categories?: unknown[] };
 		if (result.schemaVersion !== 2) { throw new Error('Unsupported backup schema'); }

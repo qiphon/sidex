@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trigger {
     Auto,
+    Scheduled,
     Manual,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -30,6 +31,8 @@ pub struct BackupScheduler {
     first_dirty: Option<u64>,
     last_change: u64,
     last_success: Option<u64>,
+    #[serde(default)]
+    last_scan_ms: Option<u64>,
     retry_at: Option<u64>,
     failures: usize,
     sequence: u64,
@@ -69,7 +72,7 @@ impl BackupScheduler {
         }
     }
     pub fn decide(&mut self, now: u64, online: bool, trigger: Trigger) -> Decision {
-        if trigger == Trigger::Auto && !self.enabled {
+        if trigger != Trigger::Manual && !self.enabled {
             return Decision::Disabled;
         }
         if !self.validated {
@@ -82,6 +85,9 @@ impl BackupScheduler {
             return Decision::Idle;
         };
         if self.uploaded.as_ref() == Some(&digest) {
+            self.retry_at = None;
+            self.failures = 0;
+            self.first_dirty = None;
             return Decision::Unchanged;
         }
         if !online {
@@ -136,8 +142,24 @@ impl BackupScheduler {
     pub fn last_success_ms(&self) -> Option<u64> {
         self.last_success
     }
-    pub fn enabled(&self) -> bool { self.enabled }
+    pub fn scanned(&mut self, now: u64) {
+        self.last_scan_ms = Some(now);
+    }
+    pub fn scan_due(&self, now: u64, minutes: u32) -> bool {
+        if let Some(at) = self.retry_at {
+            return now >= at;
+        }
+        self.last_scan_ms
+            .is_none_or(|last| now < last || now - last >= u64::from(minutes) * 60_000)
+    }
+    pub fn reset_scan(&mut self) {
+        self.last_scan_ms = None;
+    }
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
     pub fn invalidate_upload(&mut self) {
+        self.reset_scan();
         self.uploaded = None;
         self.retry_at = None;
         self.failures = 0;

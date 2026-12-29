@@ -53,7 +53,7 @@ pub fn strip_comments(input: &str) -> String {
             b'"' => {
                 out.push('"');
                 i += 1;
-                i = skip_string(b, i, &mut out);
+                i = skip_string(input, i, &mut out);
             }
             b'/' if i + 1 < len && b[i + 1] == b'/' => {
                 i += 2;
@@ -135,21 +135,21 @@ pub fn modify_jsonc(input: &str, path: &[&str], value: &Value) -> Result<String>
 
 // --- helpers ---
 
-fn skip_string(b: &[u8], mut i: usize, out: &mut String) -> usize {
+fn skip_string(input: &str, mut i: usize, out: &mut String) -> usize {
+    // Scan delimiters as bytes, but copy the original UTF-8 string in one piece.
+    let b = input.as_bytes();
+    let start = i;
     while i < b.len() {
         if b[i] == b'\\' && i + 1 < b.len() {
-            out.push(b[i] as char);
-            out.push(b[i + 1] as char);
             i += 2;
-        } else if b[i] == b'"' {
-            out.push('"');
-            i += 1;
-            break;
         } else {
-            out.push(b[i] as char);
             i += 1;
+            if b[i - 1] == b'"' {
+                break;
+            }
         }
     }
+    out.push_str(&input[start..i]);
     i
 }
 
@@ -364,7 +364,7 @@ fn remove_trailing_commas(input: &str) -> String {
         if b[i] == b'"' {
             out.push('"');
             i += 1;
-            i = skip_string(b, i, &mut out);
+            i = skip_string(input, i, &mut out);
         } else if b[i] == b',' {
             let mut j = i + 1;
             while j < len && matches!(b[j], b' ' | b'\t' | b'\n' | b'\r') {

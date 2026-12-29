@@ -60,7 +60,7 @@ pub(crate) fn safe_id(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
-fn relative(s: &str) -> bool {
+pub(super) fn relative(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 1024
         && !s.contains('\\')
@@ -71,7 +71,7 @@ fn relative(s: &str) -> bool {
             .components()
             .all(|c| matches!(c, Component::Normal(_)))
 }
-fn secret_key(k: &str) -> bool {
+pub(super) fn secret_key(k: &str) -> bool {
     let key = k.to_ascii_lowercase().replace(['_', '-', '.'], "");
     [
         "apikey",
@@ -158,18 +158,28 @@ fn keybindings(v: &Value) -> Value {
         .cloned()
         .collect::<Vec<_>>())
 }
+pub(super) fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Include junctions and other reparse points.
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
+}
 pub(crate) fn checked(root: &Path, path: &str) -> Result<std::path::PathBuf, String> {
     if !relative(path) {
         return Err("invalid resource path".into());
     }
-    if fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink()) {
+    if fs::symlink_metadata(root).is_ok_and(|m| is_link(&m)) {
         return Err("symbolic source root is not portable".into());
     }
     let mut p = root.to_path_buf();
     for part in path.split('/') {
         p.push(part);
         match fs::symlink_metadata(&p) {
-            Ok(m) if m.file_type().is_symlink() => {
+            Ok(m) if is_link(&m) => {
                 return Err("symbolic link is not portable".into())
             }
             Ok(_) => (),

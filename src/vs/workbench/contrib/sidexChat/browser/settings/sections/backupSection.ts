@@ -10,7 +10,7 @@ export class BackupSection implements SettingsSection {
 		title.textContent = '百度云备份';
 		container.appendChild(title);
 		const desc = document.createElement('p');
-		desc.textContent = '先登录百度网盘，再设置独立加密密码。支持 V2 用户设置、快捷键、代码片段及显示名称；不读取账号凭据库、项目源码或插件文件。请确认代码片段中没有敏感内容。';
+		desc.textContent = '登录百度网盘，设置独立的备份密码，再选择备份内容。备份在本机加密后上传。请妥善保管密码，换设备恢复时仍需使用。';
 		container.appendChild(desc);
 		const status = document.createElement('p');
 		status.setAttribute('role', 'status');
@@ -33,6 +33,7 @@ export class BackupSection implements SettingsSection {
 		const account = group('网盘账号');
 		account.parentElement!.insertBefore(status, account);
 		const settings = group('备份设置');
+		const scope = group('备份范围与频率');
 		const cloud = group('云端备份');
 		function field(label: string, input: HTMLInputElement, parent = settings) {
 			const row = document.createElement('label');
@@ -42,6 +43,18 @@ export class BackupSection implements SettingsSection {
 			row.appendChild(input);
 			parent.appendChild(row);
 		}
+		const fileLogin = document.createElement('div');
+		fileLogin.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;width:100%';
+		const filePassword = document.createElement('input');
+		filePassword.type = 'password'; filePassword.autocomplete = 'new-password'; filePassword.maxLength = 4096;
+		filePassword.placeholder = '仅 AutoBackup 加密导出文件需要，JSON 留空';
+		field('配置文件密码（可选）', filePassword, fileLogin);
+		account.appendChild(fileLogin);
+		const fileHint = document.createElement('div');
+		fileHint.className = 'sidex-settings-row-description';
+		fileHint.textContent = '可选 AutoBackup 加密导出文件，或含 appKey、secretKey 和可选 appName 的 JSON。仅选择可信文件。未包含登录令牌时将打开百度授权页。也可在下方手动输入应用凭据。';
+		account.appendChild(fileHint);
+		let appName = 'sidex';
 		const appKey = document.createElement('input');
 		const secretKey = document.createElement('input');
 		for (const input of [appKey, secretKey]) {
@@ -62,25 +75,36 @@ export class BackupSection implements SettingsSection {
 			const s = await api.status();
 			if (!this.disposed) {
 				const state = backupControls(s);
+				status.dataset.linked = String(s.linked === true);
+				appName = typeof s.appName === 'string' ? s.appName : 'sidex';
 				for (const {button, type} of controls) { button.disabled = type === 'linked' ? s.linked !== true : !state[type]; }
 				key.disabled = name.disabled = !state.configure;
 				status.textContent = [s.linked ? `已连接：${s.accountLabel || '百度网盘'}` : '请先登录百度网盘', s.authConfigured === false ? '请先填写并保存本机应用凭据。' : '本机应用凭据已保存', s.linked && !s.keyConfigured ? '请设置备份密码' : '', s.enabled ? '自动备份已开启' : '自动备份已关闭', s.lastSuccessMs ? `最近成功：${new Date(Number(s.lastSuccessMs)).toLocaleString()}` : '', s.errorCode].filter(Boolean).join(' · ');
 			}
 		};
-		const button = (label: string, action: () => Promise<void>, type?: typeof controls[number]['type']) => {
+		const scopeResult = document.createElement('div');
+		scopeResult.setAttribute('role', 'status');
+		scopeResult.style.width = '100%';
+		const button = (label: string, action: () => Promise<void>, type?: typeof controls[number]['type'], target?: HTMLElement) => {
 			const b = document.createElement('button');
 			b.className = 'monaco-button'; b.style.width = 'auto'; b.textContent = label;
 			if (type) { b.disabled = true; controls.push({ button: b, type }); }
 			b.addEventListener('click', async () => {
 				if (pending || this.disposed) { return; }
 				pending = true;
-				status.textContent = '正在处理…';
-				try { await action(); await refresh(); }
-				catch (e) { if (!this.disposed) { status.textContent = typeof e === 'string' ? e : e instanceof Error ? e.message : '操作失败，请重试。'; } }
-				finally { pending = false; }
+				const message = scope.contains(b) ? scopeResult : cloud.contains(b) ? feedback : status;
+				message.textContent = '正在处理…';
+				try {
+					await action();
+					await refresh();
+					if (message.textContent === '正在处理…') { message.textContent = ''; }
+				} catch (e) {
+					if (!this.disposed) { message.textContent = typeof e === 'string' ? e : e instanceof Error ? e.message : '操作失败，请重试。'; }
+				} finally { pending = false; }
 			});
 			const parent = type === 'configure' ? settings : type === 'login' || !type || label === '退出登录' ? account : cloud;
-			parent.appendChild(b);
+			(target ?? parent).appendChild(b);
+			return b;
 		};
 		button('保存应用凭据', async () => {
 			const app = appKey.value.trim(), secret = secretKey.value.trim();
@@ -98,7 +122,7 @@ export class BackupSection implements SettingsSection {
 			const dialog = document.createElement('dialog');
 			dialog.style.cssText = 'max-width:460px;padding:24px;border:1px solid var(--vscode-widget-border);background:var(--vscode-editor-background);color:var(--vscode-editor-foreground)';
 			const heading = document.createElement('h2'); heading.textContent = '登录百度网盘';
-			const instructions = document.createElement('p'); instructions.textContent = '请在这台电脑的浏览器中登录百度网盘，授权访问 /apps/sidex，然后返回 SideX。';
+			const instructions = document.createElement('p'); instructions.textContent = `请在这台电脑的浏览器中登录百度网盘，授权访问 /apps/${appName}，然后返回 SideX。`;
 			const message = document.createElement('p'); message.setAttribute('role', 'status'); message.textContent = '正在准备授权…';
 			const reopen = document.createElement('button'); reopen.textContent = '重新打开百度登录页'; reopen.disabled = true;
 			const cancel = document.createElement('button'); cancel.textContent = '取消登录';
@@ -135,6 +159,16 @@ export class BackupSection implements SettingsSection {
 				if (dialog.open) { dialog.close(); } dialog.remove(); this.cancelLogin = undefined;
 			}
 		};
+		button('选择配置文件登录', async () => {
+			if (status.dataset.linked === 'true' && !window.confirm('使用所选文件重新登录？切换应用或账号后需要重新开启自动备份。')) { return; }
+			const password = filePassword.value;
+			filePassword.value = '';
+			const result = await api.importLogin(password);
+			if (this.disposed || result.cancelled) { return; }
+			appKey.value = ''; secretKey.value = ''; list.replaceChildren(); cursor = undefined;
+			await refresh();
+			if (result.linked !== true) { await login(false); }
+		}, undefined, fileLogin);
 		button('登录百度网盘', () => login(false), 'login');
 		button('使用标准授权登录', () => login(true), 'login');
 		const hint = document.createElement('p');
@@ -145,16 +179,86 @@ export class BackupSection implements SettingsSection {
 			const value = key.value; key.value = ''; await api.configureKey(value);
 		}, 'configure');
 		button('保存用户显示名称', async () => { await api.setProfileName(name.value); }, 'configure');
+		function option(text: string) {
+			const label = document.createElement('label');
+			label.style.cssText = 'display:flex;gap:6px;align-items:center';
+			const checkbox = document.createElement('input');
+			checkbox.type = 'checkbox';
+			label.append(checkbox, text);
+			scope.appendChild(label);
+			return checkbox;
+		}
+		const includeSettings = option('全部 SideX 配置');
+		const includeExtensions = option('所有扩展（含内置扩展）');
+		const interval = document.createElement('input');
+		interval.type = 'number'; interval.min = '1'; interval.max = '525600'; interval.step = '1';
+		field('自动备份检查间隔（分钟，1 至 525600）', interval, scope);
+		const help = document.createElement('div');
+		help.className = 'sidex-settings-row-description';
+		help.textContent = 'SideX 运行时定期检查，仅在内容变化后上传。配置包括设置、快捷键、代码片段、用户配置文件和自定义规则等。系统凭据库、登录文件和缓存不在配置范围内。';
+		const folderHint = document.createElement('div');
+		folderHint.className = 'sidex-settings-row-description';
+		folderHint.textContent = '文件夹增删立即生效。将递归备份普通文件，包括隐藏文件和 .env，跳过符号链接。请先检查是否包含敏感数据。恢复时另存到 SideX 数据目录下的 backup/recovered。';
+		const folderList = document.createElement('div');
+		folderList.style.cssText = 'display:grid;width:100%;gap:6px';
+		scope.append(help);
+		const refreshOptions = async (foldersOnly = false) => {
+			const options = await api.options();
+			if (this.disposed) { return; }
+			if (!foldersOnly) {
+				includeSettings.checked = options.settings;
+				includeExtensions.checked = options.extensions;
+				interval.value = String(options.intervalMinutes);
+			}
+			if (options.legacy) { scopeResult.textContent = '当前仍仅备份基础配置。请先保存新范围，再添加文件夹。'; }
+			addFolder.disabled = !!options.legacy;
+			folderList.replaceChildren();
+			for (const [index, path] of options.folders.entries()) {
+				const row = document.createElement('div');
+				row.style.cssText = 'display:flex;align-items:center;gap:8px';
+				const name = document.createElement('span');
+				name.style.cssText = 'flex:1;overflow-wrap:anywhere';
+				name.textContent = path;
+				row.appendChild(name);
+				button('移除', async () => {
+					await api.removeFolder(index);
+					await refreshOptions(true);
+					scopeResult.textContent = '已从备份范围移除文件夹，原文件保留。';
+				}, undefined, row);
+				folderList.appendChild(row);
+			}
+		};
+		button('保存范围和频率', async () => {
+			const minutes = interval.valueAsNumber;
+			if (!Number.isInteger(minutes) || minutes < 1 || minutes > 525600) {
+				scopeResult.textContent = '请输入 1 至 525600 之间的整数分钟数。';
+				interval.focus();
+				return;
+			}
+			await api.setOptions(includeSettings.checked, includeExtensions.checked, minutes);
+			scopeResult.textContent = `已保存备份范围，每 ${minutes} 分钟检查一次。`;
+			await refreshOptions();
+		}, undefined, scope);
+		scope.append(folderHint, folderList);
+		const addFolder = button('添加文件夹', async () => {
+			if (await api.addFolder()) {
+				await refreshOptions(true);
+				scopeResult.textContent = '已添加文件夹。';
+			}
+		}, undefined, scope);
+		addFolder.disabled = true;
+		scope.appendChild(scopeResult);
+		void refreshOptions().catch(() => { scopeResult.textContent = '无法读取备份范围。'; });
 		button('开启自动备份', () => api.setEnabled(true), 'upload');
 		button('关闭自动备份', () => api.setEnabled(false), 'linked');
 		button('立即备份', async () => {
 			const result = await api.runNow();
-			feedback.textContent = result.state === 'success' ? '备份已加密上传至百度网盘。' : result.state === 'unchanged' ? '配置没有变化，无需重复上传。' : result.state === 'waiting' ? '备份等待重试或调度，请稍后查看。' : '本次未上传备份。';
+			feedback.textContent = result.state === 'success' ? '备份已加密上传至百度网盘。' : result.state === 'unchanged' ? '备份内容没有变化，无需重复上传。' : result.state === 'waiting' ? '备份等待重试或调度，请稍后查看。' : '本次未上传备份。';
 		}, 'upload');
 		button('查看备份范围', async () => {
 			const coverage = await api.coverage();
-			const supported = new Set(['profile', 'settings', 'keybindings', 'snippets']);
-			feedback.textContent = coverage.categories.filter(c => supported.has(String(c.id))).map(c => `${c.id}: ${c.count} 项`).join(' · ') || '未发现可备份配置。';
+			const labels: Record<string, string> = { profile: '显示名称', settings: '配置', keybindings: '快捷键', snippets: '代码片段', extensions: '扩展', folders: '指定文件夹' };
+			feedback.textContent = coverage.categories.filter(c => Object.hasOwn(labels, String(c.id))).map(c => `${labels[String(c.id)]} ${c.count} 项（${Math.ceil(Number(c.bytes) / 1024)} KiB）`).join(' · ') || '未发现可备份配置。';
 		}, 'configure');
 		button('刷新状态', refresh);
 		button('退出登录', async () => { if (window.confirm('解除连接并停止自动备份？云端已有备份不会被删除。')) { await api.disconnect(); list.replaceChildren(); cursor = undefined; } }, 'linked');
@@ -166,10 +270,10 @@ export class BackupSection implements SettingsSection {
 			const result = await api.list(next ? cursor : undefined);
 			cursor = result.cursor;
 			if (!next) { list.replaceChildren(); }
-			if (!next && result.items.length === 0 && !cursor) { list.textContent = '没有云端配置备份。'; }
+			if (!next && result.items.length === 0 && !cursor) { list.textContent = '没有云端备份。'; }
 			for (const item of result.items) {
 				const row = document.createElement('p');
-				row.textContent = `${item.createdAtMs ? new Date(Number(item.createdAtMs)).toLocaleString() : item.snapshotId} · ${Math.round(Number(item.size) / 1024)} KB `;
+				row.textContent = `${item.createdAtMs ? new Date(Number(item.createdAtMs)).toLocaleString() : item.snapshotId} · 备份入口文件 ${Math.ceil(Number(item.size) / 1024)} KiB `;
 				const restore = document.createElement('button');
 				restore.textContent = '恢复';
 				restore.onclick = async () => {
@@ -177,8 +281,13 @@ export class BackupSection implements SettingsSection {
 					pending = true;
 					try {
 						const preview = await api.previewRestore(String(item.snapshotId));
-						if (window.confirm(String(preview.summary))) { await api.confirmRestore(String(preview.restoreId)); await refresh(); }
-					} catch (e) { status.textContent = typeof e === 'string' ? e : '恢复失败'; }
+						if (window.confirm(String(preview.summary))) {
+							feedback.textContent = '正在下载并校验备份…';
+							await api.confirmRestore(String(preview.restoreId));
+							feedback.textContent = '恢复完成，请重启 SideX。';
+							await refresh();
+						}
+					} catch (e) { feedback.textContent = typeof e === 'string' ? e : '恢复失败'; }
 					finally { pending = false; }
 				};
 				row.appendChild(restore); list.appendChild(row);
