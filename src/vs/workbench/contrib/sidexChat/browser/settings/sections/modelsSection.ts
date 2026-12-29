@@ -35,6 +35,7 @@ export class ModelsSection implements SettingsSection {
 	private _container: HTMLElement | null = null;
 	private _enabledIds: Set<string> = new Set();
 	private _customModels: string[] = [];
+	private _needsRegistryMigration = false;
 	/** Display names, where the provider gave one. Keyed by model id. */
 	private _modelNames: Map<string, string> = new Map();
 	private _providerCatalog: ProviderCatalogEntry[] = [];
@@ -42,6 +43,8 @@ export class ModelsSection implements SettingsSection {
 	private _addingCustom = false;
 	private _addModelProvider = '';
 	private _enabledListContainer: HTMLElement | null = null;
+	private _disableAllButton: HTMLButtonElement | null = null;
+	private _modelSaveError: HTMLElement | null = null;
 	private _apiKeysContainer: HTMLElement | null = null;
 	private _discoveryContainer: HTMLElement | null = null;
 	private _customRowContainer: HTMLElement | null = null;
@@ -81,6 +84,7 @@ export class ModelsSection implements SettingsSection {
 			if (Array.isArray(arr)) { this._enabledIds = new Set(arr); }
 		} catch { /* nothing enabled yet */ }
 
+		let registryLoaded = false;
 		try {
 			const raw = await this._invoke('settings_get', { section: 'sidex.models.custom' });
 			const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -94,12 +98,16 @@ export class ModelsSection implements SettingsSection {
 					if (name) { this._modelNames.set(id, name); }
 				}
 			}
-		} catch { /* empty */ }
+			registryLoaded = arr == null || Array.isArray(arr);
+		} catch { /* Never overwrite an unreadable registry with the enabled subset. */ }
 
 		// Union in anything enabled that isn't in the registry (e.g. carried
 		// over from an older build) so an enabled model never disappears from the list.
 		for (const id of this._enabledIds) {
-			if (!this._customModels.includes(id)) { this._customModels.push(id); }
+			if (!this._customModels.includes(id)) {
+				this._customModels.push(id);
+				this._needsRegistryMigration = registryLoaded;
+			}
 		}
 
 		try {
@@ -121,14 +129,28 @@ export class ModelsSection implements SettingsSection {
 		const section = document.createElement('div');
 
 		const title = document.createElement('div');
-		title.className = 'sidex-settings-section-title';
+		title.className = 'sidex-settings-section-title sidex-settings-models-title';
 		title.textContent = 'Models';
+		const disableAll = document.createElement('button');
+		disableAll.type = 'button';
+		disableAll.className = 'sidex-settings-btn';
+		disableAll.textContent = 'Disable All';
+		disableAll.title = 'Disable all models, including those hidden by search';
+		disableAll.addEventListener('click', () => void this._changeEnabledModels(new Set()));
+		this._disableAllButton = disableAll;
+		title.appendChild(disableAll);
 		section.appendChild(title);
 
 		const desc = document.createElement('div');
 		desc.className = 'sidex-settings-row-description sidex-settings-section-desc';
 		desc.textContent = 'Add the model IDs your providers serve. Nothing is enabled until you add it here.';
 		section.appendChild(desc);
+
+		this._modelSaveError = document.createElement('div');
+		this._modelSaveError.className = 'sidex-settings-section-desc sidex-settings-model-error';
+		this._modelSaveError.setAttribute('role', 'alert');
+		this._modelSaveError.hidden = true;
+		section.appendChild(this._modelSaveError);
 
 		const card = document.createElement('div');
 		card.className = 'sidex-settings-card';
@@ -178,6 +200,9 @@ export class ModelsSection implements SettingsSection {
 	}
 
 	private _renderEnabledModels(container: HTMLElement): void {
+		if (this._disableAllButton) {
+			this._disableAllButton.disabled = !this._invoke || this._enabledIds.size === 0;
+		}
 		container.innerHTML = '';
 		for (const id of this._customModels) {
 			container.appendChild(this._buildModelRow(id));
@@ -189,6 +214,8 @@ export class ModelsSection implements SettingsSection {
 			empty.textContent = 'No models added yet. Add a model ID below to enable it.';
 			container.appendChild(empty);
 		}
+		const query = this._container?.querySelector<HTMLInputElement>('.sidex-settings-model-search input')?.value;
+		if (query) { this._onSearch(query); }
 	}
 
 	private _buildModelRow(id: string): HTMLElement {
@@ -227,13 +254,9 @@ export class ModelsSection implements SettingsSection {
 		toggle.className = 'sidex-settings-toggle' + (isOn ? ' on' : '');
 		toggle.addEventListener('click', (e) => {
 			e.stopPropagation();
-			if (this._enabledIds.has(id)) {
-				this._enabledIds.delete(id);
-			} else {
-				this._enabledIds.add(id);
-			}
-			this._saveEnabledModels();
-			if (this._enabledListContainer) { this._renderEnabledModels(this._enabledListContainer); }
+			const next = new Set(this._enabledIds);
+			if (isOn) { next.delete(id); } else { next.add(id); }
+			void this._changeEnabledModels(next);
 		});
 		row.appendChild(toggle);
 
@@ -998,18 +1021,35 @@ export class ModelsSection implements SettingsSection {
 			return name ? { id, name } : id;
 		});
 		await this._invoke('settings_update', { key: 'sidex.models.custom', value, scope: 'user' });
+		this._needsRegistryMigration = false;
 	}
 
-	private async _saveEnabledModels(): Promise<void> {
-		if (!this._invoke) { return; }
+	private async _changeEnabledModels(next: Set<string>): Promise<void> {
+		const list = this._enabledListContainer;
+		const error = this._modelSaveError;
+		if (!this._invoke || !list || list.inert || !this._disableAllButton || !error) { return; }
+		list.inert = true;
+		this._disableAllButton.disabled = true;
+		error.hidden = true;
 		try {
-			// Store as a real JSON array (not a stringified string) so every
-			// reader — Rust models_get_enabled, the chat service, this panel —
-			// sees the same type.
-			await this._invoke('settings_update', { key: 'sidex.models.enabled', value: [...this._enabledIds], scope: 'user' });
-			// Tell the chat service to re-filter its model list immediately
-			window.dispatchEvent(new CustomEvent('sidex-models-changed'));
-		} catch (e) { console.error('Failed to save enabled models:', e); }
+			// Older profiles may only record an ID in the enabled list. Keep it available to re-enable.
+			if (this._needsRegistryMigration) { await this._saveCustomModels(); }
+			await this._saveEnabledModels(next);
+		} catch (e) {
+			error.textContent = 'Could not save model selection. Try again.';
+			error.hidden = false;
+			console.error('Failed to save enabled models:', e);
+		} finally {
+			list.inert = false;
+			this._renderEnabledModels(list);
+		}
+	}
+
+	private async _saveEnabledModels(enabled = this._enabledIds): Promise<void> {
+		if (!this._invoke) { return; }
+		await this._invoke('settings_update', { key: 'sidex.models.enabled', value: [...enabled], scope: 'user' });
+		this._enabledIds = enabled;
+		window.dispatchEvent(new CustomEvent('sidex-models-changed'));
 	}
 
 	private async _addCustomModel(id: string): Promise<void> {

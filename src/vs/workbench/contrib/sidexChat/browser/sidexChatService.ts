@@ -2042,6 +2042,13 @@ ${prompt}`,
 	private _doFetchServerInfo(generation = ++this._modelRequestGeneration): Promise<void> {
 		const httpUrl = this._serverUrl.replace(/^ws/, 'http');
 		const tauriInvoke = (globalThis as { __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } }).__TAURI_INTERNALS__?.invoke;
+		const readSetting = async (section: string): Promise<unknown> => {
+			if (!tauriInvoke) { return null; }
+			try {
+				const raw = await tauriInvoke('settings_get', { section });
+				return typeof raw === 'string' ? JSON.parse(raw) : raw;
+			} catch { return null; }
+		};
 
 		return Promise.all([
 			fetch(httpUrl + '/v1/models').then(r => {
@@ -2052,23 +2059,10 @@ ${prompt}`,
 				console.warn('[SideX-AI] model catalog request failed');
 				return [];
 			}),
-			tauriInvoke
-				? tauriInvoke('settings_get', { section: 'sidex.models.custom' })
-					.then(raw => {
-						if (typeof raw === 'string') { try { return JSON.parse(raw); } catch { return null; } }
-						return raw;
-					})
-					.catch(() => null)
-				: Promise.resolve(null),
-			tauriInvoke
-				? tauriInvoke('settings_get', { section: 'sidex.general' })
-					.then(raw => {
-						if (typeof raw === 'string') { try { return JSON.parse(raw); } catch { return null; } }
-						return raw;
-					})
-					.catch(() => null)
-				: Promise.resolve(null),
-		]).then(([allModels, customRaw, generalRaw]) => {
+			readSetting('sidex.models.custom'),
+			readSetting('sidex.models.enabled'),
+			readSetting('sidex.general'),
+		]).then(([allModels, customRaw, enabledRaw, generalRaw]) => {
 			if (generation !== this._modelRequestGeneration) { return; }
 
 			let defaultModelId = SidexChatService.DEFAULT_MODEL;
@@ -2099,10 +2093,11 @@ ${prompt}`,
 				}
 			}
 
-			// The server list is live from each connected provider (Claude,
-			// Codex, Ollama, …). Do not filter it down to a hardcoded ID
-			// allowlist — that hides new snapshots the moment a provider
-			// ships them. Custom IDs the user typed are already merged above.
+			// An unset preference keeps live discovery. An explicit [] disables every model.
+			if (Array.isArray(enabledRaw)) {
+				const enabled = new Set(enabledRaw);
+				models = models.filter(m => enabled.has(m.id));
+			}
 			if (!models.some(m => m.id === this._serverModel)) {
 				const preferred = models.find(m => m.id === defaultModelId)
 					|| models.find(m => /sonnet/i.test(m.id))

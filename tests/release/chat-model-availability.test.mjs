@@ -20,17 +20,33 @@ test('chat model test harness extracts the service method from Windows CRLF sour
   assert.ok(!method.includes('export function contextWindowForModel'));
 });
 
-function harness(models, fetchModels = async()=>({ok:true,json:async()=>models})) {
+function harness(models, fetchModels = async()=>({ok:true,json:async()=>models}), settings) {
   const method=extractServerInfoMethod(source);
   const code=ts.transpileModule(`class SidexChatService { static DEFAULT_MODEL='anthropic/old'; static MODEL_STORAGE_KEY='model'; ${method} }`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
   const storage={getItem:()=> 'anthropic/old',setItem:()=>{}};
-  const Chat=new Function('fetch','localStorage','contextWindowForModel',`${code}; return SidexChatService;`)(fetchModels,storage,()=>128000);
+  const desktop = settings ? { __TAURI_INTERNALS__: { invoke: async (_, {section}) => settings[section] ?? null } } : {};
+  const Chat=new Function('fetch','localStorage','contextWindowForModel','globalThis',`${code}; return SidexChatService;`)(fetchModels,storage,()=>128000,desktop);
   const chat=new Chat(); chat._serverUrl='ws://127.0.0.1:7433'; chat._serverModel='anthropic/old'; chat._availableModels=[]; chat._modelRequestGeneration=0;
   let publish;
   const notified=new Promise(resolve=>publish=resolve);
   chat._onDidChangeModels={fire:items=>publish({items,selected:chat._serverModel})};
   return {chat,notified};
 }
+
+test('Disable All clears live and custom chat models, and re-enabling only restores the selected model', async () => {
+  const settings = { 'sidex.models.custom': [{ id: 'custom/test', name: 'Custom' }] };
+  const {chat} = harness([{id:'openrouter/live',name:'Live',provider:'openrouter'}], undefined, settings);
+  await chat._doFetchServerInfo();
+  assert.deepEqual(chat._availableModels.map(m => m.id), ['openrouter/live', 'custom/test']);
+  settings['sidex.models.enabled'] = [];
+  await chat._doFetchServerInfo();
+  assert.deepEqual(chat._availableModels, []);
+  assert.equal(chat._serverModel, '');
+  settings['sidex.models.enabled'] = JSON.stringify(['custom/test']);
+  await chat._doFetchServerInfo();
+  assert.deepEqual(chat._availableModels.map(m => m.id), ['custom/test']);
+  assert.equal(chat._serverModel, 'custom/test');
+});
 test('model refresh selects a live model before notifying the chat UI',async()=>{
   const {chat,notified}=harness([{id:'openai/test-model',name:'Test',provider:'openai'}]);
   chat._doFetchServerInfo();

@@ -552,6 +552,22 @@ const SETTINGS_CSS = `
 /* ============================================================
    MODEL LIST
    ============================================================ */
+.sidex-settings-models-title {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 8px;
+	padding-right: 40px;
+}
+.sidex-settings-models-title .sidex-settings-btn:disabled {
+	cursor: default;
+	opacity: 0.5;
+	background: transparent;
+}
+.sidex-settings-model-error {
+	color: var(--vscode-errorForeground, #f85149);
+}
 .sidex-settings-model-item {
 	position: relative;
 	display: flex;
