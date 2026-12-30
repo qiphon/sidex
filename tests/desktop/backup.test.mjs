@@ -3,7 +3,7 @@ import { expect, test } from 'bun:test';
 import { chromium } from 'playwright';
 import { installDesktop } from './workbench.mjs';
 
-test('Baidu backup uses native pickers and saves the chosen scope and minute interval', async () => {
+async function withBackup(check) {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || Bun.which('chromium') || undefined });
   try {
     const page = await browser.newPage({viewport:{width:1200,height:850}});
@@ -29,6 +29,7 @@ test('Baidu backup uses native pickers and saves the chosen scope and minute int
         switch (cmd) {
           case 'backup_status': return { linked, authConfigured:true, cloudAvailable:linked, keyConfigured:linked };
           case 'backup_options': return options;
+          case 'backup_list': return { items:[{ snapshotId:'entry', size:4096 }] };
           case 'backup_begin_auth':
             if (args.device !== true) throw Error('unexpected redirect login');
             return { attemptId:'a' + ++attempts, userCode:'BAIDU-' + attempts, retryAfterMs:5000, deviceCode:'never-render' };
@@ -48,9 +49,74 @@ test('Baidu backup uses native pickers and saves the chosen scope and minute int
     });
     const box = page.locator('#section-backup');
     const button = name => box.getByRole('button', {name,exact:true});
+    await button('登录百度网盘').waitFor();
+    await check({page, box, button});
+  } finally { await browser.close(); }
+}
+
+async function checkButtons(root) {
+  const problems = await root.evaluate(panel => {
+    // Sample the computed colors, including color-mix(), in sRGB.
+    const context = document.createElement('canvas').getContext('2d', {willReadFrequently:true});
+    const surface = getComputedStyle(panel).getPropertyValue('--vscode-sideBar-background');
+    function paint(color) {
+      context.fillStyle = color;
+      context.fillRect(0, 0, 1, 1);
+      const [r,g,b] = context.getImageData(0,0,1,1).data;
+      const linear = v => v <= 10 ? v / 3294.6 : ((v / 255 + 0.055) / 1.055) ** 2.4;
+      return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+    }
+    const errors = [];
+    if (panel.scrollWidth > panel.clientWidth) errors.push('horizontal overflow');
+    for (const b of panel.querySelectorAll('button')) {
+      if (!b.getClientRects().length) continue;
+      const style = getComputedStyle(b);
+      paint(surface);
+      const bg = paint(style.backgroundColor);
+      const fg = paint(style.webkitTextFillColor || style.color);
+      const contrast = (Math.max(fg,bg) + 0.05) / (Math.min(fg,bg) + 0.05);
+      if (contrast < 4.5 || style.opacity !== '1' || parseFloat(style.fontSize) < 13 ||
+          b.offsetHeight < 32 || b.scrollWidth > b.clientWidth || b.scrollHeight > b.clientHeight) {
+        errors.push([b.textContent, style.fontSize, b.offsetHeight, style.opacity, contrast]);
+      }
+    }
+    return errors;
+  });
+  expect(problems).toEqual([]);
+}
+
+test('backup buttons remain legible in dark, light and narrow layouts', () => withBackup(async ({page, box, button}) => {
+  expect(await button('立即备份').isDisabled()).toBe(true);
+  await box.locator('summary').click();
+  await page.addStyleTag({content: `
+    #section-backup button { transition: none; }
+    #section-backup {
+      --vscode-foreground: #abb2bf;
+      --vscode-sideBar-background: #21252b;
+      --vscode-button-background: #0e639c;
+      --vscode-button-foreground: white;
+    }
+  `});
+  await checkButtons(box);
+  await page.addStyleTag({content: `
+    #section-backup {
+      width: 340px;
+      --vscode-foreground: #333;
+      --vscode-sideBar-background: #f3f3f3;
+      --vscode-button-background: #005fb8;
+    }
+  `});
+  await checkButtons(box);
+  await button('登录百度网盘').focus();
+  await page.keyboard.press('Tab');
+  expect(await box.locator('button:focus-visible').count()).toBe(1);
+}),60000);
+
+test('Baidu backup uses native pickers and saves the chosen scope and minute interval', () => withBackup(async ({page, box, button}) => {
     await button('登录百度网盘').click({timeout:4000});
     const dialog = page.getByRole('dialog', {name:'登录百度网盘'});
     await dialog.getByText('BAIDU-1', {exact:true}).waitFor({timeout:4000});
+    await checkButtons(dialog);
     expect(await dialog.textContent()).not.toContain('never-render');
     expect(await dialog.textContent()).toContain('应用目录');
     await dialog.getByRole('button',{name:'打开百度授权页'}).click();
@@ -73,6 +139,7 @@ test('Baidu backup uses native pickers and saves the chosen scope and minute int
     expect(await box.textContent()).not.toContain('never-render');
     await button('添加文件夹').click();
     await box.getByText('/chosen/用户数据', {exact:true}).waitFor();
+    await checkButtons(box);
     const interval = box.getByRole('spinbutton');
     await interval.fill('0');
     await button('保存范围和频率').click();
@@ -85,5 +152,7 @@ test('Baidu backup uses native pickers and saves the chosen scope and minute int
       .toEqual({settings:true,extensions:false,intervalMinutes:37});
     await button('移除').click();
     await box.getByText('/chosen/用户数据', {exact:true}).waitFor({state:'detached'});
-  } finally { await browser.close(); }
-},45000);
+    await button('查看历史备份').click();
+    await button('恢复').waitFor();
+    await checkButtons(box);
+}),60000);

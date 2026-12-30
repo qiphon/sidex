@@ -1,0 +1,220 @@
+/* Keep backup controls scoped to the settings page, including its modal dialog. */
+.sidex-settings-scroll-section.sidex-backup {
+	--backup-surface: var(--vscode-sideBar-background, #22252b);
+	--backup-text: var(--vscode-foreground, #ddd);
+	--backup-muted: color-mix(in srgb, var(--backup-text) 82%, var(--backup-surface));
+	--backup-line: var(--vscode-contrastBorder, color-mix(in srgb, var(--backup-text) 18%, var(--backup-surface)));
+	box-sizing: border-box;
+	padding: 24px 20px 0;
+	gap: 0;
+	font-size: 13px;
+	line-height: 1.6;
+	color: var(--backup-text);
+	overflow-wrap: anywhere;
+}
+
+.sidex-backup h2 {
+	margin: 0 0 6px;
+	font-size: 16px;
+	font-weight: 600;
+}
+
+.sidex-backup p {
+	margin: 0;
+}
+
+.sidex-backup .backup-hint,
+.sidex-backup details p {
+	color: var(--backup-muted);
+}
+
+.sidex-backup fieldset {
+	border: 0;
+	min-width: 0;
+	margin: 22px 0 0;
+	padding: 0;
+}
+
+.sidex-backup legend {
+	box-sizing: border-box;
+	width: 100%;
+	border-top: 1px solid var(--backup-line);
+	padding: 16px 0 10px;
+	font-size: 15px;
+	font-weight: 600;
+}
+
+.sidex-backup .backup-group,
+.sidex-backup .backup-folders,
+.sidex-backup .backup-list {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+.sidex-backup [role="status"]:empty,
+.sidex-backup .backup-list:empty {
+	display: none;
+}
+
+.sidex-backup .backup-row,
+.sidex-backup .backup-actions,
+.sidex-backup .backup-item,
+.sidex-backup .backup-device-code {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+}
+
+.sidex-backup .backup-row {
+	align-items: flex-end;
+	gap: 12px;
+}
+
+.sidex-backup .backup-field {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	flex: 1 1 240px;
+	min-width: 0;
+}
+
+.sidex-backup .backup-field input {
+	box-sizing: border-box;
+	min-width: 0;
+	height: 34px;
+	padding: 5px 10px;
+	border: 1px solid var(--vscode-input-border, var(--backup-line));
+	border-radius: 5px;
+	background: var(--vscode-input-background, var(--backup-surface));
+	color: var(--vscode-input-foreground, var(--backup-text));
+	font: inherit;
+}
+
+.sidex-backup .backup-field input::placeholder {
+	color: var(--backup-muted);
+	opacity: 1;
+}
+
+.sidex-backup .backup-option {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	margin-right: 8px;
+	cursor: pointer;
+}
+
+.sidex-backup .backup-option input {
+	margin: 0;
+	width: 15px;
+	height: 15px;
+	accent-color: var(--vscode-button-background, #0067ac);
+}
+
+/* Override native WebKit button sizing and disabled text fill. */
+.sidex-backup .sidex-settings-btn {
+	-webkit-appearance: none;
+	appearance: none;
+	box-sizing: border-box;
+	min-height: 34px;
+	max-width: 100%;
+	padding: 5px 13px;
+	white-space: normal;
+	font: inherit;
+	font-size: 14px;
+	font-weight: 500;
+	line-height: 1.5;
+	border-color: var(--backup-line);
+	background: color-mix(in srgb, var(--backup-text) 11%, var(--backup-surface));
+	color: var(--backup-text);
+	-webkit-text-fill-color: currentColor;
+}
+
+.sidex-backup .backup-row > .sidex-settings-btn {
+	min-width: min(144px, 100%);
+}
+
+.sidex-backup .sidex-settings-btn:enabled:hover {
+	background: color-mix(in srgb, var(--backup-text) 19%, var(--backup-surface));
+}
+
+.sidex-backup .sidex-settings-btn-primary {
+	background: var(--vscode-button-background, #0067ac);
+	color: var(--vscode-button-foreground, #fff);
+	border-color: var(--vscode-button-border, var(--vscode-contrastBorder, transparent));
+}
+
+.sidex-backup .sidex-settings-btn-primary:enabled:hover {
+	background: var(--vscode-button-hoverBackground, #005790);
+}
+
+.sidex-backup .sidex-settings-btn:disabled,
+.sidex-backup .backup-field input:disabled {
+	opacity: 1;
+	background: var(--backup-surface);
+	border-color: var(--backup-line);
+	color: var(--backup-muted);
+	-webkit-text-fill-color: currentColor;
+	cursor: not-allowed;
+}
+
+.sidex-backup summary {
+	cursor: pointer;
+	width: fit-content;
+	color: var(--vscode-textLink-foreground, var(--backup-text));
+}
+
+.sidex-backup details p {
+	margin: 8px 0;
+}
+
+.sidex-backup .backup-folders {
+	margin-top: 6px;
+}
+
+.sidex-backup .backup-item {
+	justify-content: space-between;
+}
+
+.sidex-backup .backup-item span {
+	flex: 1;
+	min-width: 0;
+}
+
+.sidex-backup dialog {
+	box-sizing: border-box;
+	width: min(460px, 100vw - 32px);
+	padding: 22px;
+	border: 1px solid var(--backup-line);
+	border-radius: 8px;
+	box-shadow: 0 8px 32px var(--vscode-widget-shadow, #0005);
+	background: var(--backup-surface);
+	color: var(--backup-text);
+	font: inherit;
+}
+
+.sidex-backup dialog::backdrop {
+	background: rgb(0 0 0 / 42%);
+}
+
+.sidex-backup .backup-device-code {
+	margin: 16px 0;
+	padding: 12px;
+	justify-content: space-between;
+	border: 1px solid var(--backup-line);
+	border-radius: 6px;
+	background: var(--vscode-input-background, var(--backup-surface));
+}
+
+.sidex-backup .backup-device-code code {
+	font-size: 22px;
+	letter-spacing: 2px;
+	-webkit-user-select: all;
+	user-select: all;
+}
+
+.sidex-backup dialog .backup-actions {
+	margin-top: 20px;
+	justify-content: flex-end;
+}
