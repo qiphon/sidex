@@ -187,7 +187,7 @@ type StreamOptions struct {
 	// Effort is none|low|medium|high|ultra from the chat slider. When set it
 	// wins over ThinkingBudget for providers that take a named level.
 	Effort string
-	// MaxTokensOverride forces a specific max_tokens (clamped to the model's
+	// MaxTokensOverride forces a specific output limit (clamped to the model's
 	// ceiling). Used by error recovery to escalate after truncated output.
 	MaxTokensOverride int
 	// SessionID is the stable conversation id. For an Anthropic CLI login it is
@@ -202,7 +202,7 @@ func (c *Client) StreamChat(messages []Message, tools []ToolDef, systemPrompt st
 	return c.StreamChatWithOptions(messages, tools, systemPrompt, nil, onChunk)
 }
 
-// StreamChatWithOptions streams a chat completion via OpenRouter (OpenAI-compatible SSE).
+// StreamChatWithOptions streams a chat completion using the configured provider.
 func (c *Client) StreamChatWithOptions(messages []Message, tools []ToolDef, systemPrompt string, opts *StreamOptions, onChunk func(StreamChunk)) error {
 	// Anthropic's own API is not OpenAI-shaped; it needs the Messages API.
 	if c.provider == "" {
@@ -228,55 +228,32 @@ func (c *Client) StreamChatWithOptions(messages []Message, tools []ToolDef, syst
 
 	// Respect each model's real output ceiling instead of a fixed 16384,
 	// which over-budgets small models (provider 4xx) and under-uses big ones.
-	maxTokens := 16384
-	if mo := cost.MaxOutputForModel(c.model); mo > 0 {
-		maxTokens = mo
-		// Keep latency sane: even 64k-output models rarely need more than 32k
-		// in an agent loop turn.
-		if maxTokens > 32768 {
-			maxTokens = 32768
-		}
+	ceiling := cost.MaxOutputForModel(c.model)
+	if c.usesOpenAIChat() {
+		// WithProviderConfig removes the provider prefix used in the catalog.
+		ceiling = cost.MaxOutputForModel("openai/" + strings.TrimPrefix(c.model, "openai/"))
 	}
-	// Recovery escalation: retry truncated turns with a larger output budget.
+	maxTokens := 16384
+	if ceiling > 0 {
+		maxTokens = min(ceiling, 32768)
+	}
 	if opts != nil && opts.MaxTokensOverride > 0 {
 		maxTokens = opts.MaxTokensOverride
-		if ceiling := cost.MaxOutputForModel(c.model); ceiling > 0 && maxTokens > ceiling {
-			maxTokens = ceiling
+		if ceiling > 0 {
+			maxTokens = min(maxTokens, ceiling)
 		}
 	}
 
-	// Build request body
 	reqBody := map[string]interface{}{
-		"model":       c.model,
-		"messages":    oaiMsgs,
-		"stream":      true,
-		"max_tokens":  maxTokens,
-		"temperature": 0,
+		"model":    c.model,
+		"messages": oaiMsgs,
+		"stream":   true,
 	}
+	c.applyChatParameters(reqBody, c.model, maxTokens, opts)
 
 	if len(tools) > 0 {
 		reqBody["tools"] = tools
 		reqBody["tool_choice"] = "auto"
-	}
-
-	if reasoning := reasoningForOpenAI(c.model, opts); reasoning != nil {
-		budget, _ := reasoning["max_tokens"].(int)
-		total := maxTokens + budget
-		ceiling := cost.MaxOutputForModel(c.model)
-		if ceiling > 0 && total > ceiling {
-			total = ceiling
-		}
-		if budget >= total {
-			budget = total / 2
-			reasoning["max_tokens"] = budget
-		}
-		if budget > 0 {
-			reqBody["reasoning"] = reasoning
-			reqBody["max_tokens"] = total
-		} else {
-			delete(reasoning, "max_tokens")
-			reqBody["reasoning"] = reasoning
-		}
 	}
 
 	body, _ := json.Marshal(reqBody)
@@ -302,6 +279,49 @@ func (c *Client) StreamChatWithOptions(messages []Message, tools []ToolDef, syst
 	}
 
 	return c.parseSSEStream(resp.Body, onChunk)
+}
+
+// Route by the actual service. OpenRouter also serves openai/* model IDs.
+func (c *Client) usesOpenAIChat() bool {
+	return !isOpenAICodex(c) && (c.provider == "openai" || strings.EqualFold(c.baseURL, DirectProviders["openai"]))
+}
+
+func (c *Client) applyChatParameters(reqBody map[string]any, model string, maxTokens int, opts *StreamOptions) {
+	if c.usesOpenAIChat() {
+		// Chat Completions counts both reasoning and visible output in this limit.
+		reqBody["max_completion_tokens"] = maxTokens
+		id := strings.ToLower(strings.TrimPrefix(model, "openai/"))
+		if strings.HasPrefix(id, "gpt-4") || strings.HasPrefix(id, "gpt-3.5") {
+			reqBody["temperature"] = 0
+		} else if opts != nil && (ModelSupportsThinking(id) || strings.HasPrefix(id, "o1") || strings.HasPrefix(id, "gpt-6")) {
+			if effort := ParseEffort(opts.Effort, opts.ThinkingBudget).OpenAIEffort(); effort != "" {
+				reqBody["reasoning_effort"] = effort
+			}
+		}
+		return
+	}
+
+	reqBody["max_tokens"] = maxTokens
+	reqBody["temperature"] = 0
+	if reasoning := reasoningForOpenAI(model, opts); reasoning != nil {
+		budget, _ := reasoning["max_tokens"].(int)
+		total := maxTokens + budget
+		ceiling := cost.MaxOutputForModel(model)
+		if ceiling > 0 && total > ceiling {
+			total = ceiling
+		}
+		if budget >= total {
+			budget = total / 2
+			reasoning["max_tokens"] = budget
+		}
+		if budget > 0 {
+			reqBody["reasoning"] = reasoning
+			reqBody["max_tokens"] = total
+		} else {
+			delete(reasoning, "max_tokens")
+			reqBody["reasoning"] = reasoning
+		}
+	}
 }
 
 func buildOpenAIMessages(messages []Message, systemPrompt string) []map[string]interface{} {

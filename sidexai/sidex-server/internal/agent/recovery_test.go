@@ -118,3 +118,11 @@ func TestRecoveryActionString(t *testing.T) {
 		}
 	}
 }
+
+func TestUnsupportedTokenParameterDoesNotEscalate(t *testing.T) {
+	state := &RecoveryState{}
+	err := fmt.Errorf(`API error 400 from https://api.openai.com/v1: {"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.","param":"max_tokens","code":"unsupported_parameter"}}`)
+	if got := RecoverFromError(err, state); got != RecoveryAbort || state.TokenEscalations != 0 {
+		t.Fatalf("unsupported parameter should not retry: %s, %+v", got, state)
+	}
+}

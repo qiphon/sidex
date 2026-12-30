@@ -59,6 +59,11 @@ func RecoverFromError(err error, state *RecoveryState) RecoveryAction {
 
 	msg := err.Error()
 
+	// A rejected request field cannot be fixed by increasing the output budget.
+	if containsAny(msg, "unsupported_parameter", "unsupported parameter") {
+		return RecoveryAbort
+	}
+
 	// 1. Prompt too long / 413 → compact context
 	if containsAny(msg, "prompt is too long", "maximum context length", "413", "too many tokens", "Request too large") {
 		return RecoveryCompact

@@ -140,31 +140,34 @@ func buildQwenFIMPrompt(req CompletionRequest) string {
 	return sb.String()
 }
 
-// Complete sends a fill-in-the-middle completion request via OpenRouter.
+// Complete sends a fill-in-the-middle completion request via the configured completion service.
 func (c *Client) Complete(ctx context.Context, req CompletionRequest, model string, maxTokens int) (CompletionResponse, error) {
 	if completionServerURL() != "" {
 		return c.CompleteVLLM(ctx, req, maxTokens)
 	}
-	return c.completeOpenRouter(ctx, req, model, maxTokens)
+	return c.completeChat(ctx, req, model, maxTokens)
 }
 
-// completeOpenRouter uses OpenRouter's OpenAI-compatible API for completions.
-func (c *Client) completeOpenRouter(ctx context.Context, req CompletionRequest, model string, maxTokens int) (CompletionResponse, error) {
+// completeChat uses the configured Chat Completions endpoint.
+func (c *Client) completeChat(ctx context.Context, req CompletionRequest, model string, maxTokens int) (CompletionResponse, error) {
 	if model == "" {
-		model = "anthropic/claude-haiku-3.5"
+		model = HaikuModelID
+		if c.usesOpenAIChat() {
+			model = c.model
+		}
 	}
 
 	prompt := buildFIMPrompt(req)
 
-	body, _ := json.Marshal(map[string]interface{}{
-		"model":       model,
-		"max_tokens":  maxTokens,
-		"temperature": 0,
+	reqBody := map[string]any{
+		"model": model,
 		"messages": []map[string]interface{}{
 			{"role": "system", "content": "You are a code completion engine. Output ONLY the code that should replace the [MASK]. No explanations, no markdown fences, no comments about the code. Just the raw code completion."},
 			{"role": "user", "content": prompt},
 		},
-	})
+	}
+	c.applyChatParameters(reqBody, model, maxTokens, nil)
+	body, _ := json.Marshal(reqBody)
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
@@ -181,7 +184,7 @@ func (c *Client) completeOpenRouter(ctx context.Context, req CompletionRequest, 
 
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(resp.Body)
-		return CompletionResponse{}, fmt.Errorf("OpenRouter API error %d: %s", resp.StatusCode, sanitizeAPIErrorBody(resp.StatusCode, b))
+		return CompletionResponse{}, fmt.Errorf("Chat Completions API error %d: %s", resp.StatusCode, sanitizeAPIErrorBody(resp.StatusCode, b))
 	}
 
 	var result struct {
@@ -228,5 +231,5 @@ func buildFIMPrompt(req CompletionRequest) string {
 func (c *Client) CompleteWithTimeout(req CompletionRequest, timeout time.Duration) (CompletionResponse, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return c.Complete(ctx, req, HaikuModelID, 200)
+	return c.Complete(ctx, req, "", 200)
 }
