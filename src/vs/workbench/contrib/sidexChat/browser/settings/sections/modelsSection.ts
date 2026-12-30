@@ -229,10 +229,15 @@ export class ModelsSection implements SettingsSection {
 		if (this._disableAllButton) {
 			this._disableAllButton.disabled = !this._invoke || this._enabledIds.size === 0;
 		}
-		container.innerHTML = '';
+		// Group only the displayed rows. Keep the saved registry order within each group.
+		const enabled = document.createDocumentFragment();
+		const disabled = document.createDocumentFragment();
 		for (const id of this._customModels) {
-			container.appendChild(this._buildModelRow(id));
+			const isOn = this._enabledIds.has(id);
+			const group = isOn ? enabled : disabled;
+			group.appendChild(this._buildModelRow(id, isOn));
 		}
+		container.replaceChildren(enabled, disabled);
 		if (this._customModels.length === 0) {
 			const empty = document.createElement('div');
 			empty.className = 'sidex-settings-row-description';
@@ -244,7 +249,7 @@ export class ModelsSection implements SettingsSection {
 		if (query) { this._onSearch(query); }
 	}
 
-	private _buildModelRow(id: string): HTMLElement {
+	private _buildModelRow(id: string, isOn: boolean): HTMLElement {
 		const row = document.createElement('div');
 		row.className = 'sidex-settings-model-item';
 		const displayName = this._modelNames.get(id);
@@ -275,7 +280,6 @@ export class ModelsSection implements SettingsSection {
 		});
 		row.appendChild(trash);
 
-		const isOn = this._enabledIds.has(id);
 		const toggle = document.createElement('div');
 		toggle.className = 'sidex-settings-toggle' + (isOn ? ' on' : '');
 		toggle.addEventListener('click', (e) => {

@@ -3,13 +3,13 @@ import { expect, test } from 'bun:test';
 import { chromium } from 'playwright';
 import { installDesktop } from './workbench.mjs';
 
-test('Disable All includes filtered models, preserves the registry and allows re-enabling one model', async () => {
+test('Enabled models appear first, and Disable All includes filtered models without reordering the registry', async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || Bun.which('chromium') || undefined });
   try {
     const page = await browser.newPage();
     const origin = 'https://tauri.localhost/';
-    const custom = [{ id: 'openai/a', name: 'Alpha' }, 'local/b', 'local/c'];
-    const settings = { 'sidex.models.custom': custom, 'sidex.models.enabled': ['openai/a', 'local/b'] };
+    const custom = ['local/c', { id: 'openai/a', name: 'Alpha' }, 'local/b'];
+    const settings = { 'sidex.models.custom': custom, 'sidex.models.enabled': ['local/b', 'openai/a'] };
     const writes = [];
     let rejectSave = true;
     let rejectRegistryRead = false;
@@ -29,6 +29,7 @@ test('Disable All includes filtered models, preserves the registry and allows re
     });
     const section = page.locator('#section-models');
     const rows = section.locator('.sidex-settings-model-item');
+    const visibleIds = () => rows.filter({ visible: true }).evaluateAll(items => items.map(item => item.dataset.modelId));
     const enabled = rows.locator('.sidex-settings-toggle.on');
     const disable = section.getByRole('button', { name: 'Disable All', exact: true });
     async function openModels() {
@@ -52,6 +53,10 @@ test('Disable All includes filtered models, preserves the registry and allows re
     expect(await enabled.count()).toBe(2);
     expect(await disable.count()).toBe(1);
     const search = section.getByPlaceholder('Search your models');
+    // Keep registry order within each group, even when models were enabled in reverse order.
+    expect(await visibleIds()).toEqual(['openai/a', 'local/b', 'local/c']);
+    await search.fill('local/');
+    expect(await visibleIds()).toEqual(['local/b', 'local/c']);
     await search.fill('alpha');
     await disable.click();
     await section.getByRole('alert').waitFor({ timeout: 3000 });
@@ -68,10 +73,12 @@ test('Disable All includes filtered models, preserves the registry and allows re
     await openModels();
     expect(await disable.isDisabled()).toBe(true);
     expect(await rows.count()).toBe(3);
+    expect(await visibleIds()).toEqual(['local/c', 'openai/a', 'local/b']);
     expect(await enabled.count()).toBe(0);
     await rows.filter({ hasText: 'Alpha' }).locator('.sidex-settings-toggle').click();
     await page.waitForFunction(() => window.changes === 1);
     expect(await disable.isEnabled()).toBe(true);
+    expect(await visibleIds()).toEqual(['openai/a', 'local/c', 'local/b']);
     expect(settings['sidex.models.enabled']).toEqual(['openai/a']);
     expect(settings['sidex.models.custom']).toEqual(custom);
 
