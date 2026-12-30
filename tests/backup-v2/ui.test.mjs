@@ -114,3 +114,11 @@ test('Baidu manual credentials accept the registered application directory', asy
   await api.configureApp('app','secret','编辑器配置');
   assert.deepEqual(calls, [['backup_configure_app',{appKey:'app',secretKey:'secret',appName:'编辑器配置'}]]);
 });
+
+test('file backups expose skipped counts for preview and manual runs without source paths', async () => {
+  const api = new BackupPlatformClient(async cmd => cmd === 'backup_coverage'
+    ? { schemaVersion: 2, categories: [], excluded: 2, paths: ['/private'] }
+    : { state: 'success', excluded: 2, paths: ['/private'] });
+  assert.deepEqual(await api.coverage(), { schemaVersion: 2, categories: [], excluded: 2 });
+  assert.deepEqual(await api.runNow(), { state: 'success', excluded: 2 });
+});

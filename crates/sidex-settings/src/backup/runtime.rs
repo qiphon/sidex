@@ -800,10 +800,12 @@ impl BackupRuntime {
             .link(self.account.clone().ok_or("请先登录百度网盘")?);
         let mut config = None;
         let mut files = None;
+        let mut excluded = 0;
         let digest = if let Some(opts) = &self.options {
             self.scheduler.scanned(current);
             let snapshot = Snapshot::collect(&self.sources, opts.settings, opts.extensions)
                 .inspect_err(|e| self.error = Some(e.clone()))?;
+            excluded = snapshot.skipped;
             let digest = snapshot.digest()?;
             files = Some(snapshot);
             digest
@@ -828,7 +830,7 @@ impl BackupRuntime {
                 if files.is_some() {
                     self.save()?;
                 }
-                return Ok(json!({"state":"unchanged"}));
+                return Ok(json!({"state":"unchanged","excluded":excluded}));
             }
             Decision::RetryAt(at) | Decision::WaitUntil(at) => {
                 return Ok(json!({"state":"waiting","retryAtMs":at}))
@@ -864,7 +866,7 @@ impl BackupRuntime {
             if result.is_ok() { "ready" } else { "failed" }
         );
         result?;
-        Ok(json!({"jobId":job_id,"state":"success"}))
+        Ok(json!({"jobId":job_id,"state":"success","excluded":excluded}))
     }
     pub fn list(&mut self, cursor: Option<String>) -> Result<Value, String> {
         let mut client = self.client()?;
@@ -998,6 +1000,43 @@ mod baidu_config_tests {
             Ok(())
         }
     }
+    #[cfg(unix)]
+    #[test]
+    fn linked_legacy_source_does_not_block_scheduled_or_manual_scans() {
+        let t = tempfile::tempdir().unwrap();
+        let installed = t.path().join("extensions");
+        let legacy = t.path().join("legacy");
+        std::fs::create_dir(&installed).unwrap();
+        std::fs::write(installed.join("file"), b"content").unwrap();
+        let mut r = BackupRuntime::new(t.path().join("config"), Box::new(Memory::default()));
+        r.set_extension_sources(installed.clone(), Some(legacy.clone()), vec![]);
+        r.set_options(false, true, 5).unwrap();
+        r.configure_app("demo-app", "demo-secret").unwrap();
+        r.store_grant("account".into(), "fixture", None, now() + 60_000)
+            .unwrap();
+        r.configure_key("test-password").unwrap();
+        r.enable(true).unwrap();
+
+        // Seed the last uploaded digest locally so neither tick needs a network request.
+        let digest = Snapshot::collect(&r.sources, false, true)
+            .unwrap()
+            .digest()
+            .unwrap();
+        r.scheduler.changed(digest, now());
+        let Decision::Start { job_id, .. } = r.scheduler.decide(now(), true, Trigger::Manual)
+        else {
+            panic!("expected a new backup");
+        };
+        r.scheduler.complete(&job_id, true, now()).unwrap();
+        std::os::unix::fs::symlink(installed, legacy).unwrap();
+        for manual in [false, true] {
+            let result = r.tick(manual).unwrap();
+            assert_eq!(result["state"], "unchanged");
+            assert_eq!(result["excluded"], 1);
+            assert!(r.status()["errorCode"].is_null());
+        }
+    }
+
     fn start_device(r: &mut BackupRuntime) -> String {
         r.configure_app("test+app", "secret-123").unwrap();
         let response = r

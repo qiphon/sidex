@@ -31,6 +31,8 @@ async function withBackup(check) {
           case 'backup_configure_app': appName = args.appName; return;
           case 'backup_status': return { appName, linked, authConfigured:true, cloudAvailable:linked, keyConfigured:linked };
           case 'backup_options': return options;
+          case 'backup_coverage': return { schemaVersion:2, categories:[{id:'extensions', count:3, bytes:500}], excluded:2 };
+          case 'backup_run_now': return { state:'success', excluded:1 };
           case 'backup_list': return { items:[{ snapshotId:'entry', size:4096 }] };
           case 'backup_begin_auth':
             if (args.device !== true) throw Error('unexpected redirect login');
@@ -182,4 +184,13 @@ test('Baidu backup uses native pickers and saves the chosen scope and minute int
     await button('查看历史备份').click();
     await button('恢复').waitFor();
     await checkButtons(box);
+}),60000);
+
+test('backup scope and manual upload show how many entries were skipped', () => withBackup(async ({box, button}) => {
+  await button('选择配置文件登录').click();
+  await box.getByText(/已连接/).first().waitFor();
+  await button('查看备份范围').click();
+  await box.getByText(/扩展 3 项.*已跳过 2 项/).waitFor({timeout:3000});
+  await button('立即备份').click();
+  await box.getByText(/备份已加密上传.*已跳过 1 项/).waitFor({timeout:3000});
 }),60000);

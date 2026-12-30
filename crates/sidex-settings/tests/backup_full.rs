@@ -306,3 +306,65 @@ fn windows_share_scope_and_never_run_two_backup_operations_together() {
     })
     .unwrap();
 }
+
+#[test]
+fn scan_deep_folder_roundtrips_files_and_preserves_siblings() {
+    let t = Temp::new();
+    let folder = t.0.join("data");
+    let nested = format!("{}note.txt", "d/".repeat(140));
+    put(&folder, &nested, b"deep");
+    put(&folder, "z.txt", b"end");
+    let sources = Sources::new(t.0.join("cfg"), t.0.join("ext"), vec![folder]);
+    let snapshot = Snapshot::collect(&sources, false, false).unwrap();
+    assert_eq!(snapshot.coverage()["categories"][2]["count"], 2);
+    let mut parts = BTreeMap::new();
+    let blob = snapshot
+        .pack("test-password", |_, bytes| {
+            let id = parts.len() as u64 + 1;
+            parts.insert(id, bytes.to_vec());
+            Ok(id)
+        })
+        .unwrap();
+    let dest = t.0.join("dest");
+    let targets = Sources::new(t.0.join("cfg"), t.0.join("ext"), vec![dest.clone()]);
+    Preview::open(&blob, "test-password", &targets)
+        .unwrap()
+        .confirm(|_, id| Ok(parts[&id].clone()))
+        .unwrap();
+    assert_eq!(fs::read(dest.join("1-data").join(nested)).unwrap(), b"deep");
+    assert_eq!(fs::read(dest.join("1-data/z.txt")).unwrap(), b"end");
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_skips_linked_sources_without_shadowing_safe_extensions() {
+    use std::os::unix::fs::symlink;
+    let t = Temp::new();
+    let main = t.0.join("extensions");
+    let legacy = t.0.join("legacy");
+    let linked = t.0.join("linked");
+    let outside = t.0.join("outside");
+    put(&outside, "pkg/secret", b"do not read");
+    put(&legacy, "pkg/local", b"ok");
+    symlink(&outside, &main).unwrap();
+    symlink(&outside, legacy.join("link")).unwrap();
+    symlink(&linked, &linked).unwrap();
+    let mut r = BackupRuntime::new(t.0.join("config"), Box::new(Memory::default()));
+    r.set_extension_sources(main, Some(legacy), vec![linked]);
+    r.set_options(false, true, 5).unwrap();
+    let coverage = r.coverage().unwrap();
+    assert_eq!(coverage["excluded"], 3);
+    assert_eq!(coverage["categories"][1]["count"], 1);
+    assert_eq!(coverage["categories"][1]["bytes"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_does_not_claim_success_when_only_source_is_a_link() {
+    let t = Temp::new();
+    let ext = t.0.join("extensions");
+    std::os::unix::fs::symlink(t.0.join("missing"), &ext).unwrap();
+    let sources = Sources::new(t.0.join("cfg"), ext, vec![]);
+    let error = Snapshot::collect(&sources, false, true).err().unwrap();
+    assert!(error.contains("没有可备份") && error.contains("符号链接"));
+}

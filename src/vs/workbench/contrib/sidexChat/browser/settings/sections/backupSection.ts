@@ -3,6 +3,10 @@ import { attachSettingsList } from '../settingsList.js';
 import type { SettingsSection } from '../sidexSettingsPanel.js';
 import { BackupPlatformClient, backupControls } from '../backupPlatformClient.js';
 
+function skippedNotice(count: unknown): string {
+	return typeof count === 'number' && count > 0 ? ` 已跳过 ${count} 项（符号链接、特殊文件或已排除的文件）。` : '';
+}
+
 export class BackupSection implements SettingsSection {
 	private disposed = false;
 	private cancelLogin?: () => void;
@@ -349,11 +353,13 @@ export class BackupSection implements SettingsSection {
 		button(cloudActions, '立即备份', async () => {
 			const result = await api.runNow();
 			feedback.textContent = result.state === 'success' ? '备份已加密上传至百度网盘。' : result.state === 'unchanged' ? '备份内容没有变化，无需重复上传。' : result.state === 'waiting' ? '备份等待重试或调度，请稍后查看。' : '本次未上传备份。';
+			feedback.textContent += skippedNotice(result.excluded);
 		}, 'upload', true);
 		button(scopeActions, '查看备份范围', async () => {
 			const coverage = await api.coverage();
 			const labels: Record<string, string> = { profile: '显示名称', settings: '配置', keybindings: '快捷键', snippets: '代码片段', extensions: '扩展', folders: '指定文件夹' };
 			scopeResult.textContent = coverage.categories.filter(c => Object.hasOwn(labels, String(c.id))).map(c => `${labels[String(c.id)]} ${c.count} 项（${Math.ceil(Number(c.bytes) / 1024)} KiB）`).join(' · ') || '未发现可备份配置。';
+			scopeResult.textContent += skippedNotice(coverage.excluded);
 		}, 'configure');
 		button(sessionActions, '刷新状态', refresh);
 		button(sessionActions, '退出登录', async () => { if (window.confirm('解除连接并停止自动备份？云端已有备份不会被删除。')) { await api.disconnect(); clearHistory(); } }, 'linked');

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::OsString,
     fs,
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
@@ -130,7 +131,7 @@ pub struct Snapshot {
     files: Vec<Entry>,
     // Local paths must never be serialized into the cloud index.
     paths: Vec<(PathBuf, String)>,
-    skipped: usize,
+    pub(super) skipped: usize,
 }
 
 fn config_path(path: &str, directory: bool) -> bool {
@@ -273,6 +274,16 @@ fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn sorted_names(dir: &Path) -> Result<Vec<OsString>, String> {
+    let mut names = fs::read_dir(dir)
+        .map_err(|_| "无法访问备份目录")?
+        .map(|e| e.map(|e| e.file_name()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "无法读取备份目录")?;
+    names.sort();
+    Ok(names)
+}
+
 impl Snapshot {
     pub fn collect(s: &Sources, settings: bool, extensions: bool) -> Result<Self, String> {
         let mut snap = Self {
@@ -280,22 +291,16 @@ impl Snapshot {
             paths: vec![],
             skipped: 0,
         };
-        if settings && s.root.try_exists().map_err(|_| "无法读取配置目录")? {
-            snap.walk(s, &s.root, Kind::Settings, "", "")?;
+        if settings {
+            snap.walk(s, &s.root, Kind::Settings, "")?;
         }
         if extensions {
-            if s.extensions.try_exists().map_err(|_| "无法读取扩展目录")? {
-                snap.walk(s, &s.extensions, Kind::Extensions, "", "")?;
+            snap.walk(s, &s.extensions, Kind::Extensions, "")?;
+            if let Some(legacy) = s.legacy.as_ref().filter(|p| *p != &s.extensions) {
+                snap.walk(s, legacy, Kind::Extensions, "")?;
             }
-            if let Some(legacy) = s
-                .legacy
-                .as_ref()
-                .filter(|p| p.is_dir() && *p != &s.extensions)
-            {
-                snap.walk(s, legacy, Kind::Extensions, "", "")?;
-            }
-            for (i, dir) in s.bundled.iter().enumerate().filter(|(_, dir)| dir.is_dir()) {
-                snap.walk(s, dir, Kind::Bundled, "", &format!("builtin-{i}/"))?;
+            for (i, dir) in s.bundled.iter().enumerate() {
+                snap.walk(s, dir, Kind::Bundled, &format!("builtin-{i}/"))?;
             }
         }
         for (i, dir) in s.folders.iter().enumerate() {
@@ -321,48 +326,54 @@ impl Snapshot {
                 executable: false,
             });
             snap.paths.push((dir.clone(), String::new()));
-            snap.walk(s, dir, Kind::Folders, "", &format!("{label}/"))?;
+            snap.walk(s, dir, Kind::Folders, &format!("{label}/"))?;
+        }
+        if snap.files.is_empty() && snap.skipped > 0 {
+            return Err("没有可备份的内容，请检查备份范围是否只包含符号链接或已排除的文件".into());
         }
         Ok(snap)
     }
-    fn walk(
-        &mut self,
-        s: &Sources,
-        root: &Path,
-        kind: Kind,
-        dir: &str,
-        prefix: &str,
-    ) -> Result<(), String> {
-        if dir.split('/').count() > 128
-            || super::v2::is_link(&fs::symlink_metadata(root).map_err(|_| "无法读取备份目录")?)
-        {
-            return Err("备份目录层级过深或含符号链接".into());
+    fn walk(&mut self, s: &Sources, root: &Path, kind: Kind, prefix: &str) -> Result<(), String> {
+        // Optional sources may be absent or linked to another installation.
+        // Inspect the link itself, including dangling links and link cycles.
+        match fs::symlink_metadata(root) {
+            Err(e) if kind != Kind::Folders && e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(())
+            }
+            Ok(meta) if super::v2::is_link(&meta) && kind != Kind::Folders => {
+                self.skipped += 1;
+                return Ok(());
+            }
+            Ok(meta) if meta.is_dir() && !super::v2::is_link(&meta) => {}
+            _ => return Err("无法读取备份目录".into()),
         }
-        let entries = fs::read_dir(if dir.is_empty() {
-            root.to_owned()
-        } else {
-            checked(root, dir)?
-        })
-        .map_err(|_| "无法访问备份目录")?;
-        let mut names = entries
-            .map(|e| e.map(|e| e.file_name()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| "无法读取备份目录")?;
-        names.sort();
-        for name in names {
+        let mut names = sorted_names(root)?;
+        if kind == Kind::Extensions && root != s.extensions {
+            // Only extensions actually collected from the current installation
+            // take precedence. Never probe through a skipped source link.
+            let installed: std::collections::HashSet<_> = self
+                .files
+                .iter()
+                .filter(|f| f.kind == Kind::Extensions && !f.path.contains('/'))
+                .map(|f| f.path.as_str())
+                .collect();
+            names.retain(|n| !n.to_str().is_some_and(|n| installed.contains(n)));
+        }
+
+        // Preserve sorted depth-first order for the snapshot digest without
+        // using the call stack or imposing a second limit on valid V2 paths.
+        let mut stack = vec![(String::new(), names.into_iter())];
+        while let Some((dir, names)) = stack.last_mut() {
+            let Some(name) = names.next() else {
+                stack.pop();
+                continue;
+            };
             let name = name.to_str().ok_or("不支持的文件名编码")?;
             let path = if dir.is_empty() {
                 name.to_owned()
             } else {
                 format!("{dir}/{name}")
             };
-            if kind == Kind::Extensions
-                && root != s.extensions
-                && dir.is_empty()
-                && s.extensions.join(name).exists()
-            {
-                continue;
-            }
             let local = root.join(&path);
             let meta = fs::symlink_metadata(&local).map_err(|_| "无法读取文件属性")?;
             if kind == Kind::Settings && !config_path(&path, meta.is_dir()) {
@@ -375,7 +386,7 @@ impl Snapshot {
                 self.skipped += 1;
                 continue;
             }
-            checked(root, &path)?;
+            let checked_path = checked(root, &path)?;
             if !prefix.is_empty() && !super::v2::relative(&format!("{prefix}{path}")) {
                 return Err("备份文件路径过长".into());
             }
@@ -405,7 +416,7 @@ impl Snapshot {
             });
             self.paths.push((root.to_owned(), path.clone()));
             if directory {
-                self.walk(s, root, kind, &path, prefix)?;
+                stack.push((path, sorted_names(&checked_path)?.into_iter()));
             }
         }
         Ok(())

@@ -39,9 +39,13 @@ export class BackupPlatformClient {
 	async addFolder() { return await this.invoke('backup_add_folder') === true; }
 	async removeFolder(index: number) { await this.invoke('backup_remove_folder', { index }); }
 	async coverage() {
-		const result = await this.invoke('backup_coverage') as { schemaVersion?: unknown; categories?: unknown[] };
+		const result = await this.invoke('backup_coverage') as { schemaVersion?: unknown; categories?: unknown[]; excluded?: unknown };
 		if (result.schemaVersion !== 2) { throw new Error('Unsupported backup schema'); }
-		return { schemaVersion: 2, categories: Array.isArray(result.categories) ? result.categories.map(v => pick(v, ['id', 'count', 'bytes', 'excluded'])) : [] };
+		return {
+			schemaVersion: 2,
+			categories: Array.isArray(result.categories) ? result.categories.map(v => pick(v, ['id', 'count', 'bytes', 'excluded'])) : [],
+			...(typeof result.excluded === 'number' ? { excluded: result.excluded } : {})
+		};
 	}
 	async configureApp(appKey: string, secretKey: string, appName?: string) {
 		await this.invoke('backup_configure_app', { appKey, secretKey, ...(appName ? { appName } : {}) });
@@ -55,7 +59,7 @@ export class BackupPlatformClient {
 	async setEnabled(enabled: boolean) { await this.invoke('backup_set_enabled', { enabled }); }
 	async configureKey(passphrase: string) { await this.invoke('backup_configure_key', { passphrase }); }
 	async setProfileName(name: string) { await this.invoke('backup_set_profile_name', { name }); }
-	async runNow() { return pick(await this.invoke('backup_run_now'), ['jobId', 'state']); }
+	async runNow() { return pick(await this.invoke('backup_run_now'), ['jobId', 'state', 'excluded']); }
 	async list(cursor?: string) {
 		const result = await this.invoke('backup_list', { cursor }) as { items?: unknown[]; cursor?: string };
 		return { items: (result.items ?? []).map(v => pick(v, ['snapshotId', 'size', 'createdAtMs'])), cursor: typeof result.cursor === 'string' ? result.cursor : undefined };
