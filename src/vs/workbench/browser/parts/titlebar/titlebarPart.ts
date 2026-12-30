@@ -115,6 +115,7 @@ import { CommandsRegistry, ICommandService } from '../../../../platform/commands
 import { safeIntl } from '../../../../base/common/date.js';
 import { IsCompactTitleBarContext, TitleBarVisibleContext } from '../../../common/contextkeys.js';
 import { ServiceCollection } from '../../../../platform/instantiation/common/serviceCollection.js';
+import { listCheckoutRefs } from '../../../contrib/scm/common/gitCheckout.js';
 import { ISCMViewService } from '../../../contrib/scm/common/scm.js';
 import { autorun, derived } from '../../../../base/common/observable.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
@@ -1148,110 +1149,46 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 			}
 		});
 
-		const getRepo = () => {
-			try {
-				const observable = this.scmViewService?.activeRepository;
-				if (!observable) { return null; }
-				const activeRepo = observable.get?.() || (observable as any);
-				if (!activeRepo) { return null; }
-				return activeRepo.repository || activeRepo;
-			} catch { return null; }
-		};
+		type PopupItem = { name: string; id: string; description?: string; current?: boolean };
 
 		const renderContent = async () => {
 			contentArea.innerHTML = '<div class="sidex-popup-loading">Loading...</div>';
 
 			try {
-				const repo = getRepo();
-				const provider = repo?.provider;
+				const provider = this.scmViewService?.activeRepository.get()?.repository.provider;
 				const currentBranch = this.branchElement?.textContent || '';
-				const rootPath = this.workspaceContextService.getWorkspace().folders[0]?.uri.fsPath || '';
+				const rootPath = provider?.rootUri?.fsPath || this.workspaceContextService.getWorkspace().folders[0]?.uri.fsPath;
 
-				let localBranches: { name: string; id: string; description?: string; current: boolean }[] = [];
-				const remoteBranches: { name: string; id: string; description?: string }[] = [];
-				const tags: { name: string; id: string; description?: string }[] = [];
-				let stashes: { id: string; name: string; description?: string }[] = [];
+				const localBranches: PopupItem[] = [];
+				const remoteBranches: PopupItem[] = [];
+				const tags: PopupItem[] = [];
+				const stashes: PopupItem[] = [];
 
-				// Try artifact provider first (returns all branches with commit details)
-				if (provider) {
-					const artifactProvider = provider.artifactProvider?.get?.() ?? provider.artifactProvider;
-					if (artifactProvider && artifactProvider.provideArtifacts) {
-						try {
-							const branchArtifacts = await artifactProvider.provideArtifacts('branches');
-							if (branchArtifacts && branchArtifacts.length > 0) {
-								for (const b of branchArtifacts) {
-									localBranches.push({
-										name: b.name,
-										id: b.id,
-										description: b.description,
-										current: b.name === currentBranch
-									});
-								}
-							}
-						} catch { /* artifact provider not ready */ }
-
-						try {
-							const tagArtifacts = await artifactProvider.provideArtifacts('tags');
-							if (tagArtifacts && tagArtifacts.length > 0) {
-								for (const t of tagArtifacts) {
-									tags.push({ name: t.name, id: t.id, description: t.description });
-								}
-							}
-						} catch { /* no tags */ }
-
-						try {
-							const stashArtifacts = await artifactProvider.provideArtifacts('stashes');
-							if (stashArtifacts && stashArtifacts.length > 0) {
-								stashes = stashArtifacts.map((s: any) => ({
-									id: s.id, name: s.name, description: s.description
-								}));
-							}
-						} catch { /* no stashes */ }
+				const artifacts = provider?.artifactProvider.get();
+				if (artifacts) {
+					const load = async (group: string) => (await artifacts.provideArtifacts(group).catch(() => undefined)) ?? [];
+					const [branches, tagItems, stashItems] = await Promise.all([load('branches'), load('tags'), load('stashes')]);
+					for (const branch of branches) {
+						localBranches.push({ ...branch, id: `refs/heads/${branch.name}`, current: branch.name === currentBranch });
 					}
+					for (const tag of tagItems) {
+						tags.push({ ...tag, id: `refs/tags/${tag.name}` });
+					}
+					stashes.push(...stashItems);
 				}
 
-				// Fallback: run git directly via Tauri invoke if branches not found
 				if (localBranches.length <= 1 && (globalThis as any).__SIDEX_TAURI__ && rootPath) {
 					try {
 						const { invoke } = await import('@tauri-apps/api/core');
-						const output: string = await invoke('git_run', {
-							path: rootPath,
-							args: ['branch', '--sort=-committerdate', '--format=%(refname:short)\t%(objectname:short)\t%(subject)\t%(committerdate:relative)\t%(HEAD)']
-						});
-						if (output) {
-							localBranches = [];
-							const lines = output.trim().split('\n').filter((l: string) => l.trim());
-							for (const line of lines) {
-								const [name, hash, subject, date, head] = line.split('\t');
-								if (!name) { continue; }
-								const isCurrent = head === '*' || name.trim() === currentBranch;
-								const desc = hash && subject ? `${hash} \u2022 ${subject}` : '';
-								localBranches.push({
-									name: name.trim(),
-									id: `refs/heads/${name.trim()}`,
-									description: desc ? `${date} \u2022 ${desc}` : date,
-									current: isCurrent
-								});
-							}
-						}
-
-						// Get remote branches
-						const remoteOutput: string = await invoke('git_run', {
-							path: rootPath,
-							args: ['branch', '-r', '--sort=-committerdate', '--format=%(refname:short)\t%(objectname:short)\t%(subject)\t%(committerdate:relative)']
-						});
-						if (remoteOutput) {
-							const lines = remoteOutput.trim().split('\n').filter((l: string) => l.trim());
-							for (const line of lines) {
-								const [name, hash, subject, date] = line.split('\t');
-								if (!name || name.includes('HEAD')) { continue; }
-								const desc = hash && subject ? `${hash} \u2022 ${subject}` : '';
-								remoteBranches.push({
-									name: name.trim(),
-									id: `refs/remotes/${name.trim()}`,
-									description: desc ? `${date} \u2022 ${desc}` : date
-								});
-							}
+						const refs = await listCheckoutRefs(args => invoke<string>('git_run', { path: rootPath, args }));
+						localBranches.length = 0;
+						tags.length = 0;
+						const groups = { local: localBranches, remote: remoteBranches, tag: tags };
+						for (const ref of refs) {
+							groups[ref.kind].push({
+								id: ref.id, name: ref.name, current: ref.current,
+								description: [ref.date, ref.hash, ref.subject].filter(Boolean).join(' • ')
+							});
 						}
 					} catch (e) {
 						console.warn('[sidex] git_run invoke failed:', e);
@@ -1276,122 +1213,46 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 					}
 				}
 
-				// Final fallback
-				if (localBranches.length === 0) {
-					localBranches.push({ name: currentBranch || 'main', id: 'refs/heads/' + (currentBranch || 'main'), current: true });
+				if (localBranches.length === 0 && currentBranch && currentBranch !== 'HEAD') {
+					localBranches.push({ name: currentBranch, id: 'refs/heads/' + currentBranch, current: true });
 				}
 
-				contentArea.innerHTML = '';
-
-				const createBranchRow = (branch: { name: string; id: string; description?: string; current?: boolean }, icon: string, clickAction: () => void) => {
-					const row = document.createElement('div');
-					row.className = 'sidex-popup-item' + (branch.current ? ' sidex-popup-item-active' : '');
-					const selectedTag = branch.current ? '<span class="sidex-popup-selected-tag">selected</span>' : '';
-					const desc = branch.description ? `<span class="sidex-popup-desc">${branch.description}</span>` : '';
-					row.innerHTML = `${selectedTag}<span class="codicon codicon-git-branch sidex-popup-icon"></span><span class="sidex-popup-label">${branch.name}</span>${desc}`;
-					(row as any)._searchText = (branch.name + ' ' + (branch.description || '')).toLowerCase();
-					row.addEventListener('click', clickAction);
-					return row;
-				};
-
-				const checkoutBranch = (branchName: string) => {
-					cleanup();
-					setTimeout(() => {
-						if (rootPath) {
-							this.commandService.executeCommand('_git.checkout', rootPath, branchName).catch(() => {
-								this.commandService.executeCommand('git.checkout');
-							});
-						} else {
-							this.commandService.executeCommand('git.checkout');
+				contentArea.replaceChildren();
+				const addGroup = (label: string, icon: string, items: PopupItem[], select: (item: PopupItem) => void) => {
+					if (!items.length) {
+						return;
+					}
+					append(contentArea, $('div.sidex-popup-header')).textContent = label;
+					for (const item of items) {
+						const row = append(contentArea, $('div.sidex-popup-item'));
+						if (item.current) {
+							row.classList.add('sidex-popup-item-active');
+							append(row, $('span.sidex-popup-selected-tag')).textContent = 'selected';
 						}
-					}, 50);
+						append(row, $(`span.codicon.codicon-${icon}.sidex-popup-icon`));
+						append(row, $('span.sidex-popup-label')).textContent = item.name;
+						if (item.description) {
+							append(row, $('span.sidex-popup-desc')).textContent = item.description;
+						}
+						row.dataset.searchText = (item.name + ' ' + (item.description || '')).toLowerCase();
+						row.addEventListener('click', () => item.current ? cleanup() : select(item));
+					}
 				};
 
-				// Local branches
-				if (localBranches.length > 0) {
-					const header = document.createElement('div');
-					header.className = 'sidex-popup-header';
-					header.textContent = `Local Branches`;
-					contentArea.appendChild(header);
-
-					for (const branch of localBranches) {
-						const row = createBranchRow(branch, 'codicon-git-branch', () => {
-							if (!branch.current) { checkoutBranch(branch.name); }
-						});
-						contentArea.appendChild(row);
-					}
-				}
-
-				// Remote branches
-				if (remoteBranches.length > 0) {
-					const header = document.createElement('div');
-					header.className = 'sidex-popup-header';
-					header.textContent = `Remote Branches`;
-					contentArea.appendChild(header);
-
-					for (const branch of remoteBranches) {
-						const row = createBranchRow(branch, 'codicon-cloud', () => {
-							checkoutBranch(branch.name);
-						});
-						contentArea.appendChild(row);
-					}
-				}
-
-				// Tags
-				if (tags.length > 0) {
-					const header = document.createElement('div');
-					header.className = 'sidex-popup-header';
-					header.textContent = 'Tags';
-					contentArea.appendChild(header);
-
-					for (const tag of tags) {
-						const row = document.createElement('div');
-						row.className = 'sidex-popup-item';
-						row.innerHTML = `<span class="codicon codicon-tag sidex-popup-icon"></span><span class="sidex-popup-label">${tag.name}</span>`;
-						(row as any)._searchText = tag.name.toLowerCase();
-						row.addEventListener('click', () => {
-							cleanup();
-							if (rootPath) {
-								this.commandService.executeCommand('_git.checkout', rootPath, tag.name, true).catch(() => {
-									this.commandService.executeCommand('git.checkout');
-								});
-							} else {
-								this.commandService.executeCommand('git.checkout');
-							}
-						});
-						contentArea.appendChild(row);
-					}
-				}
-
-				// Stashes
-				if (stashes.length > 0) {
-					const header = document.createElement('div');
-					header.className = 'sidex-popup-header';
-					header.textContent = 'Stashes';
-					contentArea.appendChild(header);
-
-					for (const stash of stashes) {
-						const row = document.createElement('div');
-						row.className = 'sidex-popup-item';
-						const desc = stash.description ? `<span class="sidex-popup-desc">${stash.description}</span>` : '';
-						row.innerHTML = `<span class="codicon codicon-archive sidex-popup-icon"></span><span class="sidex-popup-label">${stash.name}</span>${desc}`;
-						(row as any)._searchText = (stash.name + ' ' + (stash.description || '')).toLowerCase();
-						row.addEventListener('click', () => {
-							cleanup();
-							this.commandService.executeCommand('git.stashApply');
-						});
-						contentArea.appendChild(row);
-					}
-				}
+				const checkout = (item: PopupItem) => execCmd('_git.checkout', rootPath, item.id);
+				addGroup('Local Branches', 'git-branch', localBranches, checkout);
+				addGroup('Remote Branches', 'cloud', remoteBranches, checkout);
+				addGroup('Tags', 'tag', tags, checkout);
+				addGroup('Stashes', 'archive', stashes, () => execCmd('git.stashApply'));
 
 				// Search filtering
 				searchInput.addEventListener('input', () => {
 					const q = searchInput.value.toLowerCase().trim();
-					const allItems = contentArea.querySelectorAll('.sidex-popup-item');
+					const allItems = contentArea.querySelectorAll<HTMLElement>('.sidex-popup-item');
 					const headers = contentArea.querySelectorAll('.sidex-popup-header');
 
-					allItems.forEach((el: any) => {
-						const match = !q || (el._searchText && el._searchText.includes(q));
+					allItems.forEach(el => {
+						const match = !q || el.dataset.searchText?.includes(q);
 						el.style.display = match ? '' : 'none';
 					});
 
@@ -1426,7 +1287,7 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 		};
 
 		const actions = [
-			{ icon: 'codicon-add', label: 'New Branch...', action: () => execCmd('git.branch') },
+			{ icon: 'codicon-add', label: 'New Branch...', action: () => execCmd('git.createBranch') },
 			{ icon: 'codicon-git-branch', label: 'Rename Branch...', action: () => execCmd('git.renameBranch') },
 			{ icon: 'codicon-trash', label: 'Delete Branch...', action: () => execCmd('git.deleteBranch') },
 			{ separator: true },

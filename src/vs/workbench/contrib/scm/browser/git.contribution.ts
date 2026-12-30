@@ -41,7 +41,8 @@ import { IModelService } from '../../../../editor/common/services/model.js';
 import { ILanguageService } from '../../../../editor/common/languages/language.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
-import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
+import { checkoutRef, GitCheckoutRef, listCheckoutRefs, validateCheckoutArgument } from '../common/gitCheckout.js';
 import { readGitBranchStatus } from './gitBranchStatus.js';
 import { GitLineHistoryController } from './gitLineHistoryController.js';
 import { GitMergeController } from './gitMergeController.js';
@@ -54,7 +55,7 @@ import { MenuId, MenuRegistry } from '../../../../platform/actions/common/action
 import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
 import { ITextModelService, ITextModelContentProvider } from '../../../../editor/common/services/resolverService.js';
 import { FileOperation, IFileService } from '../../../../platform/files/common/files.js';
-import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
+import { IQuickInputService, IQuickPickItem, QuickPickInput } from '../../../../platform/quickinput/common/quickInput.js';
 import { FileSystemProviderCapabilities, FileType, FilePermission } from '../../../../platform/files/common/files.js';
 import type {
 	IFileSystemProvider,
@@ -1957,188 +1958,99 @@ async function doGitClone(): Promise<void> {
 
 CommandsRegistry.registerCommand('git.clone', doGitClone);
 
-CommandsRegistry.registerCommand('git.checkoutTo', async () => {
-	const path = getWorkspacePath();
-	if (!path) {
+type CheckoutAction = { ref: string } | 'create' | 'createFrom' | 'detach';
+
+interface CheckoutItem extends IQuickPickItem {
+	action: CheckoutAction;
+}
+
+async function pickCheckout(input: IQuickInputService, refs: GitCheckoutRef[]): Promise<CheckoutAction | undefined> {
+	const items: QuickPickInput<CheckoutItem>[] = [
+		{ label: '$(add) Create new branch...', action: 'create', alwaysShow: true },
+		{ label: '$(add) Create new branch from...', action: 'createFrom', alwaysShow: true },
+		{ label: '$(git-compare) Checkout detached...', action: 'detach', alwaysShow: true }
+	];
+	for (const [kind, label, icon] of [
+		['local', 'branches', 'git-branch'],
+		['remote', 'remote branches', 'cloud'],
+		['tag', 'tags', 'tag']
+	]) {
+		const group = refs.filter(ref => ref.kind === kind);
+		if (group.length) {
+			items.push({ type: 'separator', label });
+			for (const ref of group) {
+				items.push({
+					label: `$(${icon}) ${ref.name}`, description: ref.date,
+					detail: [ref.author, ref.hash, ref.subject].filter(Boolean).join(' • '),
+					action: { ref: ref.id }
+				});
+			}
+		}
+	}
+	const picked = await input.pick<CheckoutItem>(items, {
+		placeHolder: 'Select a branch or tag to checkout',
+		matchOnDescription: true,
+		matchOnDetail: true
+	});
+	return picked?.action;
+}
+
+async function runCheckout(accessor: ServicesAccessor, action?: CheckoutAction, rootPath?: string): Promise<void> {
+	const input = accessor.get(IQuickInputService);
+	const notifications = accessor.get(INotificationService);
+	const provider = Array.from(accessor.get(ISCMService).repositories, repo => repo.provider)
+		.find((p): p is TauriGitSCMProvider => p instanceof TauriGitSCMProvider && (!rootPath || p.rootUri.fsPath === rootPath));
+	if (!provider) {
+		notifications.warn(localize('git.checkout.noRepository', "No Git repository is available for checkout."));
 		return;
 	}
+
 	try {
 		const invoke = await getTauriInvoke();
 		if (!invoke) {
-			return;
+			throw new Error('Git service unavailable');
 		}
-
-		const quickInputService = (globalThis as any).__sidex_quickInputService;
-		if (!quickInputService) {
-			return;
-		}
-
-		// Get local branches
-		let branchOutput = '';
-		try {
-			branchOutput = (
-				(await invoke('git_run', {
-					path,
-					args: [
-						'branch',
-						'--format=%(refname:short)|%(objectname:short)|%(committerdate:relative)|%(authorname)|%(subject)'
-					]
-				})) as string
-			).trim();
-		} catch {
-			/* no branches */
-		}
-
-		// Get remote branches
-		let remoteOutput = '';
-		try {
-			remoteOutput = (
-				(await invoke('git_run', {
-					path,
-					args: [
-						'branch',
-						'-r',
-						'--format=%(refname:short)|%(objectname:short)|%(committerdate:relative)|%(authorname)|%(subject)'
-					]
-				})) as string
-			).trim();
-		} catch {
-			/* no remotes */
-		}
-
-		const items: any[] = [];
-
-		items.push({ label: '$(add) Create new branch...', branch: '__create__', alwaysShow: true });
-		items.push({ label: '$(add) Create new branch from...', branch: '__create_from__', alwaysShow: true });
-		items.push({ label: '$(git-compare) Checkout detached...', branch: '__detached__', alwaysShow: true });
-
-		if (branchOutput) {
-			items.push({ type: 'separator', label: 'branches' });
-			for (const line of branchOutput.split('\n')) {
-				const parts = line.split('|');
-				const name = parts[0] || '';
-				if (!name) {
-					continue;
-				}
-				items.push({
-					label: `$(git-branch) ${name}`,
-					description: parts[2] || '',
-					detail: `${parts[3] || ''} • ${parts[1] || ''} • ${parts[4] || ''}`,
-					branch: name
-				});
-			}
-		}
-
-		if (remoteOutput) {
-			items.push({ type: 'separator', label: 'remote branches' });
-			for (const line of remoteOutput.split('\n')) {
-				const parts = line.split('|');
-				const name = parts[0] || '';
-				if (!name || name.includes('HEAD')) {
-					continue;
-				}
-				items.push({
-					label: `$(cloud) ${name}`,
-					description: parts[2] || '',
-					detail: `${parts[3] || ''} • ${parts[1] || ''} • ${parts[4] || ''}`,
-					branch: name
-				});
-			}
-		}
-
-		// Get tags
-		let tagsOutput = '';
-		try {
-			tagsOutput = (
-				(await invoke('git_run', {
-					path,
-					args: [
-						'tag',
-						'--sort=-creatordate',
-						'--format=%(refname:short)|%(objectname:short)|%(creatordate:relative)|%(creatorname)|%(subject)'
-					]
-				})) as string
-			).trim();
-		} catch {
-			/* no tags */
-		}
-
-		if (tagsOutput) {
-			items.push({ type: 'separator', label: 'tags' });
-			for (const line of tagsOutput.split('\n')) {
-				const parts = line.split('|');
-				const name = parts[0] || '';
-				if (!name) {
-					continue;
-				}
-				items.push({
-					label: `$(tag) ${name}`,
-					description: parts[2] || '',
-					detail: `${parts[3] || ''} • ${parts[1] || ''} • ${parts[4] || ''}`,
-					branch: name
-				});
-			}
-		}
-
-		const picked = await quickInputService.pick(items, {
-			placeHolder: 'Select a branch or tag to checkout',
-			matchOnDescription: true,
-			matchOnDetail: true
-		});
-
-		if (!picked || !picked.branch) {
-			return;
-		}
-
-		if (picked.branch === '__create__') {
-			const name = await quickInputService.input({ placeHolder: 'Branch name' });
-			if (!name) {
+		const run = (args: string[]) => invoke('git_run', { path: provider.rootUri.fsPath, args }) as Promise<string>;
+		let refs: GitCheckoutRef[] | undefined;
+		if (!action) {
+			refs = await listCheckoutRefs(run);
+			action = await pickCheckout(input, refs);
+			if (!action) {
 				return;
 			}
-			await invoke('git_run', { path, args: ['checkout', '-b', name] });
-		} else if (picked.branch === '__create_from__') {
-			const base = await quickInputService.input({ placeHolder: 'Base branch or commit' });
-			if (!base) {
-				return;
-			}
-			const name = await quickInputService.input({ placeHolder: 'New branch name' });
-			if (!name) {
-				return;
-			}
-			await invoke('git_run', { path, args: ['checkout', '-b', name, base] });
-		} else if (picked.branch === '__detached__') {
-			const ref = await quickInputService.input({ placeHolder: 'Commit hash, tag, or ref to checkout' });
+		}
+
+		if (typeof action === 'object') {
+			await checkoutRef(run, action.ref, refs);
+		} else if (action === 'detach') {
+			const ref = await input.input({ placeHolder: 'Commit hash, tag, or ref to checkout' });
 			if (!ref) {
 				return;
 			}
-			await invoke('git_run', { path, args: ['checkout', '--detach', ref] });
+			await run(['checkout', '--detach', validateCheckoutArgument(ref), '--']);
 		} else {
-			const branchName = picked.branch.replace(/^origin\//, '');
-			await invoke('git_run', { path, args: ['checkout', branchName] });
+			const base = action === 'createFrom' ? await input.input({ placeHolder: 'Base branch or commit' }) : undefined;
+			if (action === 'createFrom' && !base) {
+				return;
+			}
+			const name = await input.input({ placeHolder: 'New branch name' });
+			if (!name) {
+				return;
+			}
+			await run(['checkout', '-b', validateCheckoutArgument(name), ...(base ? [validateCheckoutArgument(base)] : []), '--']);
 		}
-
-		window.location.reload();
+		await provider.refresh();
 	} catch (err) {
-		console.error('[TauriGit] checkout failed:', err);
+		notifications.error(localize('git.checkout.failed', "Git checkout failed: {0}", String(err)));
 	}
-});
+}
 
-CommandsRegistry.registerCommand('git.createBranch', async () => {
-	const path = getWorkspacePath();
-	if (!path) {
-		return;
-	}
-	const name = window.prompt('New branch name:');
-	if (!name) {
-		return;
-	}
-	try {
-		await invokeGit('git_create_branch', { path, name });
-		console.log('[TauriGit] created branch', name);
-	} catch (err) {
-		console.error('[TauriGit] create branch failed:', err);
-	}
-});
+CommandsRegistry.registerCommand('git.checkout', (accessor, ref?: string) =>
+	runCheckout(accessor, typeof ref === 'string' ? { ref } : undefined));
+CommandsRegistry.registerCommandAlias('git.checkoutTo', 'git.checkout');
+CommandsRegistry.registerCommand('_git.checkout', (accessor, rootPath: string, ref: string, detached?: boolean) =>
+	runCheckout(accessor, { ref: detached ? `refs/tags/${ref}` : ref }, rootPath));
+CommandsRegistry.registerCommand('git.createBranch', accessor => runCheckout(accessor, 'create'));
 
 CommandsRegistry.registerCommand('git.stash', async () => {
 	const path = getWorkspacePath();
