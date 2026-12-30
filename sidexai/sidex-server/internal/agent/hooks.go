@@ -183,6 +183,7 @@ type hookConfigFile struct {
 }
 
 type hookConfigEntry struct {
+	Enabled  *bool          `json:"enabled,omitempty"`
 	Name     string         `json:"name"`
 	Events   []string       `json:"events"`
 	Command  string         `json:"command,omitempty"`
@@ -209,6 +210,9 @@ func (r *HookRegistry) LoadFromConfig(path string) error {
 	}
 
 	for _, entry := range cfg.Hooks {
+		if entry.Enabled != nil && !*entry.Enabled {
+			continue
+		}
 		for _, evStr := range entry.Events {
 			event := HookEvent(evStr)
 			if entry.Builtin != "" {

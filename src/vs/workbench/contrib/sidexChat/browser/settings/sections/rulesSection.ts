@@ -11,6 +11,12 @@ type TauriInvoke = ((cmd: string, args?: Record<string, unknown>) => Promise<unk
 
 type Scope = 'user' | 'project';
 type Kind = 'rules' | 'skills';
+type LocationKind = Kind | 'hooks';
+
+interface UserLocations {
+	overrides: Partial<Record<LocationKind, string | null>>;
+	defaultHooks: string;
+}
 
 interface Customization {
 	path: string;
@@ -24,10 +30,10 @@ interface DirectoryEntry {
 }
 
 interface HookItem {
-	id: string;
-	event: string;
-	command: string;
-	enabled: boolean;
+	name: string;
+	event?: string;
+	events?: string[];
+	enabled?: boolean;
 }
 
 type TabFilter = 'all' | Scope;
@@ -40,6 +46,9 @@ export class RulesSection implements SettingsSection {
 	private readonly _roots: Partial<Record<Scope, string>> = {};
 	private readonly _commands = (globalThis as { __sidex_commandService?: ICommandService }).__sidex_commandService;
 	private _hooks: HookItem[] = [];
+	private _locations?: UserLocations;
+	private readonly _drafts: Partial<Record<LocationKind, string>> = {};
+	private _home?: string;
 	private _busy = false;
 	private _error?: HTMLElement;
 	private _dynamicCardsWrapper: HTMLElement | null = null;
@@ -83,6 +92,10 @@ export class RulesSection implements SettingsSection {
 		if (!this._dynamicCardsWrapper) { return; }
 		this._dynamicCardsWrapper.replaceChildren();
 
+		if (this._activeTab === 'user' && this._locations) {
+			this._renderLocations(this._dynamicCardsWrapper, this._locations);
+		}
+
 		// Render Rules Card
 		const filteredRules = this._filterItems(this._items.rules);
 		this._renderSubsectionCard(this._dynamicCardsWrapper, {
@@ -106,21 +119,30 @@ export class RulesSection implements SettingsSection {
 		});
 
 		// Render Hooks Card
-		this._renderHooksCard(this._dynamicCardsWrapper);
+		if (this._activeTab !== 'project') {
+			this._renderHooksCard(this._dynamicCardsWrapper);
+		}
 	}
 
 	private async _loadData(): Promise<void> {
 		if (!this._invoke) { return; }
-		const [project, os, override, hooks] = await Promise.all([
+		const [project, os, override, locations, hooks] = await Promise.all([
 			this._commands?.executeCommand<string>('sidex.preferences.projectRoot').catch(() => undefined),
 			this._invoke('get_os_info').catch(() => null) as Promise<{ homedir?: string } | null>,
 			this._invoke('get_env', { key: 'SIDEX_HOME' }).catch(() => null) as Promise<string | null>,
-			this._invoke('hooks_list').catch(() => null) as Promise<HookItem[] | null>,
+			this._invoke('customization_locations').catch(error => {
+				this._showError(`Could not load user locations. ${String(error)}`);
+			}) as Promise<UserLocations | undefined>,
+			this._invoke('hooks_list').catch(error => {
+				this._showError(`Could not read hooks. ${String(error)}`);
+			}) as Promise<HookItem[] | undefined>,
 		]);
-		if (Array.isArray(hooks)) { this._hooks = hooks; }
+		this._locations = locations;
+		this._hooks = Array.isArray(hooks) ? hooks : [];
 		if (project && isAbsolute(project)) { this._roots.project = join(project, '.sidex'); }
 		// Match the agent's SIDEX_HOME override and never pass a literal tilde to native file I/O.
 		const home = os?.homedir;
+		this._home = home;
 		if (override && isAbsolute(override)) {
 			this._roots.user = override;
 		} else if (home && isAbsolute(home)) {
@@ -136,10 +158,96 @@ export class RulesSection implements SettingsSection {
 		}));
 	}
 
-	private async _list(kind: Kind, scope: Scope): Promise<Customization[]> {
+	private _directory(kind: Kind, scope: Scope): string | undefined {
+		if (scope === 'user') {
+			if (!this._locations) { return undefined; }
+			const custom = this._locations.overrides[kind];
+			if (custom) { return custom; }
+		}
 		const root = this._roots[scope];
-		if (!this._invoke || !root) { return []; }
-		const dir = join(root, kind);
+		return root && join(root, kind);
+	}
+
+	private _renderLocations(container: HTMLElement, locations: UserLocations): void {
+		const card = document.createElement('div');
+		card.className = 'sidex-settings-card sidex-user-locations';
+		this._createRow(card, 'User locations', 'Choose existing folders and a trusted JSON file. Hooks can run commands. Changing locations does not move files.');
+		for (const kind of ['rules', 'skills', 'hooks'] as const) {
+			const label = { rules: 'Rules folder', skills: 'Skills folder', hooks: 'Hooks file' }[kind];
+			const current = kind === 'hooks'
+				? locations.overrides.hooks ?? locations.defaultHooks
+				: this._directory(kind, 'user') ?? '';
+			const row = this._createRow(card, label);
+			const controls = row.querySelector<HTMLElement>('.sidex-settings-row-action')!;
+			const input = document.createElement('input');
+			input.setAttribute('aria-label', label);
+			input.spellcheck = false;
+			input.value = this._drafts[kind] ?? current;
+			input.title = current;
+			controls.appendChild(input);
+			const button = (text: string, name: string, action: () => Promise<void>) => {
+				const btn = document.createElement('button');
+				btn.className = 'sidex-settings-btn';
+				btn.textContent = text;
+				btn.setAttribute('aria-label', name);
+				btn.addEventListener('click', async () => {
+					if (this._busy) { return; }
+					this._busy = true;
+					card.inert = true;
+					if (this._error) { this._error.hidden = true; }
+					try {
+						await action();
+					} catch (error) {
+						this._showError(String(error));
+					} finally {
+						this._busy = false;
+						card.inert = false;
+					}
+				});
+				controls.appendChild(btn);
+				return btn;
+			};
+			button('Browse…', `Browse ${kind}`, async () => {
+				if (!this._commands) { throw new Error('The file picker is unavailable.'); }
+				const path = await this._commands.executeCommand<string | undefined>('sidex.preferences.pickCustomization', kind);
+				if (path) {
+					input.value = path;
+					update();
+				}
+			});
+			const save = button('Save', `Save ${kind} location`, async () => {
+				const path = input.value.trim();
+				const absolute = this._home && /^~[\\/]/.test(path) ? join(this._home, path.slice(2)) : path;
+				if (!isAbsolute(absolute)) { throw new Error('Choose an absolute path or use ~/ for your home folder.'); }
+				await this._setLocation(kind, absolute);
+			});
+			const reset = button('Reset', `Reset ${kind} location`, () => this._setLocation(kind, null));
+			reset.disabled = !locations.overrides[kind];
+			const update = () => {
+				save.disabled = !input.value.trim() || input.value === current;
+				if (input.value === current) { delete this._drafts[kind]; }
+				else { this._drafts[kind] = input.value; }
+			};
+			input.addEventListener('input', update);
+			input.addEventListener('keydown', e => {
+				if (e.key === 'Enter' && !e.isComposing) { save.click(); }
+			});
+			update();
+		}
+		container.appendChild(card);
+	}
+
+	private async _setLocation(kind: LocationKind, path: string | null): Promise<void> {
+		if (!this._invoke) { return; }
+		await this._invoke('customization_set_location', { kind, path });
+		delete this._drafts[kind];
+		await this._loadData();
+		this._renderDynamicContent();
+	}
+
+	private async _list(kind: Kind, scope: Scope): Promise<Customization[]> {
+		const dir = this._directory(kind, scope);
+		if (!this._invoke || !dir) { return []; }
 		const items: Customization[] = [];
 		try {
 			if (!await this._invoke('exists', { path: dir })) { return []; }
@@ -167,7 +275,7 @@ export class RulesSection implements SettingsSection {
 		card.className = 'sidex-settings-card';
 
 		// Row 1: Rules Scope Segmented Selector
-		const scopeRow = this._createRow(card, 'Rules scope', 'Filter rules and skills by user or project scope');
+		const scopeRow = this._createRow(card, 'Rules scope', 'Select User to customize folders and the hooks file.');
 		this._addScopeSegmentedControl(scopeRow);
 
 		// Row 2: Include third-party integrations
@@ -247,7 +355,7 @@ export class RulesSection implements SettingsSection {
 				const editBtn = document.createElement('button');
 				editBtn.className = 'sidex-settings-btn';
 				editBtn.textContent = 'Edit';
-				editBtn.addEventListener('click', () => void this._open(editBtn, opts.kind, item));
+				editBtn.addEventListener('click', () => void this._open(editBtn, opts.kind, item.path));
 				action.appendChild(editBtn);
 			}
 		}
@@ -260,20 +368,29 @@ export class RulesSection implements SettingsSection {
 		card.className = 'sidex-settings-card';
 
 		// Create Header Row
-		this._createRow(card, 'Hooks', 'Lifecycle hooks that trigger on agent events');
+		const header = this._createRow(card, 'Hooks', 'Lifecycle hooks that trigger on agent events');
+		const hooksPath = this._locations?.overrides.hooks ?? this._locations?.defaultHooks;
+		if (hooksPath && (this._locations?.overrides.hooks || this._hooks.length)) {
+			const edit = document.createElement('button');
+			edit.className = 'sidex-settings-btn';
+			edit.textContent = 'Edit hooks file';
+			edit.title = hooksPath;
+			edit.addEventListener('click', () => void this._open(edit, 'hooks', hooksPath));
+			header.querySelector('.sidex-settings-row-action')!.appendChild(edit);
+		}
 
 		if (this._hooks.length === 0) {
 			const empty = document.createElement('div');
 			empty.className = 'sidex-settings-empty-state';
-			empty.textContent = 'No hooks configured. Manage hooks in the Hooks settings section.';
+			empty.textContent = 'No hooks configured. Choose a trusted hooks JSON file under User.';
 			card.appendChild(empty);
 		} else {
 			for (const hook of this._hooks) {
-				const row = this._createRow(card, hook.event, hook.command);
+				const row = this._createRow(card, hook.name, hook.event ?? hook.events?.join(', '));
 				const action = row.querySelector('.sidex-settings-row-action')!;
 				const statusEl = document.createElement('span');
 				statusEl.style.cssText = 'font-size:11px;color:var(--vscode-descriptionForeground);font-weight:500;';
-				statusEl.textContent = hook.enabled ? 'Enabled' : 'Disabled';
+				statusEl.textContent = hook.enabled === false ? 'Disabled' : 'Enabled';
 				action.appendChild(statusEl);
 			}
 		}
@@ -296,14 +413,13 @@ export class RulesSection implements SettingsSection {
 	private async _create(kind: Kind): Promise<Customization> {
 		if (!this._invoke) { throw new Error('Creating rules and skills requires the SideX desktop app.'); }
 		const scope = this._activeTab === 'user' ? 'user' : 'project';
-		const root = this._roots[scope];
-		if (!root) {
+		const dir = this._directory(kind, scope);
+		if (!dir) {
 			throw new Error(scope === 'project'
 				? 'Open a folder or select User to create a personal rule or skill.'
 				: 'Could not locate the SideX user directory.');
 		}
 
-		const dir = join(root, kind);
 		const name = `new-${kind === 'rules' ? 'rule' : 'skill'}-${Date.now()}`;
 		const path = join(dir, name + '.md');
 		const content = kind === 'rules'
@@ -315,7 +431,7 @@ export class RulesSection implements SettingsSection {
 		return { path, name, scope };
 	}
 
-	private async _open(button: HTMLButtonElement, kind: Kind, item?: Customization): Promise<void> {
+	private async _open(button: HTMLButtonElement, kind: LocationKind, path?: string): Promise<void> {
 		if (this._busy) { return; }
 		this._busy = true;
 		button.disabled = true;
@@ -323,9 +439,12 @@ export class RulesSection implements SettingsSection {
 		let created: Customization | undefined;
 		try {
 			if (!this._commands) { throw new Error('The editor is not ready. Try again.'); }
-			const file = item ?? (created = await this._create(kind));
-			if (!this._container) { return; }
-			await this._commands.executeCommand('sidex.preferences.openCustomization', file.path);
+			if (!path && kind !== 'hooks') {
+				created = await this._create(kind);
+				path = created.path;
+			}
+			if (!this._container || !path) { return; }
+			await this._commands.executeCommand('sidex.preferences.openCustomization', path);
 		} catch (error) {
 			// Keep a successful write accessible via Edit even when the editor could not open.
 			if (created) {

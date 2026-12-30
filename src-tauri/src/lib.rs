@@ -1168,6 +1168,8 @@ pub fn run() {
             commands::mcp_remove_server,
             commands::mcp_reload_config,
             // Hooks (lifecycle automation)
+            commands::customization_locations,
+            commands::customization_set_location,
             commands::hooks_list,
             commands::hooks_trigger,
             commands::hooks_reload,

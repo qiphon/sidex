@@ -369,6 +369,7 @@ fn spawn_and_confirm(
         .env("SIDEX_NO_AUTH", "1")
         .env("SIDEX_BIND_ADDR", "127.0.0.1")
         .envs(provider_env)
+        .env("SIDEX_CUSTOMIZATION_LOCATIONS", crate::commands::hooks::locations_file())
         .env_remove("POSTHOG_API_KEY")
         .env_remove("SIDEX_DATABASE_URL")
         .stdout(Stdio::null())

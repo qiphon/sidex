@@ -665,6 +665,36 @@ const SETTINGS_CSS = `
 	min-width: 0;
 	overflow-wrap: anywhere;
 }
+.sidex-user-locations .sidex-settings-row {
+	flex-wrap: wrap;
+	gap: 8px 16px;
+}
+.sidex-user-locations .sidex-settings-row > :first-child {
+	min-width: 100px;
+}
+.sidex-user-locations .sidex-settings-row-action:not(:empty) {
+	flex: 1 1 430px;
+	min-width: 0;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+.sidex-user-locations input {
+	flex: 1 1 190px;
+	min-width: 0;
+	padding: 5px 8px;
+	background: var(--vscode-input-background);
+	color: var(--vscode-input-foreground);
+	border: 1px solid var(--vscode-input-border, var(--vscode-widget-border, #7776));
+	border-radius: 5px;
+	font: inherit;
+}
+.sidex-user-locations input:focus {
+	outline: 1px solid var(--vscode-focusBorder);
+}
+.sidex-user-locations button:disabled {
+	cursor: default;
+	opacity: 0.6;
+}
 .sidex-models-enabled-list {
 	margin: 0;
 }

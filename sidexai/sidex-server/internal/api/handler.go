@@ -763,6 +763,20 @@ func (h *Handler) runAgentLoop(sc *safeConn, sess *session.Session, ctx *IDECont
 	h.runAgentLoopWithAgents(sc, sess, ctx, nil)
 }
 
+func loadSessionHooks(hooks *agent.HookRegistry, workspace string) {
+	// Register the project last so it can override same-name user hooks.
+	if file := paths.GlobalHooksFile(); file != "" {
+		if err := hooks.LoadFromConfig(file); err != nil {
+			log.Printf("hooks: failed to load user config: %v", err)
+		}
+	}
+	if workspace != "" {
+		if err := hooks.LoadFromConfig(filepath.Join(workspace, ".sidex", "hooks.json")); err != nil {
+			log.Printf("hooks: failed to load workspace config: %v", err)
+		}
+	}
+}
+
 func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ctx *IDEContext, activeAgents map[string]*agent.ActiveSubAgent) {
 	if activeAgents == nil {
 		activeAgents = make(map[string]*agent.ActiveSubAgent)
@@ -780,12 +794,7 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 	hooks.Register(agent.HookBeforeTurn, "exploration_nudge", agent.ExplorationNudgeHook, 90)
 	hooks.Register(agent.HookBeforeTurn, "verify_after_edit", agent.VerifyAfterEditHook, 80)
 	hooks.Register(agent.HookBeforeToolUse, "security_gate", agent.SecurityGateHook, 100)
-	// Load user-defined hooks from <workspace>/.sidex/hooks.json (no-op if absent).
-	if sess.CWD != "" {
-		if err := hooks.LoadFromConfig(filepath.Join(sess.CWD, ".sidex", "hooks.json")); err != nil {
-			log.Printf("hooks: failed to load workspace config: %v", err)
-		}
-	}
+	loadSessionHooks(hooks, sess.CWD)
 	cfg.Hooks = hooks
 
 	// Initialize AutoMode if configured via environment or if permission mode is auto_all.

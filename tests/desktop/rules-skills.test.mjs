@@ -19,10 +19,13 @@ async function withCustomizations(check, project = '/project 示例') {
     await page.addInitScript(root => {
       const native = window.__TAURI_INTERNALS__.invoke;
       const files = window.customizations = {
+        '/共享 资料/规范/规则.mdc':'# Custom rule',
+        '/共享 资料/技能/review.md':'# Custom skill',
+        '/共享 资料/自定义.json':'{"hooks":[{"name":"Review","events":["after_edit"],"builtin":"auto_format","enabled":false}]}',
         '/Users/demo/.sidex/skills/existing/SKILL.md':'# Existing skill',
         '/Users/demo/.sidex/rules/已有规则.mdc':'# Existing rule'
       };
-      const directories = new Set(['/Users/demo','/Users/demo/.sidex','/Users/demo/.sidex/skills',
+      const directories = new Set(['/共享 资料/规范','/共享 资料/技能','/Users/demo','/Users/demo/.sidex','/Users/demo/.sidex/skills',
         '/Users/demo/.sidex/rules','/Users/demo/.sidex/skills/existing']);
       const encode = data => new TextEncoder().encode(data);
       window.writes = [];
@@ -30,14 +33,14 @@ async function withCustomizations(check, project = '/project 示例') {
         if (cmd === 'get_os_info') return {platform:'macos',homedir:'/Users/demo'};
         if (cmd === 'get_env' && args.key === 'SIDEX_HOME') return null;
         const path = args.path ?? decodeURIComponent(options?.headers?.['x-sidex-path'] ?? '');
-        if (!path.includes('.sidex/') && !path.endsWith('/.sidex')) return native(cmd,args,options);
+        if (!path.startsWith('/共享 资料/') && !path.includes('.sidex/') && !path.endsWith('/.sidex')) return native(cmd,args,options);
         if (cmd === 'exists') return directories.has(path) || path in files;
         if (cmd === 'stat') {
           if (!directories.has(path) && !(path in files)) throw Error('ENOENT');
           return {is_dir:directories.has(path),is_file:path in files,size:encode(files[path] ?? '').length,modified:1700000000};
         }
         if (cmd === 'mkdir') {
-          if (!path.startsWith('/Users/demo/.sidex') && !(root && path.startsWith(root+'/.sidex'))) throw Error('Wrong root');
+          if (!path.startsWith('/共享 资料/') && !path.startsWith('/Users/demo/.sidex') && !(root && path.startsWith(root+'/.sidex'))) throw Error('Wrong root');
           directories.add(path);
           return;
         }
@@ -62,6 +65,25 @@ async function withCustomizations(check, project = '/project 示例') {
         return native(cmd,args,options);
       };
     },project);
+    await page.addInitScript(() => {
+      const native = window.__TAURI_INTERNALS__.invoke;
+      const overrides = {};
+      window.__TAURI_INTERNALS__.invoke = async (cmd,args = {},options) => {
+        if (cmd === 'customization_locations') return { overrides:{...overrides}, defaultHooks:'/data/hooks.json' };
+        if (cmd === 'customization_set_location') {
+          if (args.path === '/bad.json') throw Error('Invalid hooks file');
+          overrides[args.kind] = args.path;
+          return;
+        }
+        if (cmd === 'plugin:dialog|open') {
+          window.directoryPicker = args.options.directory;
+          return window.selection ?? null;
+        }
+        if (cmd === 'hooks_list') return overrides.hooks
+          ? [{ name:'Review', events:['after_edit'], builtin:'auto_format', enabled:false }] : [];
+        return native(cmd,args,options);
+      };
+    });
     await page.goto(origin,{waitUntil:'domcontentloaded'});
     await page.waitForFunction(() => window.__sidex_commandService);
     const section = page.locator('#section-rules');
@@ -134,3 +156,49 @@ test('no project never writes to the process working directory, and User rules s
   await button('New Rule').click();
   expect((await editor()).path).toMatch(/^\/Users\/demo\/\.sidex\/rules\/[^/]+\.md$/);
 }, ''),70000);
+
+test('User can pick separate rule, skill and hook locations, reopen, reset and keep project files separate', () => withCustomizations(async ({page,section,button,open,editor}) => {
+  const user = async () => button('User').click();
+  const field = name => section.getByRole('textbox',{name,exact:true});
+  await user();
+  await field('Rules folder').waitFor({timeout:4000});
+  const choose = async (kind, path) => {
+    await page.evaluate(value => { window.selection = value; }, path);
+    await button('Browse ' + kind).click();
+    expect(await page.evaluate(()=>window.directoryPicker)).toBe(kind !== 'hooks');
+    if (path) await button('Save ' + kind + ' location').click();
+  };
+  await choose('rules',null);
+  expect(await field('Rules folder').inputValue()).toBe('/Users/demo/.sidex/rules');
+  await choose('rules','/共享 资料/规范');
+  await section.getByText('规则',{exact:true}).waitFor({timeout:4000});
+  expect(await section.getByText('已有规则',{exact:true}).count()).toBe(0);
+  await field('Skills folder').fill('/共享 资料/技能');
+  await button('Save skills location').click();
+  await section.getByText('review',{exact:true}).waitFor({timeout:4000});
+  await choose('hooks','/bad.json');
+  await section.getByText(/Invalid hooks file/).waitFor({timeout:4000});
+  await choose('hooks','/共享 资料/自定义.json');
+  await section.getByText('Review',{exact:true}).waitFor({timeout:4000});
+  await button('Edit hooks file').click();
+  expect((await editor()).path).toBe('/共享 资料/自定义.json');
+  await open();
+  await user();
+  expect(await field('Hooks file').inputValue()).toBe('/共享 资料/自定义.json');
+  await button('New Rule').click();
+  expect((await editor()).path).toStartWith('/共享 资料/规范/');
+  await open();
+  await user();
+  await button('New Skill').click();
+  expect((await editor()).path).toStartWith('/共享 资料/技能/');
+  await open();
+  await user();
+  await button('Reset rules location').click();
+  await section.getByText('已有规则',{exact:true}).waitFor({timeout:4000});
+  expect(await field('Skills folder').inputValue()).toBe('/共享 资料/技能');
+  expect(await page.evaluate(()=>window.customizations['/共享 资料/规范/规则.mdc'])).toBe('# Custom rule');
+  await button('Project').click();
+  expect(await field('Rules folder').count()).toBe(0);
+  await button('New Skill').click();
+  expect((await editor()).path).toStartWith('/project 示例/.sidex/skills/');
+}),90000);

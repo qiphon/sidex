@@ -12,7 +12,7 @@ func init_skill(r *Registry) {
 		Name: "skill",
 		Description: `Invoke a reusable skill by name. Skills are prompt-based commands stored as markdown files that provide structured instructions for common tasks.
 
-Built-in skills: commit, review, simplify, explain. Project-specific skills are loaded from .sidex/skills/ in the workspace root. The skill body is returned as a prompt — follow its instructions step-by-step to complete the task. Use this instead of improvising workflows for tasks that have a defined skill.`,
+Built-in skills: commit, review, simplify, explain. Skills are loaded from the user skills folder and .sidex/skills/ in the workspace. The skill body is returned as a prompt — follow its instructions step-by-step to complete the task. Use this instead of improvising workflows for tasks that have a defined skill.`,
 		Parameters: map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
@@ -35,9 +35,7 @@ func (r *Registry) invokeSkill(args map[string]interface{}) ExecutionResult {
 	// Strip leading slash if the user typed "/commit" style
 	name = strings.TrimPrefix(name, "/")
 
-	allSkills := skills.BundledSkills()
-	projectSkills := skills.LoadSkills(r.cwd)
-	allSkills = append(allSkills, projectSkills...)
+	allSkills := skills.LoadAllSkills(r.cwd)
 
 	skill := skills.FindSkill(allSkills, name)
 	if skill == nil {

@@ -30,6 +30,18 @@ CommandsRegistry.registerCommand('sidex.preferences.projectRoot', accessor => {
 	return folder?.scheme === 'file' ? folder.fsPath : undefined;
 });
 
+CommandsRegistry.registerCommand('sidex.preferences.pickCustomization', async (accessor, kind: string) => {
+	const file = kind === 'hooks';
+	const selected = await accessor.get(IFileDialogService).showOpenDialog({
+		title: file ? 'Choose a trusted hooks file' : `Choose your ${kind} folder`,
+		canSelectFiles: file,
+		canSelectFolders: !file,
+		canSelectMany: false,
+		filters: file ? [{ name: 'Hooks', extensions: ['json'] }] : undefined,
+	});
+	return selected?.[0]?.fsPath;
+});
+
 CommandsRegistry.registerCommand('sidex.preferences.openCustomization', async (accessor, path: string) => {
 	const editors = accessor.get(IEditorService);
 	const group = accessor.get(IEditorGroupsService).mainPart.activeGroup;

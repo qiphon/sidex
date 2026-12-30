@@ -5,80 +5,17 @@ use std::time::Duration;
 use globset::{Glob, GlobSetBuilder};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sidex_settings::customizations::{
+    Hook, HookAction, HookDocument, HookEvent, Kind, Locations, LOCATIONS_FILE,
+};
 use tauri::State;
 use tokio::process::Command;
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-const GLOBAL_HOOKS_FILE: &str = "hooks.json";
 
-fn global_sidex_config_dir() -> PathBuf {
-    crate::app_dirs::app_data_dir()
-}
-
-// ─── Types ───────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HookConfig {
-    pub hooks: Vec<Hook>,
-}
-
-impl Default for HookConfig {
-    fn default() -> Self {
-        Self { hooks: Vec::new() }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Hook {
-    pub name: String,
-    pub event: HookEvent,
-    pub matchers: Option<HookMatchers>,
-    pub action: HookAction,
-    pub enabled: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum HookEvent {
-    AfterFileEdit,
-    BeforeFileEdit,
-    AfterShell,
-    AfterAgentTurn,
-    OnError,
-    BeforeCommit,
-    OnSessionStart,
-    OnSessionEnd,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HookMatchers {
-    pub file_patterns: Option<Vec<String>>,
-    pub tool_names: Option<Vec<String>>,
-    pub content_match: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum HookAction {
-    #[serde(rename = "command")]
-    Command {
-        command: String,
-        args: Option<Vec<String>>,
-        cwd: Option<String>,
-        timeout_ms: Option<u64>,
-    },
-    #[serde(rename = "script")]
-    Script {
-        path: String,
-        timeout_ms: Option<u64>,
-    },
-    #[serde(rename = "inject_message")]
-    InjectMessage {
-        content: String,
-        role: Option<String>,
-    },
-    #[serde(rename = "reject")]
-    Reject { reason: String },
+pub(crate) fn locations_file() -> PathBuf {
+    crate::app_dirs::app_data_dir().join(LOCATIONS_FILE)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,47 +43,57 @@ pub struct HookContext {
 
 // ─── State ───────────────────────────────────────────────────────────────────
 
+// Resolve the user file at the point of use. Edits in the workbench or
+// another window must not be overwritten from a stale in-memory snapshot.
 pub struct HooksState {
-    config: Mutex<HookConfig>,
-    config_paths: Vec<PathBuf>,
+    updates: Mutex<()>,
+    default_hooks: PathBuf,
 }
 
 impl HooksState {
     pub fn default_global() -> Self {
-        let global_path = global_sidex_config_dir().join(GLOBAL_HOOKS_FILE);
-        let config_paths = vec![global_path];
-        let config = load_merged_config(&config_paths);
-
         Self {
-            config: Mutex::new(config),
-            config_paths,
-        }
-    }
-}
-
-// ─── Config Loading ──────────────────────────────────────────────────────────
-
-fn load_config_from_path(path: &Path) -> Option<HookConfig> {
-    let content = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&content).ok()
-}
-
-fn load_merged_config(paths: &[PathBuf]) -> HookConfig {
-    let mut merged = HookConfig::default();
-
-    for path in paths {
-        if let Some(cfg) = load_config_from_path(path) {
-            for hook in cfg.hooks {
-                if let Some(pos) = merged.hooks.iter().position(|h| h.name == hook.name) {
-                    merged.hooks[pos] = hook;
-                } else {
-                    merged.hooks.push(hook);
-                }
-            }
+            updates: Mutex::new(()),
+            default_hooks: crate::app_dirs::app_data_dir().join("hooks.json"),
         }
     }
 
-    merged
+    fn path(&self) -> Result<PathBuf, String> {
+        Ok(Locations::load(&locations_file())?
+            .hooks
+            .unwrap_or_else(|| self.default_hooks.clone()))
+    }
+
+    fn desktop_hooks(&self) -> Result<Vec<Hook>, String> {
+        HookDocument::read_desktop(&self.path()?)
+    }
+
+    fn update(
+        &self,
+        edit: impl FnOnce(&mut Vec<Value>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _lock = self.updates.lock().map_err(|e| e.to_string())?;
+        let path = self.path()?;
+        let mut doc = HookDocument::read(&path)?;
+        edit(&mut doc.hooks)?;
+        doc.save(&path)
+    }
+}
+
+#[tauri::command]
+pub fn customization_locations(state: State<'_, HooksState>) -> Result<Value, String> {
+    let overrides = Locations::load(&locations_file())?;
+    Ok(json!({"overrides": overrides, "defaultHooks": state.default_hooks}))
+}
+
+#[tauri::command]
+pub fn customization_set_location(
+    state: State<'_, HooksState>,
+    kind: Kind,
+    path: Option<PathBuf>,
+) -> Result<(), String> {
+    let _lock = state.updates.lock().map_err(|e| e.to_string())?;
+    Locations::set(&locations_file(), kind, path)
 }
 
 // ─── Matching ────────────────────────────────────────────────────────────────
@@ -414,9 +361,8 @@ fn detect_interpreter(path: &str) -> String {
 // ─── Tauri Commands ──────────────────────────────────────────────────────────
 
 #[tauri::command]
-pub fn hooks_list(state: State<'_, HooksState>) -> Result<Vec<Hook>, String> {
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    Ok(config.hooks.clone())
+pub fn hooks_list(state: State<'_, HooksState>) -> Result<Vec<Value>, String> {
+    Ok(HookDocument::read(&state.path()?)?.hooks)
 }
 
 #[tauri::command]
@@ -425,15 +371,11 @@ pub async fn hooks_trigger(
     state: State<'_, HooksState>,
     request: HookTriggerRequest,
 ) -> Result<Vec<HookResult>, String> {
-    let hooks: Vec<Hook> = {
-        let config = state.config.lock().map_err(|e| e.to_string())?;
-        config
-            .hooks
-            .iter()
-            .filter(|h| matches_hook(h, &request.event, &request.context))
-            .cloned()
-            .collect()
-    };
+    let hooks: Vec<Hook> = state
+        .desktop_hooks()?
+        .into_iter()
+        .filter(|h| matches_hook(h, &request.event, &request.context))
+        .collect();
 
     let mut results = Vec::with_capacity(hooks.len());
     for hook in &hooks {
@@ -452,37 +394,30 @@ pub async fn hooks_trigger(
 
 #[tauri::command]
 pub fn hooks_reload(state: State<'_, HooksState>) -> Result<(), String> {
-    let new_config = load_merged_config(&state.config_paths);
-    let mut config = state.config.lock().map_err(|e| e.to_string())?;
-    *config = new_config;
-    Ok(())
+    state.desktop_hooks().map(|_| ())
 }
 
 #[tauri::command]
 pub fn hooks_add(state: State<'_, HooksState>, hook: Hook) -> Result<(), String> {
-    let mut config = state.config.lock().map_err(|e| e.to_string())?;
-
-    if config.hooks.iter().any(|h| h.name == hook.name) {
-        return Err(format!("Hook '{}' already exists", hook.name));
-    }
-
-    config.hooks.push(hook);
-    persist_project_config(&config, &state.config_paths)?;
-    Ok(())
+    state.update(|hooks| {
+        if hooks.iter().any(|h| h["name"] == hook.name) {
+            return Err(format!("Hook '{}' already exists", hook.name));
+        }
+        hooks.push(serde_json::to_value(hook).map_err(|e| e.to_string())?);
+        Ok(())
+    })
 }
 
 #[tauri::command]
 pub fn hooks_remove(state: State<'_, HooksState>, name: String) -> Result<(), String> {
-    let mut config = state.config.lock().map_err(|e| e.to_string())?;
-    let before = config.hooks.len();
-    config.hooks.retain(|h| h.name != name);
-
-    if config.hooks.len() == before {
-        return Err(format!("Hook '{name}' not found"));
-    }
-
-    persist_project_config(&config, &state.config_paths)?;
-    Ok(())
+    state.update(|hooks| {
+        let before = hooks.len();
+        hooks.retain(|h| h["name"] != name);
+        if hooks.len() == before {
+            return Err(format!("Hook '{name}' not found"));
+        }
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -491,16 +426,14 @@ pub fn hooks_toggle(
     name: String,
     enabled: bool,
 ) -> Result<(), String> {
-    let mut config = state.config.lock().map_err(|e| e.to_string())?;
-    let hook = config
-        .hooks
-        .iter_mut()
-        .find(|h| h.name == name)
-        .ok_or_else(|| format!("Hook '{name}' not found"))?;
-
-    hook.enabled = enabled;
-    persist_project_config(&config, &state.config_paths)?;
-    Ok(())
+    state.update(|hooks| {
+        let hook = hooks
+            .iter_mut()
+            .find(|h| h["name"] == name)
+            .ok_or_else(|| format!("Hook '{name}' not found"))?;
+        hook["enabled"] = Value::Bool(enabled);
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -510,35 +443,10 @@ pub async fn hooks_test(
     name: String,
     context: HookContext,
 ) -> Result<HookResult, String> {
-    let hook = {
-        let config = state.config.lock().map_err(|e| e.to_string())?;
-        config
-            .hooks
-            .iter()
-            .find(|h| h.name == name)
-            .cloned()
-            .ok_or_else(|| format!("Hook '{name}' not found"))?
-    };
-
+    let hook = state
+        .desktop_hooks()?
+        .into_iter()
+        .find(|h| h.name == name)
+        .ok_or_else(|| format!("Hook '{name}' not found"))?;
     Ok(execute_hook(&app, &hook, &context).await)
-}
-
-// ─── Persistence ─────────────────────────────────────────────────────────────
-
-fn persist_project_config(config: &HookConfig, config_paths: &[PathBuf]) -> Result<(), String> {
-    let project_path = config_paths
-        .last()
-        .ok_or_else(|| "No project config path configured".to_string())?;
-
-    if let Some(parent) = project_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create config dir: {e}"))?;
-    }
-
-    let json = serde_json::to_string_pretty(config)
-        .map_err(|e| format!("Failed to serialize config: {e}"))?;
-
-    std::fs::write(project_path, json)
-        .map_err(|e| format!("Failed to write config to {}: {e}", project_path.display()))?;
-
-    Ok(())
 }

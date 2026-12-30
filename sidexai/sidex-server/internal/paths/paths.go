@@ -1,6 +1,7 @@
 package paths
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,15 +43,26 @@ func GlobalMCP() string {
 	return filepath.Join(SidexHome(), "mcp.json")
 }
 
-// GlobalSkillsDir returns the path to user-global skills (~/.sidex/skills/).
-func GlobalSkillsDir() string {
-	return filepath.Join(SidexHome(), "skills")
+// The desktop supplies the path to its machine-local settings, never a
+// workspace file. Read on use so changing locations needs no server restart.
+func userLocation(kind, fallback string) string {
+	file := os.Getenv("SIDEX_CUSTOMIZATION_LOCATIONS")
+	if !filepath.IsAbs(file) {
+		return fallback
+	}
+	data, err := os.ReadFile(file)
+	var locations map[string]string
+	if err == nil && json.Unmarshal(data, &locations) == nil && filepath.IsAbs(locations[kind]) {
+		return locations[kind]
+	}
+	return fallback
 }
 
-// GlobalRulesDir returns the path to user-global rules (~/.sidex/rules/).
-func GlobalRulesDir() string {
-	return filepath.Join(SidexHome(), "rules")
-}
+func GlobalSkillsDir() string { return userLocation("skills", filepath.Join(SidexHome(), "skills")) }
+func GlobalRulesDir() string  { return userLocation("rules", filepath.Join(SidexHome(), "rules")) }
+
+// GlobalHooksFile only opts into user command hooks when a file was selected.
+func GlobalHooksFile() string { return userLocation("hooks", "") }
 
 // GlobalAgentsDir returns the path to user-global custom subagents (~/.sidex/agents/).
 func GlobalAgentsDir() string {
@@ -174,8 +186,9 @@ func EnsureProjectDirs(workspacePath string) error {
 func EnsureGlobalDirs() error {
 	dirs := []string{
 		SidexHome(),
-		GlobalSkillsDir(),
-		GlobalRulesDir(),
+		// An offline custom folder must not prevent the server from starting.
+		filepath.Join(SidexHome(), "skills"),
+		filepath.Join(SidexHome(), "rules"),
 		GlobalAgentsDir(),
 		PlansDir(),
 		ProjectsDir(),

@@ -5,6 +5,7 @@
 //! default values matching VS Code conventions, language-specific overrides,
 //! settings migration, profiles, and settings sync.
 
+pub mod customizations;
 pub mod defaults;
 pub mod backup;
 pub mod jsonc;
