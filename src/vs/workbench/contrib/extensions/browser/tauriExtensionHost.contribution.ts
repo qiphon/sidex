@@ -34,6 +34,7 @@ import { IStatusbarService, StatusbarAlignment } from '../../../services/statusb
 import type { IStatusbarEntryAccessor } from '../../../services/statusbar/browser/statusbar.js';
 import { EndOfLineSequence, type ITextModel } from '../../../../editor/common/model.js';
 import { EditorOption } from '../../../../editor/common/config/editorOptions.js';
+import { reportFormatDetails } from '../../../../editor/contrib/format/browser/formatLog.js';
 import { SnippetController2 } from '../../../../editor/contrib/snippet/browser/snippetController2.js';
 import type { Position } from '../../../../editor/common/core/position.js';
 import type { CancellationToken as _CancellationToken } from '../../../../base/common/cancellation.js';
@@ -1004,6 +1005,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 		this._wasmProviderRegistrations.push(
 			this.languageFeatures.documentFormattingEditProvider.register(wasmLanguages, {
+				displayName: 'WASM',
 				provideDocumentFormattingEdits: async (model, options, _token) => {
 					try {
 						const version = model.getVersionId();
@@ -1020,6 +1022,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 						}
 						return result.map((e: any) => ({ range: toVscRange(e.range), text: e.newText }));
 					} catch {
+						reportFormatDetails(_token, { result: 'failed' });
 						return null;
 					}
 				},
@@ -2825,6 +2828,16 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		const stale = () => token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== version;
 		if (stale()) { return null; }
 		try {
+			if (formatter.extensionId?.toLowerCase() === 'oxc.oxc-vscode') {
+				// Log the same folder settings sent by _sendExtensionSettings. The
+				// external extension does not return its resolved filesystem path.
+				const scope = { resource: model.uri };
+				reportFormatDetails(token, {
+					source: 'extension-setting',
+					configPath: this.configurationService.getValue<string | null>('oxc.fmt.configPath', scope) ?? null,
+					disableNestedConfig: this.configurationService.getValue<boolean>('oxc.fmt.disableNestedConfig', scope) ?? false
+				});
+			}
 			const result = await this._request<any[]>(range ? 'provideRangeFormatting' : 'provideFormatting', {
 				providerId: formatter.providerId,
 				extensionId: formatter.extensionId,
@@ -2843,6 +2856,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			}
 			return result.map(e => ({ range: toVscRange(e.range), text: e.newText }));
 		} catch (error) {
+			reportFormatDetails(token, { result: stale() ? 'cancelled' : 'failed' });
 			if (!stale()) {
 				const name = formatter.displayName || formatter.extensionId || model.getLanguageId();
 				this.notificationService.error(localize('formatterFailed', 'Formatting with {0} failed: {1}', name,

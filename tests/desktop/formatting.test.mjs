@@ -15,6 +15,7 @@ const providers = [
     extensionId: 'oxc.oxc-vscode', displayName: 'Oxc', providerId: 17 }
 ];
 const requests = [];
+const formatLog = [];
 let scopes;
 let browser, server, page, formatterError;
 
@@ -59,6 +60,9 @@ beforeAll(async () => {
   });
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || Bun.which('chromium') || undefined });
   page = await browser.newPage({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36' });
+  page.on('console', message => {
+    if (message.text().includes('[SideX-Format]')) formatLog.push(message.text());
+  });
   await page.route('**/*', route => route.request().url().startsWith(server.url.href) ? route.continue() : route.abort());
   await page.addInitScript(installDesktop, {
     folder, files: [file, '/data/User/settings.json'], launches: [{ path: file, isDirectory: false }], content
@@ -94,6 +98,7 @@ afterAll(async () => {
 
 async function format(command, choice) {
   requests.length = 0;
+  formatLog.length = 0;
   await page.evaluate(({ command, content }) => {
     const editor = window.__sidex_editorService.activeTextEditorControl;
     editor.setValue(content);
@@ -115,6 +120,8 @@ test('the installed Oxc provider receives the user config path for its workspace
 test('Format Document With applies the one-off choice, including a non-default provider', async () => {
   expect(await format('editor.action.formatDocument.multiple', 'TypeScript 7')).toBe('let x = 1');
   expect(requests.map(r => r.providerId)).toEqual([11]);
+  expect(formatLog.join('\n')).toContain('provider=ts.preview');
+  expect(formatLog.join('\n')).not.toContain('local.json');
   expect(await format('editor.action.formatDocument.multiple', 'Oxc')).toBe('let x = 1;');
   expect(requests.map(r => r.providerId)).toEqual([17]);
 }, 15000);
@@ -122,6 +129,11 @@ test('Format Document With applies the one-off choice, including a non-default p
 test('Format Selection uses the requested provider and sends a zero-based range', async () => {
   expect(await format('editor.action.formatSelection.multiple', 'Oxc')).toBe('let x = 1;');
   expect(requests).toHaveLength(1);
+  expect(formatLog.join('\n')).toContain('provider=oxc.oxc-vscode');
+  expect(formatLog.join('\n')).toContain('source=extension-setting');
+  expect(formatLog.join('\n')).toContain('config/local.json');
+  expect(formatLog.join('\n')).toContain('kind=selection');
+  expect(formatLog.join('\n')).toContain('result=applied');
   expect(requests[0]).toMatchObject({ type: 'provideRangeFormatting', providerId: 17,
     range: { start: { line: 0, character: 0 }, end: { line: 0, character: content.length } } });
 }, 10000);
@@ -130,6 +142,8 @@ test('a formatting failure is visible and keeps the buffer unchanged', async () 
   formatterError = 'Formatting service offline';
   try {
     expect(await format('editor.action.formatDocument.multiple', 'Oxc')).toBe(content);
+    expect(formatLog.join('\n')).toContain('result=failed');
+    expect(formatLog.join('\n')).not.toContain('result=unchanged');
     await page.getByText(/Formatting service offline/).first().waitFor({ timeout: 3000 });
   } finally {
     formatterError = undefined;
@@ -143,6 +157,7 @@ test('Format Document honors the language default without reopening the picker',
 
 test('the Linux format shortcut reaches the default formatter when editing text', async () => {
   requests.length = 0;
+  formatLog.length = 0;
   await page.evaluate(text => {
     const editor = window.__sidex_editorService.activeTextEditorControl;
     editor.setValue(text);
@@ -155,6 +170,7 @@ test('the Linux format shortcut reaches the default formatter when editing text'
 
 test('user settings use the profile path and stay out of the external Oxc host', async () => {
   requests.length = 0;
+  formatLog.length = 0;
   const value = '{\n// Keep this\n         "editor.formatOnSave":true,\n}';
   const state = await page.evaluate(async value => {
     await window.__sidex_commandService.executeCommand('workbench.action.openSettingsJson');

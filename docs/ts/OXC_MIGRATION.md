@@ -128,6 +128,27 @@ If `editor.defaultFormatter` is `oxc.oxc-vscode`, an installed Oxc formatter
 still takes priority. When it is unavailable for the file, SideX uses the
 bundled formatter. Set `oxc.enable.oxfmt` to `false` to disable it.
 
+### Check which configuration ran
+
+In **Output → Window**, filter for `[SideX-Format]` after formatting a document,
+formatting a selection, or saving with format on save enabled. Check `provider`
+first. The entry includes the result, number of edits and elapsed time.
+
+- `provider=sidex.oxfmt` uses the built-in formatter. Both `oxc.fmt.configPath`
+  and `oxc.fmt.disableNestedConfig` can be set inside `[typescript]` or another
+  language block. User settings files use only user configuration.
+- `source=explicit` shows the resolved path passed to Oxfmt, even if that
+  file is missing. `source=auto` shows the nearest Oxfmt configuration found
+  by following its search order. `configPath=null` means no Oxfmt file was
+  found. EditorConfig and formatter defaults may still apply.
+- `provider=oxc.oxc-vscode` with `source=extension-setting` shows the setting
+  sent to the installed extension. The extension resolves its own paths and
+  does not return the file it loaded.
+
+`applied` means the buffer changed. `unchanged` means there were no edits to
+apply. `cancelled` includes results discarded after typing. For `failed`, see
+the accompanying error notification. `skipped` means no provider was selected.
+
 ## Oxlint in the desktop editor
 
 SideX runs the bundled Oxlint language server for open JavaScript, JSX,

@@ -7,6 +7,7 @@ import { URI } from '../../../../base/common/uri.js';
 import { Range } from '../../../../editor/common/core/range.js';
 import { DocumentFormattingEditProvider } from '../../../../editor/common/languages.js';
 import { ILanguageFeaturesService } from '../../../../editor/common/services/languageFeatures.js';
+import { reportFormatDetails } from '../../../../editor/contrib/format/browser/formatLog.js';
 import { localize } from '../../../../nls.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { ConfigurationScope, Extensions, IConfigurationNode, IConfigurationRegistry } from '../../../../platform/configuration/common/configurationRegistry.js';
@@ -57,7 +58,7 @@ function registerSettings(): void {
 		}
 	}
 	if (Object.keys(properties).length) {
-		registry.registerConfiguration({ id: oxfmtId, title: 'Oxc', scope: ConfigurationScope.RESOURCE, properties });
+		registry.registerConfiguration({ id: oxfmtId, title: 'Oxc', scope: ConfigurationScope.LANGUAGE_OVERRIDABLE, properties });
 	}
 }
 
@@ -118,6 +119,7 @@ class OxfmtContribution extends Disposable {
 						if (profile) {
 							const data = files.getProvider(resource.scheme);
 							if (!(data instanceof TauriUserDataProvider)) {
+								reportFormatDetails(token, { result: 'failed' });
 								return null;
 							}
 							file = URI.file(await data.resolveFilePath(resource));
@@ -126,21 +128,38 @@ class OxfmtContribution extends Disposable {
 							}
 						}
 						// Never load workspace-supplied formatter scripts for user settings.
+						const overrides = { resource, overrideIdentifier: model.getLanguageId() };
 						const setting = <T>(key: string) => profile
-							? config.inspect<T>(key, { resource }).userValue
-							: config.getValue<T>(key, { resource });
+							? config.inspect<T>(key, overrides).userValue
+							: config.getValue<T>(key, overrides);
 						const root = profile ? dirname(file) : workspace.getWorkspaceFolder(file)?.uri ?? dirname(file);
-						const formatted = await invoke<string>('oxfmt_format', {
-							root: root.fsPath, file: file.fsPath, text,
-							configPath: setting<string | null>('oxc.fmt.configPath') ?? null,
-							disableNestedConfig: setting<boolean>('oxc.fmt.disableNestedConfig') ?? false
+						const configPath = setting<string | null>('oxc.fmt.configPath')?.trim() || null;
+						const disableNestedConfig = setting<boolean>('oxc.fmt.disableNestedConfig') ?? false;
+						reportFormatDetails(token, { source: configPath ? 'explicit' : 'auto', configPath, disableNestedConfig });
+						const response = await invoke<string | { formatted: string; configPath: string | null }>('oxfmt_format', {
+							root: root.fsPath, file: file.fsPath, text, configPath, disableNestedConfig
 						});
-						if (!stale() && typeof formatted === 'string' && formatted !== text) {
+						const formatted = typeof response === 'string' ? response : response.formatted;
+						if (typeof response !== 'string') {
+							reportFormatDetails(token, { configPath: response.configPath });
+						}
+						if (stale()) {
+							reportFormatDetails(token, { result: 'cancelled' });
+						} else if (typeof formatted !== 'string') {
+							throw new Error(localize('oxfmt.invalidResult', 'Oxfmt returned an invalid response.'));
+						} else if (formatted !== text) {
 							return [{ range: model.getFullModelRange(), text: formatted }];
 						}
 					} catch (error) {
-						if (!stale()) {
-							notifications.error(localize('oxfmt.failed', 'Oxfmt failed: {0}', error instanceof Error ? error.message : String(error)));
+						if (error && typeof error === 'object' && 'configPath' in error && typeof error.configPath === 'string') {
+							reportFormatDetails(token, { configPath: error.configPath });
+						}
+						if (stale()) {
+							reportFormatDetails(token, { result: 'cancelled' });
+						} else {
+							reportFormatDetails(token, { result: 'failed' });
+							const message = error && typeof error === 'object' && 'message' in error ? error.message : String(error);
+							notifications.error(localize('oxfmt.failed', 'Oxfmt failed: {0}', String(message)));
 						}
 					}
 					return null;

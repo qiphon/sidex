@@ -63,7 +63,7 @@ pub async fn oxfmt_format(
     text: String,
     config_path: Option<String>,
     disable_nested_config: bool,
-) -> Result<String, String> {
+) -> Result<sidex_lsp::oxfmt::FormattedDocument, sidex_lsp::oxfmt::FormatError> {
     let bun = super::extension_platform::resolve_extension_runtime(&app)?;
     sidex_lsp::oxfmt::format_document(
         &bun.path,

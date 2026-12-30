@@ -20,6 +20,10 @@ afterAll(async () => { await browser?.close(); });
 
 async function open(settings) {
   const page = await browser.newPage();
+  page.formatLog = [];
+  page.on('console', message => {
+    if (message.text().includes('[SideX-Format]')) page.formatLog.push(message.text());
+  });
   await page.context().route('**/*', async route => {
     const url = new URL(route.request().url());
     if (!url.href.startsWith(origin)) return route.abort();
@@ -38,7 +42,9 @@ async function open(settings) {
       if (cmd !== 'oxfmt_format') return invoke(cmd, args, opts);
       window.requests.push(args);
       if (args.text === 'wait') await new Promise(resolve => { window.finish = resolve; });
-      if (args.configPath === 'missing.json') throw Error('Could not read missing.json');
+      if (args.configPath === 'missing.json') throw { message: 'Could not read missing.json', configPath: args.root + '/missing.json' };
+      if (args.configPath === 'custom.jsonc') return { formatted: result, configPath: args.root + '/custom.jsonc' };
+      if (!args.configPath) return { formatted: result, configPath: args.root + '/.oxfmtrc.json' };
       return args.file === '/data/User/settings.json' ? userSettings : result;
     };
   }, { settings, result, userSettings });
@@ -78,6 +84,9 @@ test('format on save uses the bundled formatter and leaves config discovery enab
     expect(await page.evaluate(() => window.requests)).toEqual([{ root: folder, file: path, text,
       configPath: null, disableNestedConfig: false }]);
     expect(await page.evaluate(() => window.saved)).toBe(result);
+    expect(page.formatLog.join('\n')).toContain('source=auto');
+    expect(page.formatLog.join('\n')).toContain(join(folder, '.oxfmtrc.json'));
+    expect(page.formatLog.join('\n')).toContain('result=applied');
   } finally { await page.close(); }
 }, 30000);
 
@@ -93,6 +102,8 @@ test('saving user settings formats the dirty JSONC with the user configuration b
     expect(await page.evaluate(() => window.requests)).toEqual([{ root: '/data/User', file: '/data/User/settings.json',
       text: dirty, configPath, disableNestedConfig: true }]);
     expect(await page.evaluate(() => window.saved)).toBe(userSettings);
+    expect(page.formatLog.join('\n')).toContain(configPath);
+    expect(page.formatLog.join('\n')).not.toContain('注释');
   } finally { await page.close(); }
 }, 30000);
 
@@ -122,6 +133,7 @@ test('a delayed format cannot overwrite subsequent typing', async () => {
       return window.done;
     });
     expect(await page.evaluate(() => window.__sidex_editorService.activeTextEditorControl.getValue())).toBe('newer');
+    expect(page.formatLog.join('\n')).toContain('result=cancelled');
   } finally { await page.close(); }
 }, 30000);
 
@@ -132,5 +144,41 @@ test('a broken config surfaces the path without changing the file', async () => 
     await page.evaluate(() => window.done);
     await page.getByText(/Could not read missing.json/).first().waitFor({ timeout: 3000 });
     expect(await page.evaluate(() => window.__sidex_editorService.activeTextEditorControl.getValue())).toBe(text);
+    expect(page.formatLog.join('\n')).toContain(join(folder, 'missing.json'));
+    expect(page.formatLog.join('\n')).toContain('result=failed');
+    expect(page.formatLog.join('\n')).not.toContain('result=unchanged');
+  } finally { await page.close(); }
+}, 30000);
+
+test('language-specific config wins and Window logs the resolved path and final result without buffer text', async () => {
+  const page = await open({
+    'editor.defaultFormatter': 'sidex.oxfmt', 'oxc.fmt.configPath': 'other.json',
+    '[typescript]': { 'oxc.fmt.configPath': 'custom.jsonc', 'oxc.fmt.disableNestedConfig': true }
+  });
+  try {
+    await run(page, 'const privateValue="never-log-this"');
+    await page.evaluate(() => window.done);
+    expect(await page.evaluate(() => window.requests[0])).toMatchObject({ configPath: 'custom.jsonc', disableNestedConfig: true });
+    expect(await page.evaluate(() => window.__sidex_editorService.activeTextEditorControl.getValue())).toBe(result);
+    await run(page, result);
+    await page.evaluate(() => window.done);
+    const log = page.formatLog.join('\n');
+    expect(log).toContain('provider=sidex.oxfmt');
+    expect(log).toContain('source=explicit');
+    expect(log).toContain(join(folder, 'custom.jsonc'));
+    expect(log).toContain('disableNestedConfig=true');
+    expect(log).toContain('result=applied');
+    expect(log).toContain('result=unchanged');
+    expect(log).not.toContain('never-log-this');
+    // Both the command and the Output view are registered during startup.
+    await page.waitForFunction(async () => {
+      if (document.querySelector('.panel .view-lines')) return true;
+      await window.__sidex_commandService.executeCommand('workbench.action.showWindowLog').catch(() => {});
+      return false;
+    }, null, { timeout: 8000, polling: 300 });
+    // Startup messages can scroll earlier results out of the virtualized view.
+    await page.locator('.panel').getByPlaceholder(/^Filter/).fill('SideX-Format', { timeout: 3000 });
+    await page.locator('.panel .view-lines').filter({ hasText: 'SideX-Format' })
+      .filter({ hasText: 'custom.jsonc' }).first().waitFor({ timeout: 6000 });
   } finally { await page.close(); }
 }, 30000);

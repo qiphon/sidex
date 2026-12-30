@@ -31,6 +31,7 @@ import {
 } from '../../../common/languages.js';
 import { IEditorWorkerService } from '../../../common/services/editorWorker.js';
 import { IResolvedTextEditorModel, ITextModelService } from '../../../common/services/resolverService.js';
+import { startFormatLog } from './formatLog.js';
 import { FormattingEdit } from './formattingEdit.js';
 import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
 import { ExtensionIdentifierSet } from '../../../../platform/extensions/common/extensions.js';
@@ -135,6 +136,7 @@ export async function formatDocumentRangesWithSelectedProvider(
 	userGesture: boolean
 ): Promise<void> {
 	const instaService = accessor.get(IInstantiationService);
+	const logService = accessor.get(ILogService);
 	const { documentRangeFormattingEditProvider: documentRangeFormattingEditProviderRegistry } =
 		accessor.get(ILanguageFeaturesService);
 	const model = isCodeEditor(editorOrModel) ? editorOrModel.getModel() : editorOrModel;
@@ -150,6 +152,8 @@ export async function formatDocumentRangesWithSelectedProvider(
 			token,
 			userGesture
 		);
+	} else {
+		logService.info(`[SideX-Format] kind=selection language=${model.getLanguageId()} result=skipped reason=no-provider-selected`);
 	}
 }
 
@@ -163,23 +167,18 @@ export async function formatDocumentRangesWithProvider(
 ): Promise<boolean> {
 	const workerService = accessor.get(IEditorWorkerService);
 	const logService = accessor.get(ILogService);
-	const accessibilitySignalService = accessor.get(IAccessibilitySignalService);
+	return runFormatter(accessor, provider, editorOrModel, 'selection', FormattingMode.Explicit, token, userGesture,
+		(model, request) => computeRangeEdits(workerService, logService, provider, model, rangeOrRanges, request));
+}
 
-	let model: ITextModel;
-	let cts: CancellationTokenSource;
-	if (isCodeEditor(editorOrModel)) {
-		model = editorOrModel.getModel();
-		cts = new EditorStateCancellationTokenSource(
-			editorOrModel,
-			CodeEditorStateFlag.Value | CodeEditorStateFlag.Position,
-			undefined,
-			token
-		);
-	} else {
-		model = editorOrModel;
-		cts = new TextModelCancellationTokenSource(editorOrModel, token);
-	}
-
+async function computeRangeEdits(
+	workerService: IEditorWorkerService,
+	logService: ILogService,
+	provider: DocumentRangeFormattingEditProvider,
+	model: ITextModel,
+	rangeOrRanges: Range | Range[],
+	token: CancellationToken
+): Promise<TextEdit[] | undefined> {
 	// make sure that ranges don't overlap nor touch each other
 	const ranges: Range[] = [];
 	let len = 0;
@@ -195,9 +194,9 @@ export async function formatDocumentRangesWithProvider(
 		logService.trace(`[format][provideDocumentRangeFormattingEdits] (request)`, provider.extensionId?.value, range);
 
 		const result =
-			(await provider.provideDocumentRangeFormattingEdits(model, range, model.getFormattingOptions(), cts.token)) || [];
+			(await provider.provideDocumentRangeFormattingEdits(model, range, model.getFormattingOptions(), token)) || [];
 
-		logService.trace(`[format][provideDocumentRangeFormattingEdits] (response)`, provider.extensionId?.value, result);
+		logService.trace(`[format][provideDocumentRangeFormattingEdits] (response)`, provider.extensionId?.value, result.length);
 
 		return result;
 	};
@@ -230,100 +229,54 @@ export async function formatDocumentRangesWithProvider(
 
 	const allEdits: TextEdit[] = [];
 	const rawEditsList: TextEdit[][] = [];
-	try {
-		if (typeof provider.provideDocumentRangesFormattingEdits === 'function') {
-			logService.trace(`[format][provideDocumentRangeFormattingEdits] (request)`, provider.extensionId?.value, ranges);
-			const result =
-				(await provider.provideDocumentRangesFormattingEdits(model, ranges, model.getFormattingOptions(), cts.token)) ||
-				[];
-			logService.trace(`[format][provideDocumentRangeFormattingEdits] (response)`, provider.extensionId?.value, result);
-			rawEditsList.push(result);
-		} else {
-			for (const range of ranges) {
-				if (cts.token.isCancellationRequested) {
-					return true;
-				}
-				rawEditsList.push(await computeEdits(range));
-			}
-
-			for (let i = 0; i < ranges.length; ++i) {
-				for (let j = i + 1; j < ranges.length; ++j) {
-					if (cts.token.isCancellationRequested) {
-						return true;
-					}
-					if (hasIntersectingEdit(rawEditsList[i], rawEditsList[j])) {
-						// Merge ranges i and j into a single range, recompute the associated edits
-						const mergedRange = Range.plusRange(ranges[i], ranges[j]);
-						const edits = await computeEdits(mergedRange);
-						ranges.splice(j, 1);
-						ranges.splice(i, 1);
-						ranges.push(mergedRange);
-						rawEditsList.splice(j, 1);
-						rawEditsList.splice(i, 1);
-						rawEditsList.push(edits);
-						// Restart scanning
-						i = 0;
-						j = 0;
-					}
-				}
-			}
-		}
-
-		for (const rawEdits of rawEditsList) {
-			if (cts.token.isCancellationRequested) {
-				return true;
-			}
-			const minimalEdits = await workerService.computeMoreMinimalEdits(model.uri, rawEdits);
-			if (minimalEdits) {
-				allEdits.push(...minimalEdits);
-			}
-		}
-
-		if (cts.token.isCancellationRequested) {
-			return true;
-		}
-	} finally {
-		cts.dispose();
-	}
-
-	if (allEdits.length === 0) {
-		return false;
-	}
-
-	if (isCodeEditor(editorOrModel)) {
-		// use editor to apply edits
-		FormattingEdit.execute(editorOrModel, allEdits, true);
-		editorOrModel.revealPositionInCenterIfOutsideViewport(editorOrModel.getPosition(), ScrollType.Immediate);
+	if (typeof provider.provideDocumentRangesFormattingEdits === 'function') {
+		logService.trace(`[format][provideDocumentRangeFormattingEdits] (request)`, provider.extensionId?.value, ranges);
+		const result =
+			(await provider.provideDocumentRangesFormattingEdits(model, ranges, model.getFormattingOptions(), token)) ||
+			[];
+		logService.trace(`[format][provideDocumentRangeFormattingEdits] (response)`, provider.extensionId?.value, result.length);
+		rawEditsList.push(result);
 	} else {
-		// use model to apply edits
-		const [{ range }] = allEdits;
-		const initialSelection = new Selection(
-			range.startLineNumber,
-			range.startColumn,
-			range.endLineNumber,
-			range.endColumn
-		);
-		model.pushEditOperations(
-			[initialSelection],
-			allEdits.map(edit => {
-				return {
-					text: edit.text,
-					range: Range.lift(edit.range),
-					forceMoveMarkers: true
-				};
-			}),
-			undoEdits => {
-				for (const { range } of undoEdits) {
-					if (Range.areIntersectingOrTouching(range, initialSelection)) {
-						return [new Selection(range.startLineNumber, range.startColumn, range.endLineNumber, range.endColumn)];
-					}
-				}
-				return null;
+		for (const range of ranges) {
+			if (token.isCancellationRequested) {
+				return undefined;
 			}
-		);
+			rawEditsList.push(await computeEdits(range));
+		}
+
+		for (let i = 0; i < ranges.length; ++i) {
+			for (let j = i + 1; j < ranges.length; ++j) {
+				if (token.isCancellationRequested) {
+					return undefined;
+				}
+				if (hasIntersectingEdit(rawEditsList[i], rawEditsList[j])) {
+					// Merge ranges i and j into a single range, recompute the associated edits
+					const mergedRange = Range.plusRange(ranges[i], ranges[j]);
+					const edits = await computeEdits(mergedRange);
+					ranges.splice(j, 1);
+					ranges.splice(i, 1);
+					ranges.push(mergedRange);
+					rawEditsList.splice(j, 1);
+					rawEditsList.splice(i, 1);
+					rawEditsList.push(edits);
+					// Restart scanning
+					i = 0;
+					j = 0;
+				}
+			}
+		}
 	}
-	accessibilitySignalService.playSignal(AccessibilitySignal.format, { userGesture });
-	return true;
+
+	for (const rawEdits of rawEditsList) {
+		if (token.isCancellationRequested) {
+			return undefined;
+		}
+		const minimalEdits = await workerService.computeMoreMinimalEdits(model.uri, rawEdits);
+		if (minimalEdits) {
+			allEdits.push(...minimalEdits);
+		}
+	}
+	return allEdits;
 }
 
 export async function formatDocumentWithSelectedProvider(
@@ -335,6 +288,7 @@ export async function formatDocumentWithSelectedProvider(
 	userGesture?: boolean
 ): Promise<void> {
 	const instaService = accessor.get(IInstantiationService);
+	const logService = accessor.get(ILogService);
 	const languageFeaturesService = accessor.get(ILanguageFeaturesService);
 	const model = isCodeEditor(editorOrModel) ? editorOrModel.getModel() : editorOrModel;
 	const provider = getRealAndSyntheticDocumentFormattersOrdered(
@@ -346,6 +300,8 @@ export async function formatDocumentWithSelectedProvider(
 	if (selected) {
 		progress.report(selected);
 		await instaService.invokeFunction(formatDocumentWithProvider, selected, editorOrModel, mode, token, userGesture);
+	} else {
+		logService.info(`[SideX-Format] kind=document language=${model.getLanguageId()} result=skipped reason=no-provider-selected`);
 	}
 }
 
@@ -358,6 +314,22 @@ export async function formatDocumentWithProvider(
 	userGesture?: boolean
 ): Promise<boolean> {
 	const workerService = accessor.get(IEditorWorkerService);
+	return runFormatter(accessor, provider, editorOrModel, 'document', mode, token, userGesture, async (model, request) => {
+		const rawEdits = await provider.provideDocumentFormattingEdits(model, model.getFormattingOptions(), request);
+		return workerService.computeMoreMinimalEdits(model.uri, rawEdits);
+	});
+}
+
+async function runFormatter(
+	accessor: ServicesAccessor,
+	provider: DocumentFormattingEditProvider | DocumentRangeFormattingEditProvider,
+	editorOrModel: ITextModel | IActiveCodeEditor,
+	kind: 'selection' | 'document',
+	mode: FormattingMode,
+	token: CancellationToken,
+	userGesture: boolean | undefined,
+	compute: (model: ITextModel, token: CancellationToken) => Promise<TextEdit[] | undefined>
+): Promise<boolean> {
 	const accessibilitySignalService = accessor.get(IAccessibilitySignalService);
 
 	let model: ITextModel;
@@ -375,23 +347,41 @@ export async function formatDocumentWithProvider(
 		cts = new TextModelCancellationTokenSource(editorOrModel, token);
 	}
 
-	let edits: TextEdit[] | undefined;
+	const finish = startFormatLog(accessor.get(ILogService), model, provider, kind, cts.token);
 	try {
-		const rawEdits = await provider.provideDocumentFormattingEdits(model, model.getFormattingOptions(), cts.token);
-
-		edits = await workerService.computeMoreMinimalEdits(model.uri, rawEdits);
-
+		// Stop observing the editor before applying our own edits.
+		let edits: TextEdit[] | undefined;
+		try {
+			edits = await compute(model, cts.token);
+		} finally {
+			cts.dispose();
+		}
 		if (cts.token.isCancellationRequested) {
+			finish('cancelled');
 			return true;
 		}
-	} finally {
-		cts.dispose();
-	}
+		if (!edits?.length) {
+			finish('unchanged');
+			return false;
+		}
 
-	if (!edits || edits.length === 0) {
-		return false;
+		const version = model.getVersionId();
+		applyFormattingEdits(editorOrModel, model, edits, mode);
+		finish(model.getVersionId() === version ? 'unchanged' : 'applied', edits.length);
+		accessibilitySignalService.playSignal(AccessibilitySignal.format, { userGesture });
+		return true;
+	} catch (error) {
+		finish(cts.token.isCancellationRequested ? 'cancelled' : 'failed');
+		throw error;
 	}
+}
 
+function applyFormattingEdits(
+	editorOrModel: ITextModel | IActiveCodeEditor,
+	model: ITextModel,
+	edits: TextEdit[],
+	mode: FormattingMode
+): void {
 	if (isCodeEditor(editorOrModel)) {
 		// use editor to apply edits
 		FormattingEdit.execute(editorOrModel, edits, mode !== FormattingMode.Silent);
@@ -427,8 +417,6 @@ export async function formatDocumentWithProvider(
 			}
 		);
 	}
-	accessibilitySignalService.playSignal(AccessibilitySignal.format, { userGesture });
-	return true;
 }
 
 export async function getDocumentRangeFormattingEditsUntilResult(

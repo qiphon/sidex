@@ -32,6 +32,45 @@ fn resolve_config(root: &Path, file: &Path, value: &str) -> Result<PathBuf, Stri
     Ok(root.join(path.strip_prefix("${workspaceFolder}").unwrap_or(path)))
 }
 
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormattedDocument {
+    pub formatted: String,
+    pub config_path: Option<PathBuf>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormatError {
+    pub message: String,
+    pub config_path: Option<PathBuf>,
+}
+
+impl From<String> for FormatError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            config_path: None,
+        }
+    }
+}
+
+// Mirror Oxfmt's stdin search for diagnostics only. Passing a discovered file
+// as --config would change how Oxfmt handles nested configs and ignores.
+fn discover_config(start: &Path) -> Option<PathBuf> {
+    start.ancestors().find_map(|dir| {
+        [
+            ".oxfmtrc.json",
+            ".oxfmtrc.jsonc",
+            "oxfmt.config.ts",
+            "oxfmt.config.mts",
+        ]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|path| path.is_file())
+    })
+}
+
 pub async fn format_document(
     bun: &str,
     cli: &Path,
@@ -40,10 +79,55 @@ pub async fn format_document(
     text: &str,
     config_path: Option<&str>,
     disable_nested_config: bool,
-) -> Result<String, String> {
+) -> Result<FormattedDocument, FormatError> {
     if !root.is_absolute() || !file.is_absolute() || !file.starts_with(root) {
-        return Err("Expected an absolute file path in the Oxfmt workspace".into());
+        return Err("Expected an absolute file path in the Oxfmt workspace"
+            .to_string()
+            .into());
     }
+    let explicit = config_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|value| resolve_config(root, file, value))
+        .transpose()?;
+    let config_path = explicit.clone().or_else(|| {
+        discover_config(if disable_nested_config {
+            root
+        } else {
+            file.parent().unwrap_or(root)
+        })
+    });
+    match run_cli(
+        bun,
+        cli,
+        root,
+        file,
+        text,
+        explicit.as_deref(),
+        disable_nested_config,
+    )
+    .await
+    {
+        Ok(formatted) => Ok(FormattedDocument {
+            formatted,
+            config_path,
+        }),
+        Err(message) => Err(FormatError {
+            message,
+            config_path,
+        }),
+    }
+}
+
+async fn run_cli(
+    bun: &str,
+    cli: &Path,
+    root: &Path,
+    file: &Path,
+    text: &str,
+    config_path: Option<&Path>,
+    disable_nested_config: bool,
+) -> Result<String, String> {
     let mut command = Command::new(bun);
     command
         .current_dir(root)
@@ -58,8 +142,7 @@ pub async fn format_document(
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
-    if let Some(value) = config_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let config = resolve_config(root, file, value)?;
+    if let Some(config) = config_path {
         if !config.is_file() {
             return Err(format!(
                 "Oxfmt configuration not found at {}",
