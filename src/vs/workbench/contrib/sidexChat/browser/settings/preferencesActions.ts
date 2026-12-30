@@ -8,6 +8,9 @@ import { ILogService } from '../../../../../platform/log/common/log.js';
 import { parse, ParseError } from '../../../../../base/common/json.js';
 import { IEditorGroupsService } from '../../../../services/editor/common/editorGroupsService.js';
 import { planImport, applyImport } from './preferencesImport.js';
+import { URI } from '../../../../../base/common/uri.js';
+import { IWorkspaceContextService } from '../../../../../platform/workspace/common/workspace.js';
+import { IEditorService } from '../../../../services/editor/common/editorService.js';
 
 const dismissed = [
 	{ id: 'learnMoreDirtyWriteError', scope: StorageScope.APPLICATION },
@@ -20,6 +23,21 @@ async function closePanel(): Promise<void> {
 	const { SidexSettingsPanel } = await import('./sidexSettingsPanel.js');
 	SidexSettingsPanel.getInstance().close();
 }
+
+// Match the workspace root used by SideX chat, even before the chat view has loaded.
+CommandsRegistry.registerCommand('sidex.preferences.projectRoot', accessor => {
+	const folder = accessor.get(IWorkspaceContextService).getWorkspace().folders[0]?.uri;
+	return folder?.scheme === 'file' ? folder.fsPath : undefined;
+});
+
+CommandsRegistry.registerCommand('sidex.preferences.openCustomization', async (accessor, path: string) => {
+	const editors = accessor.get(IEditorService);
+	const group = accessor.get(IEditorGroupsService).mainPart.activeGroup;
+	const pane = await editors.openEditor({ resource: URI.file(path), options: { pinned: true } }, group);
+	if (!pane) { throw new Error('Could not open ' + path); }
+	await closePanel();
+	pane.focus();
+});
 
 for (const [id, delegate] of [
 	['sidex.preferences.openEditor', 'workbench.action.openSettings2'],

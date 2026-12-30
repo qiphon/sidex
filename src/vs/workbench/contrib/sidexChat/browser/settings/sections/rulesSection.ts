@@ -3,21 +3,24 @@
  *  Manage rules, skills, subagent definitions, and slash commands.
  *--------------------------------------------------------------------------------------------*/
 
+import { isAbsolute, join } from '../../../../../../base/common/path.js';
+import type { ICommandService } from '../../../../../../platform/commands/common/commands.js';
 import type { SettingsSection } from '../sidexSettingsPanel.js';
 
 type TauriInvoke = ((cmd: string, args?: Record<string, unknown>) => Promise<unknown>) | null;
 
-interface RuleItem {
-	id: string;
+type Scope = 'user' | 'project';
+type Kind = 'rules' | 'skills';
+
+interface Customization {
+	path: string;
 	name: string;
-	scope: 'user' | 'project';
-	enabled: boolean;
+	scope: Scope;
 }
 
-interface SkillItem {
-	id: string;
+interface DirectoryEntry {
 	name: string;
-	scope: 'user' | 'project';
+	is_dir: boolean;
 }
 
 interface HookItem {
@@ -27,16 +30,18 @@ interface HookItem {
 	enabled: boolean;
 }
 
-type TabFilter = 'all' | 'user' | 'project';
+type TabFilter = 'all' | Scope;
 
 export class RulesSection implements SettingsSection {
 	private _container: HTMLElement | null = null;
 	private _invoke: TauriInvoke;
 	private _activeTab: TabFilter = 'all';
-	private _rules: RuleItem[] = [];
-	private _skills: SkillItem[] = [];
+	private readonly _items: Record<Kind, Customization[]> = { rules: [], skills: [] };
+	private readonly _roots: Partial<Record<Scope, string>> = {};
+	private readonly _commands = (globalThis as { __sidex_commandService?: ICommandService }).__sidex_commandService;
 	private _hooks: HookItem[] = [];
-	private _workspacePath: string = '.';
+	private _busy = false;
+	private _error?: HTMLElement;
 	private _dynamicCardsWrapper: HTMLElement | null = null;
 
 	constructor(invoke: TauriInvoke) {
@@ -45,13 +50,6 @@ export class RulesSection implements SettingsSection {
 
 	async render(container: HTMLElement): Promise<void> {
 		this._container = container;
-
-		if (this._invoke) {
-			try {
-				const env = await this._invoke('get_env', { name: 'SIDEX_WORKSPACE' }) as string | null;
-				if (env) { this._workspacePath = env; }
-			} catch { /* use default */ }
-		}
 
 		container.innerHTML = '';
 
@@ -68,44 +66,43 @@ export class RulesSection implements SettingsSection {
 		// 1. Render Scope & Integration Card (Static)
 		this._renderScopeCard(container);
 
-		// 2. Create Dynamic Cards Wrapper
+		this._error = document.createElement('div');
+		this._error.className = 'sidex-settings-section-desc sidex-settings-model-error';
+		this._error.setAttribute('role', 'alert');
+		this._error.hidden = true;
+		container.appendChild(this._error);
+
 		this._dynamicCardsWrapper = document.createElement('div');
 		this._dynamicCardsWrapper.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
 		container.appendChild(this._dynamicCardsWrapper);
-
-		// 3. Render Dynamic Content
-		await this._renderDynamicContent();
+		await this._loadData();
+		this._renderDynamicContent();
 	}
 
-	private async _renderDynamicContent(): Promise<void> {
+	private _renderDynamicContent(): void {
 		if (!this._dynamicCardsWrapper) { return; }
-
-		// 1. Load data asynchronously first
-		await this._loadData();
-
-		// 2. Clear and rebuild synchronously in a single paint frame!
-		this._dynamicCardsWrapper.innerHTML = '';
+		this._dynamicCardsWrapper.replaceChildren();
 
 		// Render Rules Card
-		const filteredRules = this._filterItems(this._rules);
+		const filteredRules = this._filterItems(this._items.rules);
 		this._renderSubsectionCard(this._dynamicCardsWrapper, {
 			title: 'Rules',
 			description: 'Guide agent behavior (coding standards, practices, conventions)',
 			items: filteredRules,
 			emptyText: 'No Rules Yet',
 			newButtonText: 'New Rule',
-			newAction: () => this._createNewRule(),
+			kind: 'rules',
 		});
 
 		// Render Skills Card
-		const filteredSkills = this._filterItems(this._skills);
+		const filteredSkills = this._filterItems(this._items.skills);
 		this._renderSubsectionCard(this._dynamicCardsWrapper, {
 			title: 'Skills',
 			description: 'Specialized capabilities that help the agent accomplish specific tasks',
 			items: filteredSkills,
 			emptyText: 'No Skills Yet',
 			newButtonText: 'New Skill',
-			newAction: () => this._createNewSkill(),
+			kind: 'skills',
 		});
 
 		// Render Hooks Card
@@ -114,60 +111,55 @@ export class RulesSection implements SettingsSection {
 
 	private async _loadData(): Promise<void> {
 		if (!this._invoke) { return; }
+		const [project, os, override, hooks] = await Promise.all([
+			this._commands?.executeCommand<string>('sidex.preferences.projectRoot').catch(() => undefined),
+			this._invoke('get_os_info').catch(() => null) as Promise<{ homedir?: string } | null>,
+			this._invoke('get_env', { key: 'SIDEX_HOME' }).catch(() => null) as Promise<string | null>,
+			this._invoke('hooks_list').catch(() => null) as Promise<HookItem[] | null>,
+		]);
+		if (Array.isArray(hooks)) { this._hooks = hooks; }
+		if (project && isAbsolute(project)) { this._roots.project = join(project, '.sidex'); }
+		// Match the agent's SIDEX_HOME override and never pass a literal tilde to native file I/O.
+		const home = os?.homedir;
+		if (override && isAbsolute(override)) {
+			this._roots.user = override;
+		} else if (home && isAbsolute(home)) {
+			if (!override) { this._roots.user = join(home, '.sidex'); }
+			else if (/^~([\\/]|$)/.test(override)) { this._roots.user = join(home, override.slice(2)); }
+		}
 
-		this._rules = [];
-		this._skills = [];
+		await Promise.all((['rules', 'skills'] as const).map(async kind => {
+			const [projectItems, userItems] = await Promise.all([
+				this._list(kind, 'project'), this._list(kind, 'user')
+			]);
+			this._items[kind] = [...projectItems, ...userItems];
+		}));
+	}
 
-		// Load rules from .sidex/rules/ directory
+	private async _list(kind: Kind, scope: Scope): Promise<Customization[]> {
+		const root = this._roots[scope];
+		if (!this._invoke || !root) { return []; }
+		const dir = join(root, kind);
+		const items: Customization[] = [];
 		try {
-			const rulesDir = await this._invoke('read_dir', { path: this._workspacePath + '/.sidex/rules' }) as { entries: { name: string; is_dir: boolean }[] } | null;
-			if (rulesDir && rulesDir.entries) {
-				this._rules = rulesDir.entries
-					.filter(e => !e.is_dir && (e.name.endsWith('.md') || e.name.endsWith('.mdc')))
-					.map(e => ({
-						id: e.name,
-						name: e.name.replace(/\.(md|mdc)$/, ''),
-						scope: 'project' as const,
-						enabled: true,
-					}));
+			if (!await this._invoke('exists', { path: dir })) { return []; }
+			const entries = await this._invoke('read_dir', { path: dir }) as DirectoryEntry[];
+			for (const entry of entries) {
+				const path = join(dir, entry.name);
+				if (entry.is_dir) {
+					if (kind !== 'skills') { continue; }
+					const skill = join(path, 'SKILL.md');
+					if (await this._invoke('exists', { path: skill })) {
+						items.push({ path: skill, name: entry.name, scope });
+					}
+				} else if (entry.name.endsWith('.md') || (kind === 'rules' && entry.name.endsWith('.mdc'))) {
+					items.push({ path, name: entry.name.replace(/\.mdc?$/, ''), scope });
+				}
 			}
-		} catch { /* no rules dir */ }
-
-		// Also check user-level rules
-		try {
-			const homeRules = await this._invoke('read_dir', { path: '~/.sidex/rules' }) as { entries: { name: string; is_dir: boolean }[] } | null;
-			if (homeRules && homeRules.entries) {
-				const userRules = homeRules.entries
-					.filter(e => !e.is_dir && (e.name.endsWith('.md') || e.name.endsWith('.mdc')))
-					.map(e => ({
-						id: '~/.sidex/rules/' + e.name,
-						name: e.name.replace(/\.(md|mdc)$/, ''),
-						scope: 'user' as const,
-						enabled: true,
-					}));
-				this._rules = [...this._rules, ...userRules];
-			}
-		} catch { /* no user rules */ }
-
-		// Load skills from .sidex/skills/ directory
-		try {
-			const skillsDir = await this._invoke('read_dir', { path: this._workspacePath + '/.sidex/skills' }) as { entries: { name: string; is_dir: boolean }[] } | null;
-			if (skillsDir && skillsDir.entries) {
-				this._skills = skillsDir.entries
-					.filter(e => !e.is_dir || e.name !== '__pycache__')
-					.map(e => ({
-						id: e.name,
-						name: e.name.replace(/\.(md|mdc)$/, ''),
-						scope: 'project' as const,
-					}));
-			}
-		} catch { /* no skills dir */ }
-
-		// Load hooks via hooks_list
-		try {
-			const hooksData = await this._invoke('hooks_list') as HookItem[] | null;
-			if (hooksData) { this._hooks = hooksData; }
-		} catch { /* no hooks */ }
+		} catch (error) {
+			this._showError(`Could not read ${dir}. ${String(error)}`);
+		}
+		return items;
 	}
 
 	private _renderScopeCard(container: HTMLElement): void {
@@ -206,6 +198,7 @@ export class RulesSection implements SettingsSection {
 
 			btn.addEventListener('click', () => {
 				this._activeTab = tab.id;
+				if (this._error) { this._error.hidden = true; }
 				
 				// Update active button styles on the fly without re-creating Card 1!
 				const buttons = control.querySelectorAll('.sidex-settings-segment-btn');
@@ -225,24 +218,21 @@ export class RulesSection implements SettingsSection {
 	private _renderSubsectionCard(container: HTMLElement, opts: {
 		title: string;
 		description: string;
-		items: { id: string; name: string }[];
+		items: Customization[];
 		emptyText: string;
-		newButtonText?: string;
-		newAction?: () => void;
+		newButtonText: string;
+		kind: Kind;
 	}): void {
 		const card = document.createElement('div');
 		card.className = 'sidex-settings-card';
 
 		// Create Header Row
 		const headerRow = this._createRow(card, opts.title, opts.description);
-		if (opts.newButtonText && opts.newAction) {
-			const actionContainer = headerRow.querySelector('.sidex-settings-row-action')!;
-			const newBtn = document.createElement('button');
-			newBtn.className = 'sidex-settings-btn';
-			newBtn.textContent = opts.newButtonText;
-			newBtn.addEventListener('click', opts.newAction);
-			actionContainer.appendChild(newBtn);
-		}
+		const newBtn = document.createElement('button');
+		newBtn.className = 'sidex-settings-btn';
+		newBtn.textContent = opts.newButtonText;
+		newBtn.addEventListener('click', () => void this._open(newBtn, opts.kind));
+		headerRow.querySelector('.sidex-settings-row-action')!.appendChild(newBtn);
 
 		// List items
 		if (opts.items.length === 0) {
@@ -252,14 +242,12 @@ export class RulesSection implements SettingsSection {
 			card.appendChild(empty);
 		} else {
 			for (const item of opts.items) {
-				const row = this._createRow(card, item.name);
+				const row = this._createRow(card, item.name, item.scope === 'project' ? 'Project' : 'User');
 				const action = row.querySelector('.sidex-settings-row-action')!;
 				const editBtn = document.createElement('button');
 				editBtn.className = 'sidex-settings-btn';
 				editBtn.textContent = 'Edit';
-				editBtn.addEventListener('click', () => {
-					window.dispatchEvent(new CustomEvent('sidex-open-file', { detail: { path: item.id } }));
-				});
+				editBtn.addEventListener('click', () => void this._open(editBtn, opts.kind, item));
 				action.appendChild(editBtn);
 			}
 		}
@@ -298,43 +286,57 @@ export class RulesSection implements SettingsSection {
 		return items.filter(i => i.scope === this._activeTab);
 	}
 
-	private _createNewRule(): void {
-		if (!this._invoke) { return; }
-		const filename = `new-rule-${Date.now()}.md`;
-		const scope = this._activeTab === 'user' ? 'user' : 'project';
-		const parentDir = scope === 'project'
-			? `${this._workspacePath}/.sidex/rules`
-			: `~/.sidex/rules`;
-		const path = `${parentDir}/${filename}`;
-
-		const template = `---\ndescription: New rule\nglobs: \n---\n\n# Rule Name\n\nDescribe your rule here.\n`;
-
-		this._invoke('mkdir', { path: parentDir, recursive: true }).then(() => {
-			if (this._invoke) {
-				this._invoke('write_file', { path, contents: template }).then(() => {
-					window.dispatchEvent(new CustomEvent('sidex-open-file', { detail: { path } }));
-					this._renderDynamicContent();
-				}).catch(() => {});
-			}
-		}).catch(() => {});
+	private _showError(message: string): void {
+		if (!this._error) { return; }
+		this._error.textContent = message;
+		this._error.hidden = false;
+		this._error.scrollIntoView({ block: 'nearest' });
 	}
 
-	private _createNewSkill(): void {
-		if (!this._invoke) { return; }
-		const filename = `new-skill-${Date.now()}.md`;
-		const parentDir = `${this._workspacePath}/.sidex/skills`;
-		const path = `${parentDir}/${filename}`;
+	private async _create(kind: Kind): Promise<Customization> {
+		if (!this._invoke) { throw new Error('Creating rules and skills requires the SideX desktop app.'); }
+		const scope = this._activeTab === 'user' ? 'user' : 'project';
+		const root = this._roots[scope];
+		if (!root) {
+			throw new Error(scope === 'project'
+				? 'Open a folder or select User to create a personal rule or skill.'
+				: 'Could not locate the SideX user directory.');
+		}
 
-		const template = `# Skill Name\n\nDescribe what this skill does and when to use it.\n`;
+		const dir = join(root, kind);
+		const name = `new-${kind === 'rules' ? 'rule' : 'skill'}-${Date.now()}`;
+		const path = join(dir, name + '.md');
+		const content = kind === 'rules'
+			? '---\ndescription: New rule\nglobs: \n---\n\n# Rule Name\n\nDescribe your rule here.\n'
+			: `---\nname: ${name}\ndescription: Describe when to use this skill\nuser-invocable: true\n---\n\n# Skill Name\n\nDescribe the steps here.\n`;
+		await this._invoke('mkdir', { path: dir, recursive: true });
+		if (await this._invoke('exists', { path })) { throw new Error('File already exists. Try again.'); }
+		await this._invoke('write_file', { path, content });
+		return { path, name, scope };
+	}
 
-		this._invoke('mkdir', { path: parentDir, recursive: true }).then(() => {
-			if (this._invoke) {
-				this._invoke('write_file', { path, contents: template }).then(() => {
-					window.dispatchEvent(new CustomEvent('sidex-open-file', { detail: { path } }));
-					this._renderDynamicContent();
-				}).catch(() => {});
+	private async _open(button: HTMLButtonElement, kind: Kind, item?: Customization): Promise<void> {
+		if (this._busy) { return; }
+		this._busy = true;
+		button.disabled = true;
+		if (this._error) { this._error.hidden = true; }
+		let created: Customization | undefined;
+		try {
+			if (!this._commands) { throw new Error('The editor is not ready. Try again.'); }
+			const file = item ?? (created = await this._create(kind));
+			if (!this._container) { return; }
+			await this._commands.executeCommand('sidex.preferences.openCustomization', file.path);
+		} catch (error) {
+			// Keep a successful write accessible via Edit even when the editor could not open.
+			if (created) {
+				this._items[kind].push(created);
+				this._renderDynamicContent();
 			}
-		}).catch(() => {});
+			this._showError(created ? `Created ${created.path}, but could not open it. ${String(error)}` : String(error));
+		} finally {
+			button.disabled = false;
+			this._busy = false;
+		}
 	}
 
 	private _createRow(parent: HTMLElement, label: string, description?: string): HTMLElement {
@@ -387,5 +389,7 @@ export class RulesSection implements SettingsSection {
 
 	dispose(): void {
 		this._container = null;
+		this._dynamicCardsWrapper = null;
+		this._error = undefined;
 	}
 }
