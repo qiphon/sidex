@@ -1,6 +1,7 @@
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
+pub(super) const TRANSIENT: &str = "network error";
 const FILE: &str = "https://pan.baidu.com/rest/2.0/xpan/file";
 const PART: &str = "https://d.pcs.baidu.com/rest/2.0/pcs/superfile2";
 const CHUNK: usize = 4 * 1024 * 1024;
@@ -174,6 +175,23 @@ impl<'a, T: HttpTransport> BaiduClient<'a, T> {
         self
     }
 
+    pub(super) fn account_id(&mut self) -> Result<String, String> {
+        let info = self.request(
+            "GET",
+            "https://pan.baidu.com/rest/2.0/xpan/nas",
+            "uinfo",
+            BTreeMap::new(),
+            BTreeMap::new(),
+            None,
+        )?;
+        let uk = &info["uk"];
+        uk.as_u64()
+            .or_else(|| uk.as_str()?.parse::<u64>().ok())
+            .filter(|&id| id > 0)
+            .map(|id| id.to_string())
+            .ok_or_else(|| "无法验证百度账号，请检查应用是否已开通网盘用户信息权限".into())
+    }
+
     pub fn verify_connection(&mut self) -> Result<(), String> {
         self.verify_directory("/apps")
     }
@@ -207,7 +225,7 @@ impl<'a, T: HttpTransport> BaiduClient<'a, T> {
                 query: query.clone(),
                 form: form.clone(),
                 multipart: multipart.clone(),
-            }).map_err(|_| "network error".to_string())
+            }).map_err(|_| TRANSIENT.to_string())
         };
         let expired = |r: &HttpResponse| r.status == 401
             || matches!(r.body["errno"].as_i64(), Some(-6 | 111))
@@ -217,6 +235,9 @@ impl<'a, T: HttpTransport> BaiduClient<'a, T> {
             self.token = self.refresh.as_mut().ok_or("auth_expired")?()?;
             r = send(&self.token)?;
             if expired(&r) { return Err("auth_expired".into()); }
+        }
+        if matches!(r.status, 408 | 429 | 500..=599) {
+            return Err(TRANSIENT.into());
         }
         if (200..300).contains(&r.status) && r.body["errno"].as_i64() == Some(-9) {
             return Err("not_found".into());

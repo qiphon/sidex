@@ -52,6 +52,7 @@
 	gap: 10px;
 }
 
+.sidex-backup button[hidden],
 .sidex-backup [role="status"]:empty,
 .sidex-backup .backup-list:empty {
 	display: none;

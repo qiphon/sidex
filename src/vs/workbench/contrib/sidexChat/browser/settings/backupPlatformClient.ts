@@ -43,13 +43,15 @@ export class BackupPlatformClient {
 		if (result.schemaVersion !== 2) { throw new Error('Unsupported backup schema'); }
 		return { schemaVersion: 2, categories: Array.isArray(result.categories) ? result.categories.map(v => pick(v, ['id', 'count', 'bytes', 'excluded'])) : [] };
 	}
-	async configureApp(appKey: string, secretKey: string) { await this.invoke('backup_configure_app', { appKey, secretKey }); }
+	async configureApp(appKey: string, secretKey: string, appName?: string) {
+		await this.invoke('backup_configure_app', { appKey, secretKey, ...(appName ? { appName } : {}) });
+	}
 	async forgetApp() { await this.invoke('backup_forget_app'); }
 	async beginDeviceAuth() { return pick(await this.invoke('backup_begin_auth', { device: true }), ['attemptId', 'userCode', 'retryAfterMs']); }
 	async beginAuth(standard = false) { return pick(await this.invoke('backup_begin_auth', { standard }), ['attemptId']); }
 	async openAuth(attemptId: string) { await this.invoke('backup_open_auth', { attemptId }); }
 	async cancelAuth(attemptId: string) { await this.invoke('backup_cancel_auth', { attemptId }); }
-	async pollAuth(attemptId: string) { return pick(await this.invoke('backup_poll_auth', { attemptId }), ['linked', 'accountLabel', 'state', 'retryAfterMs']); }
+	async pollAuth(attemptId: string) { return pick(await this.invoke('backup_poll_auth', { attemptId }), ['linked', 'accountLabel', 'state', 'retryAfterMs', 'verifying']); }
 	async setEnabled(enabled: boolean) { await this.invoke('backup_set_enabled', { enabled }); }
 	async configureKey(passphrase: string) { await this.invoke('backup_configure_key', { passphrase }); }
 	async setProfileName(name: string) { await this.invoke('backup_set_profile_name', { name }); }

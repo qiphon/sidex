@@ -65,6 +65,11 @@ export class BackupSection implements SettingsSection {
 		}
 		field('AppKey', appKey, account);
 		field('SecretKey', secretKey, account);
+		const directoryRow = row(signIn, 'backup-row');
+		const directory = document.createElement('input');
+		directory.type = 'text'; directory.maxLength = 128; directory.spellcheck = false;
+		directory.placeholder = '使用百度开放平台登记的应用名，默认 sidex';
+		field('应用目录名（可选）', directory, directoryRow);
 		const settings = group('备份设置');
 		const passwordRow = row(settings, 'backup-row');
 		const profileRow = row(settings, 'backup-row');
@@ -86,9 +91,12 @@ export class BackupSection implements SettingsSection {
 				const state = backupControls(s);
 				status.dataset.linked = String(s.linked === true);
 				appName = typeof s.appName === 'string' ? s.appName : 'sidex';
+				directory.placeholder = `百度开放平台登记的应用名，当前为 ${appName}`;
+				directory.disabled = saveDirectory.disabled = s.linked === true || s.authConfigured !== true;
+				signInButton.hidden = alternatives.hidden = s.linked === true;
 				for (const {button, type} of controls) { button.disabled = type === 'linked' ? s.linked !== true : !state[type]; }
 				key.disabled = name.disabled = !state.configure;
-				status.textContent = [s.linked ? `已连接：${s.accountLabel || '百度网盘'}` : '请先登录百度网盘', s.authConfigured === false ? '请先填写并保存本机应用凭据。' : '本机应用凭据已保存', s.linked && !s.keyConfigured ? '请设置备份密码' : '', s.enabled ? '自动备份已开启' : '自动备份已关闭', s.lastSuccessMs ? `最近成功：${new Date(Number(s.lastSuccessMs)).toLocaleString()}` : '', s.errorCode].filter(Boolean).join(' · ');
+				status.textContent = [s.linked ? `已连接：${s.accountLabel || '百度网盘'} · /apps/${appName}` : '请先登录百度网盘', s.authConfigured === false ? '请先填写并保存本机应用凭据。' : '本机应用凭据已保存', s.linked && !s.keyConfigured ? '请设置备份密码' : '', s.enabled ? '自动备份已开启' : '自动备份已关闭', s.lastSuccessMs ? `最近成功：${new Date(Number(s.lastSuccessMs)).toLocaleString()}` : '', s.errorCode].filter(Boolean).join(' · ');
 			}
 		};
 		const scopeResult = document.createElement('div');
@@ -126,9 +134,16 @@ export class BackupSection implements SettingsSection {
 			try { await api.configureApp(app, secret); }
 			finally { appKey.value = ''; secretKey.value = ''; }
 		});
+		const saveDirectory = button(directoryRow, '保存应用目录', async () => {
+			const folder = directory.value.trim();
+			if (!folder) { throw new Error('请填写百度开放平台登记的应用目录名。'); }
+			await api.configureApp('', '', folder);
+			directory.value = '';
+		});
+		directory.disabled = saveDirectory.disabled = true;
 		button(credentialActions, '清除本机应用凭据', async () => {
 			if (window.confirm('清除本机 AppKey、SecretKey 和登录令牌，并停止自动备份？')) {
-				await api.forgetApp(); appKey.value = ''; secretKey.value = ''; list.replaceChildren(); cursor = undefined;
+				await api.forgetApp(); appKey.value = ''; secretKey.value = ''; directory.value = ''; list.replaceChildren(); cursor = undefined;
 			}
 		});
 		const login = async (mode: 'device' | 'directory' | 'standard') => {
@@ -143,14 +158,20 @@ export class BackupSection implements SettingsSection {
 			const message = document.createElement('p'); message.setAttribute('role', 'status'); message.textContent = '正在准备授权…';
 			const open = makeButton(device ? '打开百度授权页' : '重新打开百度登录页', true);
 			open.disabled = true;
+			const check = makeButton('已授权，检查连接');
+			check.disabled = true;
 			const cancel = makeButton('取消登录');
 			dialog.setAttribute('aria-label', heading.textContent);
 			dialog.append(heading, instructions, message);
 			const actions = row(dialog);
-			actions.append(open, cancel);
+			actions.appendChild(open);
+			if (device) { actions.appendChild(check); }
+			actions.appendChild(cancel);
 			container.appendChild(dialog);
 			let cancelled = false; let id: string | undefined; let completed = false;
 			let wake: (() => void) | undefined;
+			const checkNow = () => wake?.();
+			check.onclick = checkNow;
 			const stop = () => {
 				cancelled = true;
 				wake?.();
@@ -190,20 +211,31 @@ export class BackupSection implements SettingsSection {
 						});
 					}
 				};
-				// The native session owns the expiry and Baidu's minimum polling interval.
+				// Wake suspended webview timers on return. Native polling enforces expiry and rate limits.
+				if (device) { window.addEventListener('focus', checkNow); }
 				let delay = a.retryAfterMs;
 				while (!cancelled && !this.disposed) {
+					check.disabled = false;
 					await new Promise<void>(resolve => {
 						const timer = setTimeout(resolve, typeof delay === 'number' ? Math.max(1000, delay) : 3000);
 						wake = () => { clearTimeout(timer); resolve(); };
 					});
 					if (cancelled || this.disposed) { return; }
+					wake = undefined;
+					check.disabled = true;
 					const result = await api.pollAuth(id);
 					if (result.linked === true) { completed = true; return; }
 					if (result.state !== 'pending') { throw new Error('授权未完成，请重新登录'); }
+					if (result.verifying === true) {
+						message.textContent = '已收到百度授权，正在验证账号。网络恢复后会自动重试，无需再次授权。';
+						open.hidden = true;
+						dialog.querySelector('.backup-device-code')?.remove();
+						instructions.hidden = true;
+					}
 					delay = result.retryAfterMs;
 				}
 			} finally {
+				window.removeEventListener('focus', checkNow);
 				if (!completed && id) { await api.cancelAuth(id).catch(() => {}); }
 				if (dialog.open) { dialog.close(); } dialog.remove(); this.cancelLogin = undefined;
 			}
@@ -214,11 +246,11 @@ export class BackupSection implements SettingsSection {
 			filePassword.value = '';
 			const result = await api.importLogin(password);
 			if (this.disposed || result.cancelled) { return; }
-			appKey.value = ''; secretKey.value = ''; list.replaceChildren(); cursor = undefined;
+			appKey.value = ''; secretKey.value = ''; directory.value = ''; list.replaceChildren(); cursor = undefined;
 			await refresh();
 			if (result.linked !== true) { await login('device'); }
 		});
-		button(sessionActions, '登录百度网盘', () => login('device'), 'login', true);
+		const signInButton = button(sessionActions, '登录百度网盘', () => login('device'), 'login', true);
 		const alternatives = document.createElement('details');
 		const summary = document.createElement('summary');
 		summary.textContent = '其他登录方式（需要配置回调地址）';

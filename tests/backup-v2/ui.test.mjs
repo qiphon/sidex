@@ -97,3 +97,20 @@ test('device login only exposes the user-facing code and safe polling metadata',
   assert.deepEqual(await api.pollAuth('device-1'), { retryAfterMs:5000 });
   assert.deepEqual(calls, [['backup_begin_auth',{device:true}], ['backup_poll_auth',{attemptId:'device-1'}]]);
 });
+
+test('pending account verification keeps the existing login and exposes no grant data', async () => {
+  const api = new BackupPlatformClient(async () => ({
+    linked: false, state: 'pending', verifying: true, retryAfterMs: 7000,
+    accessToken: 'private', refreshToken: 'private', deviceCode: 'private'
+  }));
+  assert.deepEqual(await api.pollAuth('id'), {
+    linked: false, state: 'pending', verifying: true, retryAfterMs: 7000
+  });
+});
+
+test('Baidu manual credentials accept the registered application directory', async () => {
+  const calls = [];
+  const api = new BackupPlatformClient(async (cmd,args) => { calls.push([cmd,args]); });
+  await api.configureApp('app','secret','编辑器配置');
+  assert.deepEqual(calls, [['backup_configure_app',{appKey:'app',secretKey:'secret',appName:'编辑器配置'}]]);
+});

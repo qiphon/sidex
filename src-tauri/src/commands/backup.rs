@@ -150,8 +150,12 @@ pub async fn backup_configure_app(
     app: AppHandle,
     app_key: String,
     secret_key: String,
+    app_name: Option<String>,
 ) -> Result<(), String> {
-    call(app, move |r| r.configure_app(&app_key, &secret_key)).await
+    call(app, move |r| {
+        r.configure_named_app(&app_key, &secret_key, app_name.as_deref())
+    })
+    .await
 }
 #[tauri::command]
 pub async fn backup_forget_app(app: AppHandle) -> Result<(), String> {

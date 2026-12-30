@@ -2,7 +2,7 @@
 use super::device;
 use super::loopback::{self, REDIRECT};
 use super::{
-    baidu::{plan_upload, validate_grant, BaiduClient, ReqwestTransport},
+    baidu::{plan_upload, validate_grant, BaiduClient, HttpTransport, ReqwestTransport},
     scheduler::{BackupScheduler, Decision, Trigger},
     snapshot::snapshot_digest,
     v2_archive::{
@@ -17,7 +17,6 @@ use super::{
 use serde_json::{json, Value};
 use std::time::Instant;
 use std::{
-    collections::BTreeMap,
     io::{Read, Write},
     path::{Path, PathBuf},
 };
@@ -27,7 +26,7 @@ pub trait Vault: Send {
     fn set(&self, key: &str, value: &str) -> Result<(), String>;
     fn delete(&self, key: &str) -> Result<(), String>;
 }
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -319,13 +318,32 @@ impl BackupRuntime {
     }
 
     pub fn configure_app(&mut self, app_key: &str, secret_key: &str) -> Result<(), String> {
-        let creds = AppCredentials {
-            app_key: app_key.into(),
-            secret_key: secret_key.into(),
-            app_name: None,
-        }
-        .validate()?;
-        self.store_app(&creds)
+        self.configure_named_app(app_key, secret_key, None)
+    }
+    pub fn configure_named_app(
+        &mut self,
+        app_key: &str,
+        secret_key: &str,
+        app_name: Option<&str>,
+    ) -> Result<(), String> {
+        let app_name = app_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut creds = if app_key.is_empty() && secret_key.is_empty() && app_name.is_some() {
+            if self.grant().is_ok() {
+                return Err("更改应用目录前请先退出百度网盘登录".into());
+            }
+            self.credentials()?
+        } else {
+            AppCredentials {
+                app_key: app_key.into(),
+                secret_key: secret_key.into(),
+                app_name: None,
+            }
+        };
+        creds.app_name = app_name;
+        self.store_app(&creds.validate()?)
     }
     fn store_app(&mut self, creds: &AppCredentials) -> Result<(), String> {
         let raw = serde_json::to_string(creds).map_err(|_| "无法保存百度应用凭据")?;
@@ -438,7 +456,7 @@ impl BackupRuntime {
             .ok_or("授权已过期，请重新登录百度网盘")?;
         let response = Self::renew(&creds, refresh)?;
         let auth = Self::local_token(&response)?;
-        let account = Self::verify_account(&auth.access_token, &self.app_name()?)?;
+        let account = Self::verify_identity(&auth.access_token)?;
         if Some(account.as_str()) != grant["account"].as_str() {
             return Err("百度账号不匹配，请重新登录".into());
         }
@@ -473,11 +491,12 @@ impl BackupRuntime {
     }
     fn ensure_cloud_dir(
         &self,
-        client: &mut BaiduClient<ReqwestTransport>,
+        client: &mut BaiduClient<impl HttpTransport>,
     ) -> Result<String, String> {
         let app = self.app_name()?;
         let dir = self.cloud_dir()?;
         for p in [
+            format!("/apps/{app}"),
             format!("/apps/{app}/SideX-backups"),
             format!("/apps/{app}/SideX-backups/v2"),
             dir.clone(),
@@ -556,7 +575,7 @@ impl BackupRuntime {
         id: &str,
         now: Instant,
         send: impl FnOnce(reqwest::blocking::RequestBuilder) -> device::Reply,
-        verify: impl FnOnce(&str, &str) -> Result<String, String>,
+        verify: impl FnOnce(&str) -> Result<String, String>,
     ) -> Result<Value, String> {
         let Some(AuthAttempt::Device(mut attempt)) = self
             .attempt
@@ -564,44 +583,33 @@ impl BackupRuntime {
         else {
             return Err("无效的授权会话".into());
         };
-        match attempt.poll(now, &self.credentials()?, send)? {
+        match attempt.poll(now, &self.credentials()?, send, verify)? {
             device::Poll::Pending(status) => {
                 self.attempt = Some(AuthAttempt::Device(attempt));
                 Ok(status)
             }
-            device::Poll::Granted(data) => {
-                let auth = Self::local_token(&data)?;
-                let account = verify(&auth.access_token, &self.app_name()?)?;
-                self.store_grant(
-                    account,
-                    &auth.access_token,
-                    data["refresh_token"].as_str().filter(|s| !s.is_empty()),
-                    auth.expires_at_ms,
-                )
-            }
+            device::Poll::Verified {
+                account,
+                auth,
+                refresh,
+            } => self.store_grant(
+                account,
+                &auth.access_token,
+                refresh.as_deref(),
+                auth.expires_at_ms,
+            ),
         }
+    }
+
+    // A scoped device grant is bound to the account, even on the first sign-in
+    // before the app directory exists. Only an upload may create that directory.
+    fn verify_identity(token: &str) -> Result<String, String> {
+        BaiduClient::new(ReqwestTransport::new()?, token.to_owned()).account_id()
     }
 
     fn verify_account(token: &str, app: &str) -> Result<String, String> {
         let mut c = BaiduClient::new(ReqwestTransport::new()?, token.to_owned());
-        let info = c.request(
-            "GET",
-            "https://pan.baidu.com/rest/2.0/xpan/nas",
-            "uinfo",
-            BTreeMap::new(),
-            BTreeMap::new(),
-            None,
-        )?;
-        let account = info["uk"]
-            .as_u64()
-            .map(|id| id.to_string())
-            .or_else(|| {
-                info["uk"]
-                    .as_str()
-                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                    .map(str::to_owned)
-            })
-            .ok_or("无法验证百度账号")?;
+        let account = c.account_id()?;
         c.verify_directory(&format!("/apps/{app}"))?;
         Ok(account)
     }
@@ -627,7 +635,7 @@ impl BackupRuntime {
         Ok(data)
     }
 
-    fn local_token(response: &Value) -> Result<super::baidu::AuthState, String> {
+    pub(super) fn local_token(response: &Value) -> Result<super::baidu::AuthState, String> {
         let mut token = response.clone();
         let scope = response["scope"].as_str().unwrap_or_default();
         let scopes: Vec<_> = scope
@@ -647,7 +655,7 @@ impl BackupRuntime {
                     id,
                     Instant::now(),
                     device::send,
-                    Self::verify_account,
+                    Self::verify_identity,
                 );
             }
             None => return Err("无效的授权会话".into()),
@@ -973,6 +981,7 @@ impl BackupRuntime {
 #[cfg(test)]
 mod baidu_config_tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[derive(Default)]
     struct Memory(std::cell::RefCell<BTreeMap<String, String>>);
@@ -1029,7 +1038,7 @@ mod baidu_config_tests {
         assert!(r.poll_auth("other").is_err());
         let at = Instant::now();
         let early = r
-            .poll_device_with(&id, at, |_| panic!("early request"), |_, _| unreachable!())
+            .poll_device_with(&id, at, |_| panic!("early request"), |_| unreachable!())
             .unwrap();
         assert_eq!(early["state"], "pending");
         let pending = r
@@ -1037,7 +1046,7 @@ mod baidu_config_tests {
                 &id,
                 at + Duration::from_secs(8),
                 |_| Ok((400, json!({"error":"authorization_pending"}))),
-                |_, _| unreachable!(),
+                |_| unreachable!(),
             )
             .unwrap();
         assert_eq!(pending["retryAfterMs"], 7000);
@@ -1046,7 +1055,7 @@ mod baidu_config_tests {
                 &id,
                 at + Duration::from_secs(16),
                 |_| Ok((400, json!({"error":"slow_down"}))),
-                |_, _| unreachable!(),
+                |_| unreachable!(),
             )
             .unwrap();
         assert_eq!(slower["retryAfterMs"], 12000);
@@ -1062,7 +1071,7 @@ mod baidu_config_tests {
             assert_eq!(fields["client_secret"], "secret-123");
             assert!(!fields.contains_key("redirect_uri"));
             Ok((200,json!({"access_token":"access-example","refresh_token":"refresh-example","expires_in":3600,"scope":"basic netdisk"})))
-        }, |access, _| { assert_eq!(access, "access-example"); Ok("12345".into()) }).unwrap();
+        }, |access| { assert_eq!(access, "access-example"); Ok("12345".into()) }).unwrap();
         assert_eq!(linked["linked"], true);
         assert_eq!(r.grant().unwrap()["refreshToken"], "refresh-example");
         assert!(r.poll_auth(&id).is_err());
@@ -1076,6 +1085,199 @@ mod baidu_config_tests {
         ] {
             assert!(!state.contains(secret));
             assert!(!linked.to_string().contains(secret));
+        }
+    }
+
+    #[test]
+    fn device_login_accepts_unchanged_scope_but_rejects_explicitly_missing_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = BackupRuntime::new(dir.path().into(), Box::<Memory>::default());
+        for scope in [
+            Some(json!("basic")),
+            Some(json!("")),
+            Some(Value::Null),
+            None,
+        ] {
+            let id = start_device(&mut r);
+            let mut reply = json!({"access_token":"token", "expires_in":3600});
+            let unchanged = scope.is_none();
+            if let Some(value) = scope {
+                reply["scope"] = value;
+            }
+            let result = r.poll_device_with(
+                &id,
+                Instant::now() + std::time::Duration::from_secs(10),
+                |_| Ok((200, reply)),
+                |_| {
+                    assert!(unchanged);
+                    Ok("12345".into())
+                },
+            );
+            assert_eq!(result.is_ok(), unchanged);
+            assert_eq!(r.status()["linked"], unchanged);
+        }
+    }
+
+    #[test]
+    fn device_login_works_before_first_upload_and_creates_only_the_selected_app_directory() {
+        use crate::backup::baidu::{HttpRequest, HttpResponse, HttpTransport};
+        #[derive(Default)]
+        struct FirstRun(Vec<HttpRequest>);
+        impl HttpTransport for FirstRun {
+            fn send(&mut self, req: HttpRequest) -> Result<HttpResponse, String> {
+                let body = match req.query["method"].as_str() {
+                    "uinfo" => json!({"errno":0,"uk":"123456"}),
+                    "list" if req.query["dir"] == "/apps/编辑器配置" && self.0.len() == 1 => {
+                        json!({"errno":-9})
+                    }
+                    "create" => json!({"errno":0,"path":req.form["path"]}),
+                    "list" => json!({"errno":0,"list":[]}),
+                    _ => panic!("unexpected API call"),
+                };
+                self.0.push(req);
+                Ok(HttpResponse { status: 200, body })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = BackupRuntime::new(dir.path().into(), Box::<Memory>::default());
+        r.configure_app("app", "secret").unwrap();
+        r.configure_named_app("", "", Some(" 编辑器配置 ")).unwrap();
+        assert_eq!(r.credentials().unwrap().app_key, "app");
+        assert!(r
+            .configure_named_app("app", "secret", Some("../other"))
+            .is_err());
+        assert_eq!(r.status()["appName"], "编辑器配置");
+        let start = r
+            .begin_device_with(|_| {
+                Ok((
+                    200,
+                    json!({"device_code":"private",
+            "user_code":"ABCD", "expires_in":600}),
+                ))
+            })
+            .unwrap();
+        let mut c = BaiduClient::new(FirstRun::default(), "token".into());
+        let result = r
+            .poll_device_with(
+                start["attemptId"].as_str().unwrap(),
+                Instant::now() + std::time::Duration::from_secs(8),
+                |_| {
+                    Ok((
+                        200,
+                        json!({"access_token":"token","scope":"basic netdisk","expires_in":3600}),
+                    ))
+                },
+                |_| c.account_id(),
+            )
+            .unwrap();
+        assert_eq!(result["linked"], true);
+        assert_eq!(r.status()["accountLabel"], "百度网盘 · 3456");
+        assert_eq!(
+            r.ensure_cloud_dir(&mut c).unwrap(),
+            "/apps/编辑器配置/SideX-backups/v2/config"
+        );
+        let calls = c.into_transport().0;
+        assert_eq!(calls[0].query["method"], "uinfo");
+        assert_eq!(calls[1].query["dir"], "/apps/编辑器配置");
+        assert_eq!(calls[2].form["path"], "/apps/编辑器配置");
+        assert_eq!(calls.iter().filter(|r| r.method == "POST").count(), 1);
+    }
+
+    #[test]
+    fn device_login_retries_transient_failures_without_redeeming_the_code_twice() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = BackupRuntime::new(dir.path().into(), Box::<Memory>::default());
+        let id = r.exclusive(|r| Ok(start_device(r))).unwrap();
+        let at = Instant::now();
+        for (seconds, reply) in [
+            (8, Err("network error".into())),
+            (30, Ok((503, Value::Null))),
+        ] {
+            let result = r
+                .exclusive(|r| {
+                    r.poll_device_with(
+                        &id,
+                        at + Duration::from_secs(seconds),
+                        |_| reply,
+                        |_| unreachable!(),
+                    )
+                })
+                .unwrap();
+            assert_eq!(result["state"], "pending");
+            assert_eq!(r.status()["linked"], false);
+        }
+        let result = r
+            .exclusive(|r| {
+                r.poll_device_with(
+                    &id,
+                    at + Duration::from_secs(60),
+                    |_| {
+                        Ok((
+                            200,
+                            json!({"access_token":"private", "refresh_token":"private-refresh",
+                "scope":"basic,netdisk", "expires_in":3600}),
+                        ))
+                    },
+                    |_| Err("network error".into()),
+                )
+            })
+            .unwrap();
+        assert_eq!(result["verifying"], true);
+        assert!(!result.to_string().contains("private"));
+        assert!(r.vault.get("grant").unwrap().is_none());
+        assert_eq!(r.status()["linked"], false);
+        let early = r
+            .poll_device_with(
+                &id,
+                at + Duration::from_secs(61),
+                |_| panic!("code was already redeemed"),
+                |_| panic!("too soon"),
+            )
+            .unwrap();
+        assert_eq!(early["verifying"], true);
+        let result = r
+            .exclusive(|r| {
+                r.poll_device_with(
+                    &id,
+                    at + Duration::from_secs(100),
+                    |_| panic!("code was already redeemed"),
+                    |token| {
+                        assert_eq!(token, "private");
+                        Ok("12345".into())
+                    },
+                )
+            })
+            .unwrap();
+        assert_eq!(result["linked"], true);
+        assert_eq!(r.exclusive(|r| Ok(r.status())).unwrap()["linked"], true);
+        assert_eq!(r.grant().unwrap()["refreshToken"], "private-refresh");
+        let restored = BackupRuntime::new(dir.path().into(), r.vault);
+        assert_eq!(restored.status()["linked"], true);
+        assert!(!restored.status().to_string().contains("private"));
+    }
+
+    #[test]
+    fn device_login_never_links_unverified_grants_after_cancel_or_expiry() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = BackupRuntime::new(dir.path().into(), Box::<Memory>::default());
+        for cancel in [true, false] {
+            let id = start_device(&mut r);
+            let at = Instant::now();
+            let result = r.poll_device_with(&id, at + Duration::from_secs(10),
+                |_| Ok((200, json!({"access_token":"private","scope":"basic netdisk","expires_in":3600}))),
+                |_| Err("network error".into())).unwrap();
+            assert_eq!(result["state"], "pending");
+            if cancel {
+                r.cancel_auth(&id);
+            }
+            let later = at + Duration::from_secs(if cancel { 40 } else { 601 });
+            assert!(r
+                .poll_device_with(&id, later, |_| unreachable!(), |_| unreachable!())
+                .is_err());
+            assert!(r.vault.get("grant").unwrap().is_none());
+            assert_eq!(r.status()["linked"], false);
         }
     }
 
@@ -1097,7 +1299,7 @@ mod baidu_config_tests {
                 &id,
                 Instant::now() + Duration::from_secs(610),
                 |_| panic!("expired request"),
-                |_, _| unreachable!()
+                |_| unreachable!()
             )
             .is_err());
         for (status, response) in [
@@ -1120,7 +1322,7 @@ mod baidu_config_tests {
                 &id,
                 Instant::now() + Duration::from_secs(10),
                 |_| Ok((status, response)),
-                |_, _| Err("directory denied".into()),
+                |_| Err("directory denied".into()),
             );
             assert!(!result.unwrap_err().contains("private"));
             assert!(r.poll_auth(&id).is_err());

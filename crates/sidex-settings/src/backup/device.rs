@@ -1,11 +1,17 @@
 //! Baidu device authorization. Only the short user code is sent to the webview.
-use super::{baidu::ReqwestTransport, login::AppCredentials, runtime::random_id};
+use super::{
+    baidu::{AuthState, ReqwestTransport, TRANSIENT},
+    login::AppCredentials,
+    runtime::{random_id, BackupRuntime},
+};
 use reqwest::blocking::RequestBuilder;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 pub(super) const PAGE: &str = "https://openapi.baidu.com/device";
+const DEVICE_SCOPE: &str = "basic,netdisk";
+const UNAVAILABLE: &str = "无法连接百度授权服务，请稍后重试";
 const EXPIRED: &str = "百度设备码已过期，请重新登录";
 
 pub(super) type Reply = Result<(u16, Value), String>;
@@ -14,9 +20,9 @@ pub(super) fn send(request: RequestBuilder) -> Reply {
     let response = request
         .timeout(Duration::from_secs(15))
         .send()
-        .map_err(|_| "无法连接百度授权服务，请稍后重试")?;
+        .map_err(|_| UNAVAILABLE)?;
     let status = response.status().as_u16();
-    if status == 429 {
+    if matches!(status, 408 | 429 | 500..=599) {
         return Ok((status, Value::Null));
     }
     Ok((status, response.json().map_err(|_| "百度授权响应无效")?))
@@ -25,7 +31,8 @@ pub(super) fn send(request: RequestBuilder) -> Reply {
 fn check(status: u16, value: &Value) -> Result<(), String> {
     let message = match value["error"].as_str() {
         Some("authorization_declined" | "access_denied") => "已拒绝百度授权，请重新登录",
-        Some("expired_token" | "invalid_grant") => EXPIRED,
+        Some("expired_token") => EXPIRED,
+        Some("invalid_grant") => "百度未接受本次设备码，请确认使用的是当前登录窗口中的设备码",
         Some("invalid_client") => "百度应用凭据无效，请核对 AppKey 和 SecretKey",
         Some("invalid_scope" | "unauthorized_client" | "unsupported_grant_type") => {
             "请确认百度应用已开通网盘权限并支持设备码授权，或使用目录授权"
@@ -49,14 +56,27 @@ struct Challenge {
 pub(super) struct Attempt {
     pub id: String,
     pub deadline: Instant,
-    code: String,
+    stage: Stage,
     interval: Duration,
     next_poll: Instant,
 }
 
+// The device code is single use. Never redeem it again while retrying uinfo.
+enum Stage {
+    Redeem(String),
+    Verify {
+        auth: AuthState,
+        refresh: Option<String>,
+    },
+}
+
 pub(super) enum Poll {
     Pending(Value),
-    Granted(Value),
+    Verified {
+        account: String,
+        auth: AuthState,
+        refresh: Option<String>,
+    },
 }
 
 impl Attempt {
@@ -70,7 +90,7 @@ impl Attempt {
             .query(&[
                 ("response_type", "device_code"),
                 ("client_id", app_key),
-                ("scope", "basic,netdisk"),
+                ("scope", DEVICE_SCOPE),
             ]);
         let (status, value) = send(request)?;
         check(status, &value)?;
@@ -92,7 +112,7 @@ impl Attempt {
         let now = Instant::now();
         let attempt = Self {
             id: random_id(),
-            code: challenge.device_code,
+            stage: Stage::Redeem(challenge.device_code),
             deadline: now + Duration::from_secs(lifetime),
             next_poll: now + interval,
             interval,
@@ -106,6 +126,7 @@ impl Attempt {
         now: Instant,
         app: &AppCredentials,
         send: impl FnOnce(RequestBuilder) -> Reply,
+        verify: impl FnOnce(&str) -> Result<String, String>,
     ) -> Result<Poll, String> {
         if now >= self.deadline {
             return Err(EXPIRED.into());
@@ -113,29 +134,67 @@ impl Attempt {
         if now < self.next_poll {
             return Ok(self.pending(now));
         }
-        let request = ReqwestTransport::new()?
-            .0
-            .post("https://openapi.baidu.com/oauth/2.0/token")
-            .form(&[
-                ("grant_type", "device_token"),
-                ("client_id", &app.app_key),
-                ("client_secret", &app.secret_key),
-                ("code", &self.code),
-            ]);
-        let (status, value) = send(request)?;
-        let error = value["error"].as_str();
-        if status == 429 || error == Some("slow_down") {
-            self.interval += Duration::from_secs(5);
-        } else if !matches!(
-            error,
-            Some("authorization_pending" | "temporarily_unavailable")
-        ) {
+        if let Stage::Redeem(code) = &self.stage {
+            let request = ReqwestTransport::new()?
+                .0
+                .post("https://openapi.baidu.com/oauth/2.0/token")
+                .form(&[
+                    ("grant_type", "device_token"),
+                    ("client_id", &app.app_key),
+                    ("client_secret", &app.secret_key),
+                    ("code", code),
+                ]);
+            let (status, mut value) = match send(request) {
+                Err(e) if e == UNAVAILABLE || e == TRANSIENT => return Ok(self.retry(now, true)),
+                result => result?,
+            };
+            let error = value["error"].as_str();
+            if matches!(status, 408 | 429 | 500..=599) || error == Some("slow_down") {
+                return Ok(self.retry(now, true));
+            }
+            if matches!(
+                error,
+                Some("authorization_pending" | "temporarily_unavailable")
+            ) {
+                return Ok(self.retry(now, false));
+            }
             check(status, &value)?;
-            return Ok(Poll::Granted(value));
+            // RFC 6749 §5.1 permits omission only when the granted scope
+            // equals the requested one. Never override an explicit restriction.
+            if let Some(fields) = value.as_object_mut() {
+                fields.entry("scope").or_insert_with(|| json!(DEVICE_SCOPE));
+            }
+            let auth = BackupRuntime::local_token(&value)?;
+            let refresh = value["refresh_token"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            self.stage = Stage::Verify { auth, refresh };
+        }
+        let Stage::Verify { auth, refresh } = &self.stage else {
+            unreachable!()
+        };
+        if auth.expires_at_ms <= super::runtime::now() {
+            return Err("百度授权已过期，请重新登录".into());
+        }
+        match verify(&auth.access_token) {
+            Ok(account) => Ok(Poll::Verified {
+                account,
+                auth: auth.clone(),
+                refresh: refresh.clone(),
+            }),
+            Err(e) if e == TRANSIENT => Ok(self.retry(now, true)),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn retry(&mut self, now: Instant, slow_down: bool) -> Poll {
+        if slow_down {
+            self.interval += Duration::from_secs(5);
         }
         let received = Instant::now().max(now);
         self.next_poll = received + self.interval;
-        Ok(self.pending(received))
+        self.pending(received)
     }
 
     fn pending(&self, now: Instant) -> Poll {
@@ -143,6 +202,9 @@ impl Attempt {
             .next_poll
             .min(self.deadline)
             .saturating_duration_since(now);
-        Poll::Pending(json!({"state":"pending","linked":false,"retryAfterMs":wait.as_millis()}))
+        Poll::Pending(
+            json!({"state":"pending","linked":false,"retryAfterMs":wait.as_millis(),
+            "verifying":matches!(self.stage, Stage::Verify { .. })}),
+        )
     }
 }

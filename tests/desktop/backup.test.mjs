@@ -23,11 +23,13 @@ async function withBackup(check) {
       window.calls = [];
       let linked = false;
       let attempts = 0;
+      let appName = 'sidex';
       window.__TAURI_INTERNALS__.invoke = async (cmd, args, ...rest) => {
         if (!cmd.startsWith('backup_')) return orig(cmd,args,...rest);
         window.calls.push([cmd,args]);
         switch (cmd) {
-          case 'backup_status': return { linked, authConfigured:true, cloudAvailable:linked, keyConfigured:linked };
+          case 'backup_configure_app': appName = args.appName; return;
+          case 'backup_status': return { appName, linked, authConfigured:true, cloudAvailable:linked, keyConfigured:linked };
           case 'backup_options': return options;
           case 'backup_list': return { items:[{ snapshotId:'entry', size:4096 }] };
           case 'backup_begin_auth':
@@ -35,7 +37,10 @@ async function withBackup(check) {
             return { attemptId:'a' + ++attempts, userCode:'BAIDU-' + attempts, retryAfterMs:5000, deviceCode:'never-render' };
           case 'backup_open_auth': case 'backup_cancel_auth': return;
           case 'backup_poll_auth':
-            if (args.attemptId !== 'a2') throw Error('unexpected attempt');
+            if (window.retryLogin && args.attemptId === 'a1') {
+              const count = window.calls.filter(([c]) => c === 'backup_poll_auth').length;
+              if (count < 3) return { linked:false, state:'pending', verifying:true, retryAfterMs:count === 1 ? 20000 : 1000 };
+            } else if (args.attemptId !== 'a2') throw Error('unexpected attempt');
             linked = true;
             return { linked };
           case 'backup_import_login': linked = !window.keysOnly; return { linked, accessToken:'never-render' };
@@ -110,6 +115,28 @@ test('backup buttons remain legible in dark, light and narrow layouts', () => wi
   await button('登录百度网盘').focus();
   await page.keyboard.press('Tab');
   expect(await box.locator('button:focus-visible').count()).toBe(1);
+}),60000);
+
+test('returning from Baidu verifies the same attempt and hides sign-in once linked', () => withBackup(async ({page, box, button}) => {
+    await page.evaluate(() => { window.retryLogin = true; });
+    await box.getByLabel('应用目录名（可选）').fill(' 编辑器配置 ',{timeout:3000});
+    await button('保存应用目录').click();
+    await page.waitForFunction(() => window.calls.some(([cmd,args]) => cmd === 'backup_configure_app' && args.appName === '编辑器配置'), null, {timeout:3000});
+    await button('登录百度网盘').click({timeout:4000});
+    const dialog = page.getByRole('dialog', {name:'登录百度网盘'});
+    await dialog.getByText('BAIDU-1', {exact:true}).waitFor({timeout:4000});
+    expect(await dialog.textContent()).toContain('/apps/编辑器配置');
+    await dialog.getByRole('button',{name:'打开百度授权页'}).click();
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await dialog.getByText(/已收到百度授权，正在验证账号/).waitFor({timeout:3000});
+    expect(await dialog.textContent()).not.toContain('BAIDU-1');
+    await dialog.getByRole('button',{name:'已授权，检查连接'}).click({timeout:3000});
+    await box.getByText(/已连接/).first().waitFor({timeout:4000});
+    expect(await button('登录百度网盘').isVisible()).toBe(false);
+    expect(await box.locator('summary').isVisible()).toBe(false);
+    expect(await button('退出登录').isEnabled()).toBe(true);
+    expect(await page.evaluate(() => window.calls.filter(([c]) => c === 'backup_poll_auth' || c === 'backup_cancel_auth')))
+      .toEqual(Array(3).fill(['backup_poll_auth',{attemptId:'a1'}]));
 }),60000);
 
 test('Baidu backup uses native pickers and saves the chosen scope and minute interval', () => withBackup(async ({page, box, button}) => {
