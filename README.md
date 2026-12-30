@@ -1,14 +1,16 @@
 # SideX
 
-SideX 是一个跨平台桌面代码编辑器。它将来自 Void 和 VS Code 的 TypeScript 工作台运行在 Tauri 2 的系统 WebView 中：Monaco 负责编辑，Rust 后端负责文件、Git 和终端，本机 Go 服务为 AI 对话和工具调用提供支持。本仓库在 `fix-vue` 分支开发。
+SideX 是一款跨平台桌面代码编辑器。它在 Tauri 2 的系统 WebView 中运行源自 Void 和 VS Code 的 TypeScript 工作台，使用 Monaco 编辑代码。Rust 负责文件、Git、终端和语言服务，本机 Go 服务协调 AI 对话和工具调用。
 
-[下载安装包](https://github.com/qiphon/sidex/releases/tag/fix-vue) · [查看构建](https://github.com/qiphon/sidex/actions/workflows/release.yml?query=branch%3Afix-vue) · [反馈问题](https://github.com/qiphon/sidex/issues)
+[下载安装包](https://github.com/qiphon/sidex/releases) · [当前分支构建](https://github.com/qiphon/sidex/actions/workflows/release.yml?query=branch%3Arelease-0.3.0) · [反馈问题](https://github.com/qiphon/sidex/issues)
+
+[安装与打开项目](#安装与打开项目) · [技术架构](#技术架构) · [关键功能的技术实现](#关键功能的技术实现) · [数据存储与网络边界](#数据存储与网络边界) · [从源码运行](#从源码运行) · [构建与验证](#构建与验证) · [源码索引](#从哪里读代码)
 
 ![SideX 编辑器工作台](docs/assets/preview.jpg)
 
 ## 安装与打开项目
 
-在 Release 页的 **Assets** 中选择与设备匹配的安装包。开发分支的发布页会持续更新。要验证某次修复，请在 Actions 中打开对应提交的 Release 运行，从 **Artifacts** 下载名称包含平台和提交 SHA 的 `sidex-…` 安装包归档。
+在 [Releases](https://github.com/qiphon/sidex/releases) 的 **Assets** 中选择与设备匹配的安装包。要验证 `release-0.3.0` 的某次提交，请打开该提交对应的 **Release** 工作流，在 **Artifacts** 中选择名称包含平台和提交 SHA 的 `sidex-…` 归档。
 
 | 系统 | 构建目标 | 安装包 |
 | --- | --- | --- |
@@ -16,7 +18,7 @@ SideX 是一个跨平台桌面代码编辑器。它将来自 Void 和 VS Code �
 | Windows | x64、ARM64 | `-setup.exe` |
 | Linux | x86_64 | Debian/Ubuntu 选 `.deb`，RPM 系发行版选 `.rpm`，也提供 `.AppImage` |
 
-启动后，通过 **文件 → 打开文件夹** 进入项目。在 macOS 上也可以按 `Cmd+Shift+P`，运行 **Shell Command: Install 'sidex' command in PATH**，随后在项目目录运行 `sidex .`。打开指定行列、多根工作区和各平台的 CLI 支持范围见[命令行说明](docs/CLI.md)。
+启动后，通过 **文件 → 打开文件夹** 进入项目。在 macOS 上也可以按 `Cmd+Shift+P`，运行 **Shell Command: Install 'sidex' command in PATH**，随后在项目目录运行 `sidex .` 新建窗口并打开项目。要复用已有窗口，使用 `sidex -r .`。打开指定行列、多根工作区和各平台的 CLI 支持范围见[命令行说明](docs/CLI.md)。
 
 ## 编辑器能做什么
 
@@ -24,16 +26,96 @@ SideX 是一个跨平台桌面代码编辑器。它将来自 Void 和 VS Code �
 | --- | --- |
 | 编辑与导航 | Monaco 编辑器、TextMate 语法高亮和内置主题。JS/TS 支持定义导航。在 Vue 单文件组件的模板中，可用 Cmd+点击或“转到定义”定位当前缓冲区中的脚本变量、属性或循环绑定。[TS/Vue 高亮](docs/TS_VUE_HIGHLIGHTING.md) |
 | 项目开发 | 资源管理器、文件监控、文本搜索和集成终端。终端通过原生 PTY 运行 shell。源代码管理面板提供差异、暂存、提交和分支操作。 |
-| 扩展 | 可从 Open VSX 搜索、安装扩展。桌面端包含基于 Bun 的 JavaScript 扩展宿主和 Rust/WASM 语言扩展。第三方扩展的可用能力取决于宿主已实现的 API。[API 覆盖情况](EXTENSION_API_COVERAGE.md) · [市场故障排查](docs/MARKETPLACE_TROUBLESHOOTING.md) |
-| AI 对话与自检 | 在 **SideX Settings → Models** 配置模型。桌面端启动监听本机回环地址的 Go 服务，由它连接模型提供方、读取或编辑文件及执行命令。模型可使用 API 密钥、本地端点或支持的 CLI 登录。**AI 自检** 可检查服务连接、扩展宿主和启动状态，并导出诊断报告。[服务入口](sidexai/sidex-server/) |
-| 配置备份 | 左下角齿轮 → **百度云备份**。登录百度网盘并设置独立备份密码后，可备份显示名、受支持的用户设置、快捷键和代码片段，也可预览后恢复。插件文件和工作区源码不在当前云备份范围内。在设置中保存应用的 AppKey 和 SecretKey，然后点击「登录百度网盘」。SideX 会自动使用固定的本机回调地址。[部署与恢复说明](docs/BAIDU_NETDISK_BACKUP_DESIGN.md) |
+| 扩展 | 可以搜索和安装扩展。SideX 默认查询自己的扩展市场，主服务不可用时可回退到 Open VSX。自定义市场的查询不会发送到默认备用服务。第三方扩展的可用能力取决于宿主已实现的 API。[市场路由](src/vs/platform/extensionManagement/common/marketplaceQuery.ts) · [API 覆盖情况](EXTENSION_API_COVERAGE.md) · [故障排查](docs/MARKETPLACE_TROUBLESHOOTING.md) |
+| AI 对话与代码评论 | 在 **SideX Settings → Models** 中配置并启用模型，在 **General** 中选择默认模型。可以在多处代码上添加评论，再一次发送给 AI。[代码评论用法](docs/AI_CODE_COMMENTS.md) |
+| 配置备份 | 从左下角齿轮进入 **百度云备份**。选择可信的 AutoBackup 或 JSON 登录文件，也可手动填写应用凭据。没有有效令牌时按提示完成设备码授权。设置独立的备份密码后，可选择 SideX 配置、扩展和自选文件夹，并调整自动检查间隔。 |
+
+## 技术架构
+
+工作台在系统 WebView 中运行，通过 Tauri 的进程间通信（IPC）调用 Rust 命令。JavaScript 扩展宿主和 AI 服务是独立的本机进程，工作台通过不同的 WebSocket 端点连接它们。Rust 主进程还通过 Wasmtime 加载 WASM 语言组件。
+
+```mermaid
+flowchart TB
+    UI["系统 WebView<br/>TypeScript 工作台 · Monaco"]
+    Native["Tauri 2 主进程<br/>Rust 命令与进程管理"]
+    JS["Bun 扩展宿主<br/>server.cjs 与 host.cjs"]
+    AI["Go 本地服务<br/>sidex-server"]
+    OS["操作系统<br/>文件 · Git · PTY"]
+    Lang["语言服务<br/>Wasmtime · LSP 客户端"]
+    Model["用户选择的模型服务<br/>本机或远端"]
+
+    UI <-->|"命令与事件"| Native
+    UI <-->|"本机 WebSocket"| JS
+    UI <-->|"本机 WebSocket · /v1/stream"| AI
+    Native --> OS
+    Native --> Lang
+    Native -.-> JS
+    Native -.-> AI
+    AI <-->|"模型请求与流式响应"| Model
+```
+
+实线表示调用或数据交换，虚线表示 Rust 启动和监督子进程。扩展宿主需要完成握手，AI 服务需要通过健康检查。工作台已经显示时，这两项服务可能仍在初始化。
+
+### 工作台如何接入原生能力
+
+SideX 沿用 VS Code 的服务接口和依赖注入机制。[通用工作台入口](src/vs/workbench/workbench.common.main.ts)加载编辑器、面板和功能模块，[Web 工作台入口](src/vs/workbench/workbench.web.main.ts)加载适用于 WebView 的服务实现。
+
+以项目搜索为例，搜索面板依赖 `ISearchService`，SideX 用 `registerSingleton` 将它绑定到 `TauriSearchService`。服务调用 `invoke('search_text', …)`，Rust 命令通过 `spawn_blocking` 把目录扫描交给 [`sidex-workspace`](crates/sidex-workspace/src/search.rs) 的搜索引擎。前端再把匹配项转换成工作台的搜索结果。文件监听、终端输出等持续产生的数据则通过事件推送给前端。
+
+### 启动与窗口恢复
+
+1. [桌面入口](src-tauri/src/main.rs)解析启动参数。[Tauri 初始化](src-tauri/src/lib.rs)创建存储和窗口相关状态，注册命令，并启动本地 AI 服务的进程管理器。
+2. [前端入口](src/main.ts)加载语言包和工作台模块，通过 `take_cli_launch` 取出启动请求。[会话选择逻辑](src/desktop-session.ts)在工作台打开工作区存储之前确定目标。没有指定项目时，SideX 会尝试恢复上次仍然存在的工作区。
+3. [工作台初始化](src/vs/workbench/browser/web.main.ts)注册文件系统、存储等服务。工作台按工作区恢复编辑器布局和标签。显式新建空窗口会跳过上次的编辑器列表。
+4. [扩展平台](src-tauri/src/commands/extension_platform.rs)通过 `extension_platform_bootstrap` 收集扩展清单、选择 TypeScript 后端，并把 JS 宿主连接地址和 WASM 组件状态交给工作台。
+
+## 关键功能的技术实现
+
+### 文件读写、搜索与终端
+
+| 工作台操作 | 请求和返回路径 |
+| --- | --- |
+| 打开和保存文件 | [文件提供器](src/vs/platform/files/browser/tauriFileSystemProvider.ts)把 `file:` 和 `vscode-file:` URI 解析为本机路径。[文件命令](src-tauri/src/commands/fs.rs)通过 `read_file_binary` 读入字节，流式读取时用 `read_file_chunk` 分块。保存时 `write_file_binary` 直接接收二进制内容。 |
+| 感知外部修改 | 文件提供器用 `watch_start` 订阅目录。[Rust 监听器](src-tauri/src/commands/watch.rs)合并文件事件后发送 `watch-batch`，工作台据此通知资源管理器和编辑器。取消订阅时调用 `watch_stop`。 |
+| 查找文件和文本 | [搜索服务](src/vs/workbench/services/search/browser/tauriSearchService.ts)将文件名和内容查询分别交给 [`search_files` 和 `search_text`](src-tauri/src/commands/search.rs)。快速打开通过 `quick_open_file_candidates` 获取候选路径。 |
+| 运行终端 | [终端后端](src/vs/workbench/contrib/terminal/browser/tauriTerminalBackend.ts)先订阅输出和退出事件，再调用 `terminal_spawn`。[Rust 终端模块](src-tauri/src/commands/terminal.rs)用 `portable-pty` 启动 shell。键盘输入经 `terminal_write` 写入，`terminal-data` 按终端 ID 把输出送回对应面板。 |
+
+### Git 与源代码管理
+
+[Git 工作台入口](src/vs/workbench/contrib/scm/browser/git.contribution.ts)调用 `git_find_repos` 发现仓库，向工作台的源代码管理服务（SCM）注册提供器。刷新时，[`git_status`](src-tauri/src/commands/git.rs)调用 [`sidex-git`](crates/sidex-git/src/status.rs) 解析 `git status --porcelain=v2 -z -uall` 的输出。
+
+例如，先暂存 `说明.md`，再编辑并保存它。解析器分别读取索引相对 `HEAD` 的变化、工作区相对索引的变化，因此同一路径会同时出现在 **Staged Changes** 和 **Changes**。`-z` 用空字符分隔记录，中文路径和含空格的文件名可直接读取。
+
+### 扩展、代码导航与格式化
+
+- **语法高亮**由 TextMate 语法、Oniguruma 和主题决定。`bun run setup` 从扩展清单生成工作台可读取的元数据。如果已有颜色却无法跳转定义，应排查语言服务的启动和文档同步。参见[高亮验证说明](docs/TS_VUE_HIGHLIGHTING.md)。
+- **JavaScript 扩展**由 Bun 运行。[Rust 宿主管理器](src-tauri/src/commands/ext_host.rs)启动 [`server.cjs`](src-tauri/extension-host/server.cjs)，后者在回环地址监听连接，并监督 [`host.cjs`](src-tauri/extension-host/host.cjs) 工作进程。工作进程提供 `vscode` 兼容 API，按激活事件加载扩展。[工作台桥接层](src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts)完成握手后等待工作进程就绪，再注册命令和语言能力。
+- **WASM 语言扩展**在独立的 [`extensions-rust` 工作区](extensions-rust/)中编译，目标为 `wasm32-wasip2`。组件通过 [SDK 的 WIT 接口](sidex-extension-sdk/)调用 [Rust 宿主](src-tauri/src/commands/extension_wasm.rs)。[文档同步队列](src/vs/workbench/contrib/extensions/browser/documentSyncQueue.ts)按 URI 串行处理打开、修改和关闭。打开时传完整文本，编辑时合并带版本号的增量，拒绝过期批次。
+- **TypeScript 导航**在自动模式下优先使用原生 [TSRS](crates/sidex-lsp/src/tsrs.rs)，通过标准语言服务器协议（LSP）通信。缺少原生程序或 TypeScript WASM 组件时选择 [tsserver](crates/sidex-lsp/src/tsserver.rs)。可设置 `SIDEX_TS_BACKEND=tsserver` 单独验证这条路径。
+- **Oxc** 将格式化和诊断分开。[格式化提供器](src/vs/workbench/contrib/format/browser/oxfmt.contribution.ts)把当前缓冲区交给 `oxfmt_format`，[Oxfmt 适配器](crates/sidex-lsp/src/oxfmt.rs)通过标准输入传入文本。工作台把返回值应用为编辑操作，保留撤销能力。[Oxlint](src/vs/workbench/contrib/extensions/browser/oxlint.contribution.ts)通过 [LSP 命令](src-tauri/src/commands/lsp.rs)提供诊断和快速修复。
+
+### AI 对话与本地工具
+
+1. [Rust 进程管理器](src-tauri/src/server.rs)选择 `127.0.0.1` 上的可用端口，启动 [`sidex-server`](sidexai/sidex-server/cmd/server/main.go)。服务通过 `/v1/health` 检查后，工作台从 `server_endpoint` 取得地址。
+2. [聊天服务](src/vs/workbench/contrib/sidexChat/browser/sidexChatService.ts)通过 `/v1/stream` 发送消息、模型、权限模式和工作区上下文。[Go 请求处理器](sidexai/sidex-server/internal/api/handler.go)组织模型调用，将文本、工具请求和用量等事件逐步送回界面。
+3. 启用本地工具时，Go 服务通过 `tool_request` 请求执行操作。[工作台执行器](src/vs/workbench/contrib/sidexChat/browser/localToolExecutor.ts)调用 [`agent_execute_tool`](src-tauri/src/commands/agent.rs)，由 [`sidex-agent`](crates/sidex-agent/) 在本机执行。工作台用同一个 `tool_call_id` 返回 `tool_response`，模型据此继续处理。执行写入工具前，Rust 会尝试保存目标文件的原始内容，供检查点回滚。
+
+## 数据存储与网络边界
+
+| 数据 | 位置与传输条件 |
+| --- | --- |
+| 用户设置和窗口状态 | [用户数据提供器](src/vs/platform/files/browser/tauriUserDataProvider.ts)将 `vscode-userdata:` 映射到本机应用数据目录。[工作台存储](src/vs/workbench/services/storage/browser/tauriStorageDatabase.ts)使用 `sidex_storage.db`，按应用、用户配置文件和工作区区分键。 |
+| AI 会话和用量 | [桌面会话记录](src-tauri/src/commands/chat_sessions.rs)保存在 `sidex_state.db`，Go 服务把[模型用量](sidexai/sidex-server/internal/usage/service.go)记入本机 `usage.db`。选择远端模型时，请求可包含消息、相关代码和工具结果。 |
+| AI 上下文检索 | [本地检索工具](crates/sidex-agent/src/tools/context.rs)默认用 BM25 对代码片段排序。仅当设置了 `SIDEX_CLOUD_API` 且工具收到令牌时，才会向指定服务的 `/v1/index/search` 发送工作目录、查询和结果数量上限，合并远端匹配项。 |
+| 遥测与联网 | [工作台遥测](src/vs/workbench/services/telemetry/browser/telemetryService.ts)和 SideX 提供的扩展遥测接口均已禁用。扩展市场、更新、公开模型价格查询和第三方扩展仍可能联网。第三方扩展自行发起的请求不受上述接口控制。 |
+| 百度网盘备份 | 自动备份默认关闭。开启后，[备份调度与传输](crates/sidex-settings/src/backup/runtime.rs)按设定间隔检查摘要，所选文件发生变化时在本机[分卷、压缩并加密](crates/sidex-settings/src/backup/full.rs)，先上传数据卷，再上传清单。自选文件夹包含隐藏文件，可能带有 `.env` 和私钥，选择前请检查范围。[备份与恢复说明](docs/BAIDU_NETDISK_BACKUP_DESIGN.md) |
 
 ## 从源码运行
 
-**先启动工作台。** 项目使用 Bun **1.5.0**，依赖版本由 `bun.lock` 锁定。获取源码后进入仓库目录，安装依赖并启动开发服务器。
+**启动工作台。** 项目使用 Bun **1.5.0**，依赖版本由 `bun.lock` 锁定。获取源码后进入仓库目录，安装依赖并启动开发服务器。
 
 ```sh
-git clone --branch fix-vue https://github.com/qiphon/sidex.git
+git clone --branch release-0.3.0 https://github.com/qiphon/sidex.git
 cd sidex
 bun install --frozen-lockfile
 bun run setup
@@ -42,19 +124,22 @@ bun run dev
 
 打开终端输出的 Vite 地址（默认 `http://localhost:1420`）。这个入口适合修改工作台界面。要验证真实终端、文件系统、Git、扩展宿主或本地 AI 服务，请使用桌面模式。
 
-**启动桌面模式。** 安装 Rust stable（主工作区声明的最低版本为 1.91）和对应平台的 [Tauri 2 构建依赖](https://v2.tauri.app/start/prerequisites/)。在仓库根目录运行：
+**启动桌面模式。** 安装 Rust stable 和对应平台的 [Tauri 2 构建依赖](https://v2.tauri.app/start/prerequisites/)。[主工作区](Cargo.toml)声明 Rust 1.91.0，[桌面应用](src-tauri/Cargo.toml)单独声明 Rust 1.95.0。`tauri dev` 会启动 Vite，请先停止单独运行的 `bun run dev`，避免端口冲突。
+
+开发 AI 功能时还需要 Go 1.26+ 和支持 CGO 的 C 编译器。在仓库根目录运行以下命令，仅开发编辑器时可跳过第一条。
 
 ```sh
+bun run server:build
 bun run tauri dev
 ```
 
-开发 AI 对话功能时，先安装 Go **1.26+** 和可供 CGO 使用的 C 编译器，再运行 `bun run server:build`，然后启动桌面模式。桌面应用会查找构建出的本地服务。对话依赖模型配置。可在 **AI 自检** 中查看服务是否已连接。可选的在线 AI 诊断需单独启用，并使用配置的 OpenAI API 密钥，可能产生 API 费用。[模型配置示例](.env.example) · [启动日志](docs/startup-logging.md)
+在 **AI 自检** 中可以查看服务连接、扩展宿主和启动状态，并导出诊断报告。[在线 AI 诊断](src/vs/workbench/contrib/sidexChat/browser/settings/sections/selfCheckSection.ts)需单独启用。启用后，SideX 会在启动时向 OpenAI 发送预设的检查项目和状态，使用配置的 API 密钥，可能产生费用。[模型配置示例](.env.example) · [启动日志](docs/startup-logging.md)
 
 ## 构建与验证
 
 只生成工作台静态资源，可运行 `bun run build`。它会生成扩展元数据，执行发布回归测试，调用 Vite，并检查 `dist/` 中的资源。默认使用随仓库提供的基础语法和主题。`bun run setup:full` 会准备完整内置扩展目录，需要 Bash 和本地扩展目录或网络连接。
 
-**从干净检出构建桌面安装包**时，还需要生成 WASI 语言组件。以下示例使用 Bash。在 `extensions-rust/` 内运行 Cargo 会采用该目录锁定的 Rust 1.91.0 工具链及 `wasm32-wasip2` 目标。请先完成上面的 Bun 依赖安装，并使用 rustup 管理 Rust 工具链。
+**从干净检出构建桌面安装包**时，还需要生成 WASI 语言组件。以下示例使用 Bash。在 `extensions-rust/` 内运行 Cargo 时，[该工作区的工具链配置](extensions-rust/rust-toolchain.toml)指定 Rust 1.98.0 和 `wasm32-wasip2` 目标。请先完成上面的 Bun 依赖安装，并使用 rustup 管理 Rust 工具链。
 
 ```sh
 bun run setup:full
@@ -68,9 +153,11 @@ bun scripts/verify-release-wasm.mjs
 bun run tauri build
 ```
 
-桌面构建会暂存 Go 服务并检查其健康状态，打包 Bun、TypeScript 服务和 WASM 扩展。需要 CGO 编译器。脚本优先使用兼容的本地 Go SDK，缺少时会下载并校验固定版本。指定已有 SDK 可设置 `SIDEX_GO_BINARY`。本机默认目标的安装包位于 `target/release/bundle/`。指定目标架构时位于 `target/<target>/release/bundle/`。
+桌面构建会暂存 Go 服务并检查其健康状态，打包 Bun、TypeScript 服务和 WASM 扩展。需要支持 CGO 的 C 编译器。脚本优先使用兼容的本地 Go SDK，缺少时会下载并校验固定版本。指定已有 SDK 可设置 `SIDEX_GO_BINARY`。本机默认目标的安装包位于 `target/release/bundle/`。指定目标架构时位于 `target/<target>/release/bundle/`。
 
-[发布工作流](.github/workflows/release.yml) 并行准备同一提交的前端和 WASM 产物。Windows 和 Linux 在各自平台构建。macOS 按触发方式选择构建环境。
+**分支与版本。** `release-0.3.0` 是开发分支名。[版本脚本](scripts/release-version.mjs)读取 [Tauri 配置](src-tauri/tauri.conf.json)中的基础版本（当前为 `0.2.0`），分支构建会追加 `-preview.<工作流运行编号>`。例如第 306 次运行对应 `0.2.0-preview.306`。
+
+[发布工作流](.github/workflows/release.yml)并行准备同一提交的前端和 WASM 产物。Windows 和 Linux 在各自平台构建。macOS 按触发方式选择构建环境。
 
 - 分支推送或手动选择分支时，Ubuntu 使用 LLVM 19 和 macOS SDK 15.5 交叉编译 ARM64、Intel 的主程序和 Go 服务。两个架构的产物复用于 Universal 包。工作流解开三种 DMG 校验架构，并对比 Universal 安装包和更新包中的主程序。
 - 推送 `v*` 标签时，在 macOS 上运行原生测试，由 Tauri 打包。分支预览版使用 ad-hoc 签名，未经 Apple 公证。两种构建都保留 Universal 更新包的 Tauri 签名和校验。
@@ -79,7 +166,7 @@ bun run tauri build
 | --- | --- |
 | 工作台与发布回归，包括 Vue 模板导航、语法高亮 | `bun run test:release` |
 | TypeScript 定义导航及原生后端 | `bun run test:ts-navigation` |
-| Open VSX 搜索安装、配置备份 | `bun run test:marketplace`、`bun run test:backup` |
+| 扩展市场搜索安装、配置备份 | `bun run test:marketplace`、`bun run test:backup` |
 | 综合回归、P0 专项、Bun 工具链约束 | `bun run test:all`、`bun run test:p0`、`bun run test:node-free` |
 
 含原生用例的测试需要 Cargo。首次单独运行 `test:p0` 前，先在 `extensions-rust/` 运行 `cargo generate-lockfile`，供测试中的 `--locked` 构建使用。完整脚本入口见 [package.json](package.json)。
@@ -91,10 +178,10 @@ bun run tauri build
 | 启动、编辑器、面板 | [src/main.ts](src/main.ts) 启动工作台。[src/vs/editor/](src/vs/editor/) 是编辑器，[src/vs/workbench/](src/vs/workbench/) 是窗口、面板及功能集成。 |
 | 桌面系统调用 | [src-tauri/src/lib.rs](src-tauri/src/lib.rs) 注册 Tauri 命令。[commands/](src-tauri/src/commands/) 连接工作台与原生服务。[crates/](crates/) 包含 Git、PTY、工作区、语言服务、调试适配和存储等 Rust 模块。 |
 | 扩展与语言支持 | [extension-host/](src-tauri/extension-host/) 提供 JS 宿主。[extensions-rust/](extensions-rust/) 是独立的 WASM 扩展工作区。[sidex-extension-sdk/](sidex-extension-sdk/) 提供 SDK 和 WIT 接口。[resources/builtin-extensions/](resources/builtin-extensions/) 保存基础语法、主题与语言配置。 |
-| AI 与备份服务 | [sidexChat/](src/vs/workbench/contrib/sidexChat/) 提供聊天与设置界面。[server.rs](src-tauri/src/server.rs) 管理 [Go 服务](sidexai/sidex-server/)。百度网盘授权使用系统浏览器和本机回调。 |
+| AI 与备份服务 | [sidexChat/](src/vs/workbench/contrib/sidexChat/) 提供聊天与设置界面。[server.rs](src-tauri/src/server.rs) 管理 [Go 服务](sidexai/sidex-server/)。设置页通过[备份命令](src-tauri/src/commands/backup.rs)调用 [Rust 备份模块](crates/sidex-settings/src/backup/)。 |
 | 独立工具与计算模块 | [sidexai/](sidexai/) 还包含命令行客户端和 Agent 代码。[src-wasm/](src-wasm/) 存放哈希、滚动和 TF-IDF 等计算模块。 |
 | 开发与交付 | [scripts/](scripts/) 提供编译和资源校验命令。[tests/](tests/) 保存跨模块回归。[infrastructure/marketplace-proxy/](infrastructure/marketplace-proxy/) 是扩展市场代理。 |
 
-贡献前请阅读[开发约定](AGENTS.md)和[贡献指南](CONTRIBUTING.md)。报告问题时请附操作系统、CPU 架构、安装包对应的提交 SHA 和复现步骤。启动或扩展问题可附相关诊断日志。
+贡献前请阅读[开发约定](AGENTS.md)和[贡献指南](CONTRIBUTING.md)。报告问题时请附操作系统、CPU 架构、安装包对应的提交 SHA 和复现步骤。分享诊断日志前请移除密钥、令牌、私人路径和代码。
 
 SideX 延续了 [Code - OSS](https://github.com/microsoft/vscode)、[Void](https://github.com/voideditor/void) 和[上游 SideX](https://github.com/Sidenai/sidex) 的工作。本仓库采用 [MIT 许可证](LICENSE)。
