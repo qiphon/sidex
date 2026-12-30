@@ -84,7 +84,13 @@ test('macOS app menu exposes global settings and forwards it to the registered s
 
 test('desktop zoom commands apply successive native zoom steps and reset to 100%', async t => {
   const zoom = [];
+  const saved = [];
   mockTauri(t, async (command, args) => {
+    if (command === 'storage_set') {
+      assert.equal(args.key, 'sidex.windowZoomLevel');
+      saved.push(args.value);
+      return;
+    }
     assert.equal(command, 'plugin:webview|set_webview_zoom');
     assert.equal(args.label, 'main');
     zoom.push(args.value);
@@ -95,6 +101,53 @@ test('desktop zoom commands apply successive native zoom steps and reset to 100%
   await command('zoomOut');
   await command('zoomReset');
   assert.deepEqual(zoom, [1.2, 1.44, 1.2, 1]);
+  assert.deepEqual(saved, ['1', '2', '1', '0']);
   assert.match(read('src/vs/workbench/workbench.web.main.ts'), /import '\.\/browser\/actions\/tauriZoom\.contribution\.js'/);
   assert.ok(JSON.parse(read('src-tauri/capabilities/default.json')).permissions.includes('core:webview:allow-set-webview-zoom'));
+});
+
+test('desktop restores zoom before queued shortcuts and only remembers successful changes', async t => {
+  const zoom = [];
+  let saved = '-2';
+  let rejectZoom = false;
+  mockTauri(t, async (command, args) => {
+    if (command === 'storage_get') {
+      assert.equal(args.key, 'sidex.windowZoomLevel');
+      return saved;
+    }
+    if (command === 'storage_set') { saved = args.value; return; }
+    assert.equal(command, 'plugin:webview|set_webview_zoom');
+    if (rejectZoom) throw Error('Webview unavailable');
+    zoom.push(args.value);
+  });
+  const { restoreWindowZoom } = await import('../../src/vs/workbench/browser/actions/tauriZoom.contribution.ts');
+  const command = id => CommandsRegistry.getCommand(`workbench.action.${id}`).handler({});
+  await Promise.all([restoreWindowZoom(), command('zoomIn')]);
+  assert.deepEqual(zoom, [1.2 ** -2, 1.2 ** -1]);
+  assert.equal(saved, '-1');
+  rejectZoom = true;
+  await assert.rejects(command('zoomIn'), /Webview unavailable/);
+  assert.equal(saved, '-1');
+  rejectZoom = false;
+  await command('zoomIn');
+  assert.equal(zoom.at(-1), 1);
+  assert.equal(saved, '0');
+});
+
+test('invalid or inaccessible zoom preferences cannot block startup or manual zoom', async t => {
+  const zoom = [];
+  let saved;
+  mockTauri(t, async (command, args) => {
+    if (command === 'storage_get' && saved !== undefined) return saved;
+    if (command.startsWith('storage_')) throw Error('Storage unavailable');
+    zoom.push(args.value);
+  });
+  const { restoreWindowZoom } = await import('../../src/vs/workbench/browser/actions/tauriZoom.contribution.ts');
+  for (saved of [null, '', 'NaN', '1.5', '6', '-6', undefined]) {
+    await restoreWindowZoom();
+  }
+  assert.deepEqual(zoom, []);
+  await CommandsRegistry.getCommand('workbench.action.zoomIn').handler({});
+  await CommandsRegistry.getCommand('workbench.action.zoomReset').handler({});
+  assert.deepEqual(zoom, [1.2, 1]);
 });

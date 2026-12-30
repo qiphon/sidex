@@ -78,6 +78,7 @@ import { IHostService } from '../services/host/browser/host.js';
 import { IUriIdentityService } from '../../platform/uriIdentity/common/uriIdentity.js';
 import { UriIdentityService } from '../../platform/uriIdentity/common/uriIdentityService.js';
 import { BrowserWindow } from './window.js';
+import { restoreWindowZoom } from './actions/tauriZoom.contribution.js';
 import { ITimerService } from '../services/timer/browser/timerService.js';
 import {
 	WorkspaceTrustEnablementService,
@@ -154,8 +155,12 @@ export class BrowserMain extends Disposable {
 		const workbenchTrace = startupSpan('workbench');
 		const servicesTrace = startupSpan('workbench-services');
 		try {
-		// Init services and wait for DOM to be ready in parallel
-		const [services] = await Promise.all([this.initServices().then(value => { servicesTrace.ready(); return value; }, error => { servicesTrace.failed(); throw error; }), domContentLoaded(getWindow(this.domElement))]);
+		// Restore the native scale before the workbench measures its first layout.
+		const [services] = await Promise.all([
+			this.initServices().then(value => { servicesTrace.ready(); return value; }, error => { servicesTrace.failed(); throw error; }),
+			domContentLoaded(getWindow(this.domElement)),
+			restoreWindowZoom()
+		]);
 
 		// Create Workbench
 		const workbench = this.createWorkbench(this.domElement, services.serviceCollection, services.logService);
