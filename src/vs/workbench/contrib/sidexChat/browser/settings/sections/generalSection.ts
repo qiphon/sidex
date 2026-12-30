@@ -72,10 +72,6 @@ export class GeneralSection implements SettingsSection {
 		this._renderNotifications(container);
 	}
 
-	public renderPrivacy(container: HTMLElement): void {
-		this._renderPrivacy(container);
-	}
-
 	private _renderPreferences(container: HTMLElement): void {
 		this._createSectionTitle(container, 'Preferences');
 		const card = this._createCard(container);
@@ -158,15 +154,6 @@ export class GeneralSection implements SettingsSection {
 
 		this._addToggleRow(card, 'Completion Sound', 'Play a sound when operations complete',
 			'sidex.general.completionSound', this._getSetting('completionSound', false) as boolean);
-	}
-
-	private _renderPrivacy(container: HTMLElement): void {
-		this._createSectionTitle(container, 'Privacy');
-		const card = this._createCard(container);
-		this._addToggleRow(card,
-			'Data Sharing',
-			'Help improve SideX by sharing anonymous usage data. No code or personal information is ever collected.',
-			'sidex.general.dataSharing', this._getSetting('dataSharing', true) as boolean);
 	}
 
 	private async _refreshModelRow(): Promise<void> {

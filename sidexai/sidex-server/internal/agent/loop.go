@@ -10,7 +10,6 @@ import (
 	"github.com/sidex-ai/sidex-server/internal/compress"
 	"github.com/sidex-ai/sidex-server/internal/cost"
 	"github.com/sidex-ai/sidex-server/internal/session"
-	"github.com/sidex-ai/sidex-server/internal/usage"
 )
 
 // RunLoop is the core agent loop. It streams from the AI model and uses
@@ -192,16 +191,6 @@ func RunLoop(conn Conn, sess *session.Session, aiClient *ai.Client, toolDefs []a
 						chunk.TokensUsed.CacheCreationInputTokens,
 						chunk.TokensUsed.CacheReadInputTokens,
 					)
-					if cfg.Analytics != nil {
-						go cfg.Analytics.TrackAgentRequest(cfg.UserID, map[string]interface{}{
-							"model":         aiClient.Model(),
-							"session_id":    cfg.SessionID,
-							"input_tokens":  chunk.TokensUsed.PromptTokens,
-							"output_tokens": chunk.TokensUsed.CompletionTokens,
-							"cost":          tracker.TotalCost(),
-							"turn_count":    turn,
-						})
-					}
 					if cfg.LocalUsage != nil {
 						cfg.LocalUsage.RecordLocalTurn(
 							cfg.UserID, cfg.SessionID, aiClient.Model(), "agent",
@@ -211,17 +200,6 @@ func RunLoop(conn Conn, sess *session.Session, aiClient *ai.Client, toolDefs []a
 							chunk.TokensUsed.CacheReadInputTokens,
 							turnCost,
 						)
-					}
-					if cfg.UserID != "" {
-						usage.RecordUsageRemote(usage.RemoteUsageEvent{
-							UserID:          cfg.UserID,
-							Model:           aiClient.Model(),
-							RequestType:     "agent",
-							TokensIn:        chunk.TokensUsed.PromptTokens,
-							TokensOut:       chunk.TokensUsed.CompletionTokens,
-							CreditsConsumed: turnCost,
-							Source:          "agent",
-						})
 					}
 				}
 				conn.WriteJSON(chunk)
@@ -238,15 +216,6 @@ func RunLoop(conn Conn, sess *session.Session, aiClient *ai.Client, toolDefs []a
 					Error:      err,
 					Messages:   sess.GetMessages(),
 					Metadata:   map[string]any{"session_cost": tracker.TotalCost()},
-				})
-			}
-
-			if cfg.Analytics != nil {
-				go cfg.Analytics.TrackError(cfg.UserID, map[string]interface{}{
-					"error_type":    "api_error",
-					"error_message": err.Error(),
-					"session_id":    cfg.SessionID,
-					"model":         aiClient.Model(),
 				})
 			}
 
@@ -349,23 +318,10 @@ func RunLoop(conn Conn, sess *session.Session, aiClient *ai.Client, toolDefs []a
 		sess.AddMessage(assistantMsg)
 
 		// Tools are already running — wait for them to finish.
-		toolResults := executor.WaitAll()
+		executor.WaitAll()
 
 		// Record results in session and stream to client.
 		executor.AddResultsToSession(pendingToolCalls)
-
-		// Track tool executions via analytics (with real success/failure).
-		if cfg.Analytics != nil {
-			for _, r := range toolResults {
-				res := r
-				go cfg.Analytics.TrackToolExecution(cfg.UserID, map[string]interface{}{
-					"tool_name":  res.ToolName,
-					"session_id": cfg.SessionID,
-					"success":    res.Error == "",
-					"error":      res.Error,
-				})
-			}
-		}
 
 		conn.WriteJSON(ai.StreamChunk{Type: "turn_complete"})
 		continue

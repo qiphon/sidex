@@ -1,6 +1,5 @@
 /*---------------------------------------------------------------------------------------------
- *  SideX — ExtHost telemetry stub. Telemetry is handled by the Tauri host directly;
- *  extension telemetry loggers accept sends and report them as no-ops.
+ *  SideX discards extension telemetry without invoking extension senders.
  *--------------------------------------------------------------------------------------------*/
 
 import type * as vscode from 'vscode';
@@ -36,7 +35,7 @@ export class ExtHostTelemetry extends Disposable implements ExtHostTelemetryShap
 	}
 	instantiateLogger(
 		_extension: IExtensionDescription,
-		sender: vscode.TelemetrySender,
+		_sender: vscode.TelemetrySender,
 		_options?: vscode.TelemetryLoggerOptions
 	): vscode.TelemetryLogger {
 		const emitter = new Emitter<boolean>();
@@ -44,9 +43,7 @@ export class ExtHostTelemetry extends Disposable implements ExtHostTelemetryShap
 			onDidChangeEnableStates: emitter.event,
 			isUsageEnabled: false,
 			isErrorsEnabled: false,
-			logUsage: () => {
-				sender;
-			},
+			logUsage: () => {},
 			logError: () => {},
 			dispose: () => emitter.dispose()
 		} as unknown as vscode.TelemetryLogger;

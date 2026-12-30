@@ -256,6 +256,8 @@ fn spawn_host_process(
         .env("SIDEX_INIT_DATA_FILE", &init_data_file)
         .env("SIDEX_SESSION_ID", &session_id)
         .env("NODE_ENV", "production")
+        .env("DO_NOT_TRACK", "1")
+        .env("OTEL_SDK_DISABLED", "true")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

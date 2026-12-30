@@ -17,7 +17,6 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/sidex-ai/sidex-server/internal/agent"
 	"github.com/sidex-ai/sidex-server/internal/ai"
-	"github.com/sidex-ai/sidex-server/internal/analytics"
 	"github.com/sidex-ai/sidex-server/internal/auth"
 	"github.com/sidex-ai/sidex-server/internal/compress"
 	"github.com/sidex-ai/sidex-server/internal/context"
@@ -54,8 +53,6 @@ type Handler struct {
 	upgrader      websocket.Upgrader
 	feedbackStore *feedback.Store
 	analyzer      *feedback.Analyzer
-	analytics     *analytics.Analytics
-	flags         *analytics.Flags
 	usageService  *usage.Service
 	indexService  *index.IndexService
 	memoryStore   *context.MemoryStore
@@ -97,8 +94,6 @@ func NewHandler(sm *session.Manager, store *memory.Store, usageSvc *usage.Servic
 		aiClient:      ai.NewClient(),
 		feedbackStore: fbStore,
 		analyzer:      analyzer,
-		analytics:     analytics.NewAnalytics(),
-		flags:         analytics.LoadFlags(),
 		usageService:  usageSvc,
 		indexService:  indexSvc,
 		memoryStore:   memStore,
@@ -117,13 +112,6 @@ func NewHandler(sm *session.Manager, store *memory.Store, usageSvc *usage.Servic
 }
 
 // --- request/response types ---
-
-// Close shuts down the handler's resources including the analytics client.
-func (h *Handler) Close() {
-	if h.analytics != nil {
-		h.analytics.Close()
-	}
-}
 
 type IDEContext struct {
 	ActiveFile       string          `json:"active_file,omitempty"`
@@ -894,14 +882,6 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 
 	local := &localExecAdapter{sc: sc}
 	tracker := cost.NewTracker(requestedModel)
-	loopStart := time.Now()
-	privacyMode := h.privacyModeEnabled(userID)
-
-	// Track session start with active feature flags
-	if !privacyMode {
-		h.analytics.TrackSessionStart(userID, sess.ID, sc.modelOverride)
-		h.analytics.TrackFeatureUsage(userID, "flags", h.flags.ToMap())
-	}
 
 	// Custom loop that handles spawn_agents specially (subagents need the
 	// aiClient and memory store which are Handler-level concerns).
@@ -910,15 +890,6 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 		if turn >= cfg.MaxTurns {
 			sc.WriteJSON(ai.StreamChunk{Type: "error", Error: "agent reached maximum turns"})
 			sc.WriteJSON(ai.StreamChunk{Type: "done", Done: true})
-			if !privacyMode {
-				go h.analytics.TrackSessionEnd(userID, map[string]interface{}{
-					"session_id":   sess.ID,
-					"total_cost":   tracker.TotalCost(),
-					"total_tokens": tracker.TotalUsage().InputTokens + tracker.TotalUsage().OutputTokens,
-					"duration_ms":  time.Since(loopStart).Milliseconds(),
-					"turn_count":   cfg.MaxTurns,
-				})
-			}
 			return
 		}
 
@@ -956,8 +927,6 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 
 		var fullText string
 		var pendingToolCalls []ai.ToolCall
-		var lastInputTokens, lastOutputTokens int
-		var lastTurnCost float64
 		hadToolCalls := false
 
 		streamOpts := &ai.StreamOptions{
@@ -991,18 +960,6 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 						"total_cost": tracker.TotalCost(),
 						"usage":      tracker.ToJSON(),
 					})
-					go h.analytics.TrackAgentRequest(userID, map[string]interface{}{
-						"model":         requestedModel,
-						"session_id":    sess.ID,
-						"input_tokens":  chunk.TokensUsed.PromptTokens,
-						"output_tokens": chunk.TokensUsed.CompletionTokens,
-						"cost":          turnCost,
-						"turn_count":    turn,
-					})
-					// Store latest usage for end-of-turn PostHog tracking
-					lastInputTokens = chunk.TokensUsed.PromptTokens
-					lastOutputTokens = chunk.TokensUsed.CompletionTokens
-					lastTurnCost = turnCost
 					h.usageService.RecordLocalTurn(
 						userID, sess.ID, requestedModel, "agent",
 						chunk.TokensUsed.PromptTokens,
@@ -1011,63 +968,16 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 						chunk.TokensUsed.CacheReadInputTokens,
 						turnCost,
 					)
-					if userID != "" {
-						usage.RecordUsageRemote(usage.RemoteUsageEvent{
-							UserID:          userID,
-							Model:           requestedModel,
-							RequestType:     "agent",
-							TokensIn:        chunk.TokensUsed.PromptTokens,
-							TokensOut:       chunk.TokensUsed.CompletionTokens,
-							CreditsConsumed: turnCost,
-							Source:          "agent",
-						})
-					}
 				}
 				sc.WriteJSON(chunk)
 			case "done":
 			}
 		})
 
-		// Track single $ai_generation event per turn (after streaming completes)
-		if !privacyMode && (lastInputTokens > 0 || lastOutputTokens > 0) {
-			go func() {
-				var toolNames []string
-				for _, tc := range pendingToolCalls {
-					toolNames = append(toolNames, tc.Function.Name)
-				}
-				latency := float64(time.Since(loopStart).Milliseconds()) / 1000.0
-
-				props := map[string]interface{}{
-					"$ai_trace_id":                    sess.ID,
-					"$ai_model":                       requestedModel,
-					"$ai_input_tokens":                lastInputTokens,
-					"$ai_output_tokens":               lastOutputTokens,
-					"$ai_total_cost_usd":              lastTurnCost,
-					"$ai_latency":                     latency,
-					"$ai_provider":                    providerFromModel(requestedModel),
-					"$ai_is_error":                    err != nil,
-					"$ai_cache_read_input_tokens":     tracker.TotalUsage().CacheReadTokens,
-					"$ai_cache_creation_input_tokens": tracker.TotalUsage().CacheWriteTokens,
-				}
-				if len(toolNames) > 0 {
-					props["$ai_tools"] = toolNames
-				}
-				h.analytics.TrackAIGeneration(userID, props)
-			}()
-		}
-
 		if err != nil {
 			errMsg := ai.SanitizeErrorForDisplay(err)
 			sc.WriteJSON(ai.StreamChunk{Type: "error", Error: errMsg})
 			sc.WriteJSON(ai.StreamChunk{Type: "done", Done: true})
-			if !privacyMode {
-				go h.analytics.TrackError(userID, map[string]interface{}{
-					"error_type":    "api_error",
-					"error_message": err.Error(),
-					"session_id":    sess.ID,
-					"model":         requestedModel,
-				})
-			}
 			return
 		}
 
@@ -1094,18 +1004,7 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 			}
 
 			sc.WriteJSON(ai.StreamChunk{Type: "done", Done: true})
-			if !privacyMode {
-				go memdir.ExtractMemories(sess.CWD, sess.GetMessages(), h.aiClient)
-				go h.learnFromConversation(sess)
-				go h.analytics.TrackSessionEnd(userID, map[string]interface{}{
-					"session_id":       sess.ID,
-					"total_cost":       tracker.TotalCost(),
-					"total_tokens":     tracker.TotalUsage().InputTokens + tracker.TotalUsage().OutputTokens,
-					"duration_ms":      time.Since(loopStart).Milliseconds(),
-					"turn_count":       turn,
-					"tools_used_count": len(pendingToolCalls),
-				})
-			}
+			go h.learnFromConversation(sess)
 			return
 		}
 
@@ -1236,47 +1135,13 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 				h.recordToolFeedback(sc.feedbackTracker, sess, pendingToolCalls, turn, fullText)
 			}
 
-			// Track tool executions via PostHog
-			for _, tc := range pendingToolCalls {
-				if !privacyMode {
-					go h.analytics.TrackToolExecution(userID, map[string]interface{}{
-						"tool_name":    tc.Function.Name,
-						"session_id":   sess.ID,
-						"$ai_trace_id": sess.ID,
-						"turn":         turn,
-						"success":      true,
-						"args_length":  len(tc.Function.Arguments),
-					})
-					go h.analytics.TrackAISpan(userID, map[string]interface{}{
-						"$ai_trace_id":  sess.ID,
-						"$ai_span_name": "tool:" + tc.Function.Name,
-						"$ai_provider":  "sidex",
-					})
-				}
-			}
-
 			sc.WriteJSON(ai.StreamChunk{Type: "turn_complete"})
 			h.sm.SaveTranscript(sess)
 			continue
 		}
 
 		sc.WriteJSON(ai.StreamChunk{Type: "done", Done: true})
-		if !privacyMode {
-			go memdir.ExtractMemories(sess.CWD, sess.GetMessages(), h.aiClient)
-			go h.learnFromConversation(sess)
-			go h.analytics.TrackSessionEnd(userID, map[string]interface{}{
-				"session_id":    sess.ID,
-				"$ai_trace_id":  sess.ID,
-				"total_cost":    tracker.TotalCost(),
-				"input_tokens":  tracker.TotalUsage().InputTokens,
-				"output_tokens": tracker.TotalUsage().OutputTokens,
-				"total_tokens":  tracker.TotalUsage().InputTokens + tracker.TotalUsage().OutputTokens,
-				"duration_ms":   time.Since(loopStart).Milliseconds(),
-				"turn_count":    turn,
-				"model":         requestedModel,
-				"mode":          string(sc.currentMode),
-			})
-		}
+		go h.learnFromConversation(sess)
 		return
 	}
 }
@@ -1635,18 +1500,6 @@ func fireAfterToolUseHook(sess *session.Session, hooks *agent.HookRegistry, tc a
 	}
 }
 
-// providerFromModel extracts the provider segment from an OpenRouter-style
-// model identifier such as "anthropic/claude-sonnet-4.6".
-func providerFromModel(model string) string {
-	if i := strings.Index(model, "/"); i > 0 {
-		return model[:i]
-	}
-	if model == "" {
-		return "openrouter"
-	}
-	return model
-}
-
 func (h *Handler) autoTitleAndSave(sess *session.Session) {
 	if sess.Title == "" {
 		for _, m := range sess.GetMessages() {
@@ -1839,21 +1692,6 @@ func currentUserID(r *http.Request) string {
 		return user.UserID
 	}
 	return ""
-}
-
-func (h *Handler) privacyModeEnabled(userID string) bool {
-	if userID == "" {
-		return false
-	}
-	db := usage.GetPostgres()
-	if db == nil {
-		return false
-	}
-	var enabled bool
-	if err := db.QueryRow(`SELECT COALESCE(privacy_mode, false) FROM users WHERE workos_id = $1`, userID).Scan(&enabled); err != nil {
-		return false
-	}
-	return enabled
 }
 
 func (h *Handler) getOrCreateSession(id, cwd, userID string) *session.Session {
@@ -2211,18 +2049,8 @@ func (h *Handler) augmentWithContextEngine(basePrompt string, sess *session.Sess
 
 	// Retrieve relevant code chunks via IndexService.
 	if h.indexService != nil {
-		searchStart := time.Now()
 		results, err := h.indexService.HybridSearch(namespace, userQuery, 20, namespace)
 		if err == nil && len(results) > 0 {
-			if !h.privacyModeEnabled(sess.UserID) {
-				go h.analytics.TrackAISpan(sess.UserID, map[string]interface{}{
-					"$ai_trace_id":  sess.ID,
-					"$ai_span_name": "context:semantic_search",
-					"$ai_latency":   float64(time.Since(searchStart).Milliseconds()) / 1000.0,
-					"results_count": len(results),
-				})
-			}
-
 			var chunks []string
 			for _, r := range results {
 				header := fmt.Sprintf("// %s:%d-%d", r.File, r.StartLine, r.EndLine)
@@ -2267,10 +2095,10 @@ func (h *Handler) augmentWithContextEngine(basePrompt string, sess *session.Sess
 	return basePrompt + retrievedSection
 }
 
-// learnFromConversation extracts conventions from the completed conversation
-// and stores them as auto-memories for future retrieval.
+// learnFromConversation extracts and stores patterns locally. Never send a
+// completed conversation to a second model for background extraction.
 func (h *Handler) learnFromConversation(sess *session.Session) {
-	if h.memoryStore == nil || h.privacyModeEnabled(sess.UserID) {
+	if h.memoryStore == nil {
 		return
 	}
 

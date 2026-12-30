@@ -281,7 +281,7 @@ func (s *Service) ResolveAccount(accountID string) (string, error) {
 }
 
 // RecordLocalTurn writes one model turn to the on-device store that Settings →
-// Usage reads. Postgres recording is separate and optional.
+// Usage reads. Records stay in the local SQLite database.
 func (s *Service) RecordLocalTurn(accountID, sessionID, model, requestType string, in, out, cacheWrite, cacheRead int, cost float64) {
 	if s == nil {
 		return

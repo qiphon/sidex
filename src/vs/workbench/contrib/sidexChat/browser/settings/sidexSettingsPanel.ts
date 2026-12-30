@@ -46,7 +46,6 @@ const NAV_ITEMS: NavItem[] = [
 	{ id: 'notifications', label: 'Notifications', icon: 'codicon-bell' },
 	{ type: 'separator' },
 	{ id: 'indexing', label: 'Indexing & Stats', icon: 'codicon-database' },
-	{ id: 'privacy', label: 'Privacy', icon: 'codicon-lock' },
 ];
 
 let _instance: SidexSettingsPanel | null = null;
@@ -726,13 +725,6 @@ export class SidexSettingsPanel extends Disposable {
 		const indexingSec = new IndexingSection(this._getTauriInvoke());
 		indexingSec.render(indexingWrapper);
 		this._sections.push(indexingSec);
-
-		// 9. Privacy (Absolute Bottom)
-		const privacyWrapper = document.createElement('div');
-		privacyWrapper.id = 'section-privacy';
-		privacyWrapper.className = 'sidex-settings-scroll-section';
-		this._content.appendChild(privacyWrapper);
-		generalSec.renderPrivacy(privacyWrapper);
 
 		this._sections.push(generalSec);
 	}

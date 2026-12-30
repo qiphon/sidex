@@ -41,6 +41,48 @@ function runHost(script) {
   } finally { cleanupBunVscodeShim(shim.root); }
 }
 
+test('disabled extension telemetry never invokes a sender, including on disposal', () => {
+  runHost(`
+    const calls = [];
+    const logger = vs.env.createTelemetryLogger({
+      sendEventData: () => calls.push('usage'),
+      sendErrorData: () => calls.push('error'),
+      flush: () => calls.push('flush'),
+    });
+    assert.equal(vs.env.isTelemetryEnabled, false);
+    assert.equal(logger.isUsageEnabled, false);
+    assert.equal(logger.isErrorsEnabled, false);
+    const subscription = logger.onDidChangeEnableStates(() => calls.push('changed'));
+    logger.logUsage('open', { file: 'private.txt' });
+    logger.logError('failure');
+    logger.logError(new Error('private'));
+    subscription.dispose();
+    logger.dispose();
+    logger.logUsage('after-dispose');
+    assert.deepEqual(calls, []);
+  `);
+});
+
+test('extension configuration cannot opt in to telemetry through imported, scoped or updated settings', () => {
+  runHost(`
+    const disabled = { telemetryLevel: 'off', enableTelemetry: false, enableCrashReporter: false };
+    const config = vs.workspace.getConfiguration('telemetry');
+    const root = vs.workspace.getConfiguration();
+    assert.equal(config.get('telemetryLevel', 'all'), 'off');
+    send('setConfiguration', {
+      settings: { telemetry: { enableTelemetry: true }, 'telemetry.telemetryLevel': 'all' },
+      scopes: [{ settings: { 'telemetry.enableCrashReporter': { value: true, globalValue: true } } }]
+    });
+    await config.update('enableTelemetry', true, true);
+    assert.deepEqual({ ...root.get('telemetry') }, disabled);
+    assert.deepEqual(config.toJSON(), disabled);
+    assert.equal(root.get('telemetry.telemetryLevel'), 'off');
+    assert.equal(config.inspect('enableCrashReporter').globalValue, false);
+    assert.equal(config.enableTelemetry, false);
+    assert.deepEqual(vs.env.telemetryConfiguration, { isUsageEnabled: false, isErrorsEnabled: false, isCrashEnabled: false });
+  `);
+});
+
 test('language servers can request whole configuration sections including defaults and scoped overrides', () => {
   runHost(`
     load('styles', null, { contributes: { configuration: [{ properties: {

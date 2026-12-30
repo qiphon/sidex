@@ -12,7 +12,7 @@ import {
 } from '../../../../platform/telemetry/common/gdprTypings.js';
 import { ITelemetryData, ITelemetryService, TelemetryLevel } from '../../../../platform/telemetry/common/telemetry.js';
 
-// Stub: telemetry is now handled by our Rust telemetry crate
+// SideX discards workbench telemetry at the service boundary.
 export class TelemetryService implements ITelemetryService {
 	declare readonly _serviceBrand: undefined;
 	readonly sendErrorTelemetry = false;

@@ -54,6 +54,8 @@ test('settings lists scroll, collapse and filter independently across scope chan
     const button = name => panel.getByRole('button', { name, exact: true });
     const search = name => panel.getByRole('searchbox', { name, exact: true });
     await button('New Skill').waitFor();
+    expect(await panel.getByText('Data Sharing', { exact: true }).count()).toBe(0);
+    expect(await page.locator('.sidex-settings-nav-item[data-id="privacy"], #section-privacy').count()).toBe(0);
     page.setDefaultTimeout(4500);
     const skills = region('Skills');
     const regionStats = el => [el.clientHeight, el.scrollHeight, el.clientWidth, el.scrollWidth];

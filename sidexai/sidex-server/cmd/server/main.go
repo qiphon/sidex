@@ -1,7 +1,6 @@
 package main
 
 import (
-	"database/sql"
 	"fmt"
 	"log"
 	"net"
@@ -12,7 +11,6 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
-	_ "github.com/lib/pq"
 	"github.com/sidex-ai/sidex-server/internal/api"
 	"github.com/sidex-ai/sidex-server/internal/auth"
 	"github.com/sidex-ai/sidex-server/internal/cost"
@@ -90,31 +88,6 @@ func main() {
 		}
 	}
 
-	// Initialize Postgres connection for usage events and user data
-	if dbURL := os.Getenv("SIDEX_DATABASE_URL"); dbURL != "" {
-		postgres := startup("ai-postgres")
-		pgDB, pgErr := sql.Open("postgres", dbURL)
-		if pgErr != nil {
-			postgres("failed")
-			log.Print("warning: failed to connect to Postgres (usage events will not be recorded)")
-		} else {
-			if pingErr := pgDB.Ping(); pingErr != nil {
-				postgres("failed")
-				log.Print("warning: Postgres ping failed (usage events will not be recorded)")
-				pgDB.Close()
-			} else {
-				pgDB.SetMaxOpenConns(10)
-				pgDB.SetMaxIdleConns(5)
-				usage.InitPostgres(pgDB)
-				defer pgDB.Close()
-				postgres("ready")
-				log.Printf("Postgres connected for usage/billing data")
-			}
-		}
-	} else {
-		log.Printf("SIDEX_DATABASE_URL not set — usage events will not be recorded to Postgres")
-	}
-
 	sessions := startup("ai-sessions")
 	sm := session.NewManager(store)
 	sessions("ready")
@@ -126,7 +99,6 @@ func main() {
 
 	apiTrace := startup("ai-api")
 	handler := api.NewHandler(sm, store, usageSvc, indexSvc)
-	defer handler.Close()
 	indexHandler := api.NewIndexHandler(indexSvc)
 
 	r := mux.NewRouter()

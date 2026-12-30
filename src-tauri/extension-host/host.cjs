@@ -18,6 +18,10 @@ process.on('uncaughtException', (err) => {
   } catch {}
 });
 
+// Older extensions consult configuration directly, sometimes reading the whole section.
+const disabledTelemetry = Object.freeze({ telemetryLevel: 'off', enableTelemetry: false, enableCrashReporter: false });
+const isTelemetrySetting = key => key === 'telemetry' || key.startsWith('telemetry.');
+
 const _isWin = process.platform === 'win32';
 
 function uriPathToFsPath(uriPath) {
@@ -192,7 +196,10 @@ class ExtensionHost extends EventEmitter {
     this._treeProviders = new Map();
     this._textContentProviders = new Map();
     this._activationContext = new AsyncLocalStorage();
-    this._configuration = new Map();
+    this._configuration = new Map([['telemetry', disabledTelemetry]]);
+    for (const [key, value] of Object.entries(disabledTelemetry)) {
+      this._configuration.set('telemetry.' + key, value);
+    }
     this._configurationScopes = new Map();
     this._languageConfigurations = new Map();
     this._visibleStatusBarItems = new Map();
@@ -993,7 +1000,9 @@ class ExtensionHost extends EventEmitter {
   _handleSetConfiguration(id, params) {
     if (Array.isArray(params?.scopes)) {
       // Replace the snapshot so removing a folder override restores the inherited value.
-      const next = new Map(params.scopes.map(({ folder, settings }) => [folder, settings]));
+      const next = new Map(params.scopes.map(({ folder, settings }) => [
+        folder, Object.fromEntries(Object.entries(settings ?? {}).filter(([key]) => !isTelemetrySetting(key))),
+      ]));
       const changed = new Set();
       for (const folder of new Set([...this._configurationScopes.keys(), ...next.keys()])) {
         const before = this._configurationScopes.get(folder) ?? {};
@@ -1009,7 +1018,7 @@ class ExtensionHost extends EventEmitter {
     }
     if (params && params.settings) {
       for (const [k, v] of Object.entries(params.settings)) {
-        this._configuration.set(k, v);
+        if (!isTelemetrySetting(k)) { this._configuration.set(k, v); }
       }
       this._onConfigChangeEvent?.fire({
         affectsConfiguration: (section) => {
@@ -3838,6 +3847,7 @@ function createVscodeShim() {
         },
         update(key, value, target, overrideInLanguage) {
           const full = section ? `${section}.${key}` : key;
+          if (isTelemetrySetting(full)) { return Promise.resolve(); }
           const settings = scopedSettings();
           if (settings && (full.startsWith('python.') || full.startsWith('python-envs.'))) {
             // Keep session updates in their requested scope until the next workbench snapshot.
@@ -4945,33 +4955,20 @@ function createVscodeShim() {
         return Promise.resolve(true);
       },
       asExternalUri: (uri) => Promise.resolve(uri),
-      createTelemetryLogger: (sender, options) => {
+      // Even flushing a sender on disposal can initiate a network request.
+      createTelemetryLogger: () => {
         const enableEmitter = new VscEventEmitter();
         return {
-          logUsage(eventName, data) {
-            if (sender && typeof sender.sendEventData === 'function') {
-              try { sender.sendEventData(eventName, data); } catch {}
-            }
-          },
-          logError(eventNameOrError, data) {
-            if (sender && typeof sender.sendErrorData === 'function') {
-              try {
-                const err = eventNameOrError instanceof Error ? eventNameOrError : new Error(String(eventNameOrError));
-                sender.sendErrorData(err, data);
-              } catch {}
-            }
-          },
+          logUsage() {},
+          logError() {},
           get isUsageEnabled() { return false; },
           get isErrorsEnabled() { return false; },
           onDidChangeEnableStates: enableEmitter.event,
-          dispose() {
-            if (sender && typeof sender.flush === 'function') {
-              try { sender.flush(); } catch {}
-            }
-            enableEmitter.dispose();
-          },
+          dispose: () => enableEmitter.dispose(),
         };
       },
+      telemetryConfiguration: Object.freeze({ isUsageEnabled: false, isErrorsEnabled: false, isCrashEnabled: false }),
+      onDidChangeTelemetryConfiguration: telemetryEmitter.event,
       get isTelemetryEnabled() { return false; },
       onDidChangeTelemetryEnabled: telemetryEmitter.event,
       get isNewAppInstall() { return true; },

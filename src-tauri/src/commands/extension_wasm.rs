@@ -1574,9 +1574,7 @@ impl wit_bindings::sidex::extension::host_api::Host for WasmHostState {
 
     // ── Telemetry ────────────────────────────────────────────────────────────
 
-    fn telemetry_send_event(&mut self, event_name: String, data: Vec<(String, String)>) {
-        log::debug!("[wasm-ext][telemetry] {event_name}: {data:?}");
-    }
+    fn telemetry_send_event(&mut self, _event_name: String, _data: Vec<(String, String)>) {}
 }
 
 impl wit_bindings::sidex::extension::common_types::Host for WasmHostState {}

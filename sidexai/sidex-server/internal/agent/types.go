@@ -33,12 +33,8 @@ type Config struct {
 	// AutoMode holds the safety classifier that auto-approves or blocks tool calls.
 	// If nil, falls back to the standard permission system.
 	AutoMode *AutoMode
-	// Analytics provides optional event tracking (PostHog).
-	// If nil, no analytics events are fired.
-	Analytics AnalyticsTracker
-	// UserID is the distinct_id used for analytics events.
-	UserID string
-	// SessionID is the session identifier for analytics events.
+	// Local account and conversation identifiers for usage and model requests.
+	UserID    string
 	SessionID string
 	// LocalUsage records token spend on this machine for Settings → Usage.
 	LocalUsage *usage.Service
@@ -48,15 +44,6 @@ type Config struct {
 	// CreditChecker is an optional callback that returns credits used so far.
 	// If non-nil, RunLoop will call this each turn and stop when the limit is hit.
 	CreditChecker func() (float64, error)
-}
-
-// AnalyticsTracker is an optional interface for firing analytics events
-// from the agent loop without importing the analytics package directly.
-type AnalyticsTracker interface {
-	TrackAgentRequest(userID string, props map[string]interface{})
-	TrackToolExecution(userID string, props map[string]interface{})
-	TrackSessionEnd(userID string, props map[string]interface{})
-	TrackError(userID string, props map[string]interface{})
 }
 
 func DefaultConfig() Config {

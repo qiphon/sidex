@@ -298,14 +298,15 @@ export class BrowserWorkbenchEnvironmentService implements IBrowserWorkbenchEnvi
 		return joinPath(this.logsHome, 'extensionTelemetry.log');
 	}
 
+	// Keep the opt-out independent of imported settings, product keys and build mode.
 	@memoize
 	get disableTelemetry(): boolean {
-		return false;
+		return true;
 	}
 
 	@memoize
 	get disableExperiments(): boolean {
-		return false;
+		return true;
 	}
 
 	@memoize
