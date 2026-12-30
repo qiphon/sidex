@@ -2,6 +2,7 @@
  *  Usage section — local token/spend plus live Claude Code / Codex plan windows.
  *--------------------------------------------------------------------------------------------*/
 
+import { attachSettingsList } from '../settingsList.js';
 import type { SettingsSection } from '../sidexSettingsPanel.js';
 import { createProductMark, productMarkKind } from '../productMarks.js';
 
@@ -84,9 +85,12 @@ export class PlanUsageSection implements SettingsSection {
 			return;
 		}
 
+		const list = document.createElement('div');
+		container.appendChild(list);
 		for (const account of accounts) {
-			this._renderAccount(container, account);
+			this._renderAccount(list, account);
 		}
+		attachSettingsList(title, list, 'Search usage accounts');
 		this._renderTotals(container, usage);
 		this._renderFooter(container);
 	}

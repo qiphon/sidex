@@ -1,3 +1,4 @@
+import { attachSettingsList } from '../settingsList.js';
 import type { SettingsSection } from '../sidexSettingsPanel.js';
 import { dismissModelUpdates, observeModelUpdates } from '../../modelUpdates.js';
 import { restartServer } from '../../localServer.js';
@@ -54,6 +55,9 @@ export class ModelsSection implements SettingsSection {
 	// the rest collapse behind a disclosure by default — this remembers that
 	// the user opened it, so re-rendering after a save doesn't snap it shut.
 	private _apiKeysExpanded = false;
+	private readonly _providerList = {};
+	private readonly _discoveryList = {};
+	private _refreshModels?: () => void;
 
 	constructor(invoke: Invoke | null) {
 		this._invoke = invoke;
@@ -133,7 +137,9 @@ export class ModelsSection implements SettingsSection {
 
 		const title = document.createElement('div');
 		title.className = 'sidex-settings-section-title sidex-settings-models-title';
-		title.textContent = 'Models';
+		const label = document.createElement('span');
+		label.textContent = 'Models';
+		title.appendChild(label);
 		const disableAll = document.createElement('button');
 		disableAll.type = 'button';
 		disableAll.className = 'sidex-settings-btn';
@@ -156,7 +162,13 @@ export class ModelsSection implements SettingsSection {
 		section.appendChild(this._modelSaveError);
 
 		const updates = document.createElement('div');
-		updates.className = 'sidex-settings-card sidex-new-models';
+		const noticesCard = document.createElement('div');
+		noticesCard.className = 'sidex-settings-card sidex-new-models';
+		const noticesLabel = document.createElement('div');
+		noticesLabel.className = 'sidex-settings-row-label';
+		noticesLabel.textContent = 'New models';
+		noticesCard.append(noticesLabel, updates);
+		const refreshUpdates = attachSettingsList(noticesLabel, updates, 'Search new models');
 		this._updates = observeModelUpdates(notices => {
 			updates.replaceChildren();
 			for (const notice of notices) {
@@ -175,21 +187,21 @@ export class ModelsSection implements SettingsSection {
 					updates.appendChild(row);
 				}
 			}
+			noticesCard.hidden = !updates.childElementCount;
+			refreshUpdates();
 		});
-		section.appendChild(updates);
+		section.appendChild(noticesCard);
 
 		const card = document.createElement('div');
 		card.className = 'sidex-settings-card';
 		card.style.cssText = 'display: flex; flex-direction: column;';
-
-		const search = this._buildSearchInput();
-		card.appendChild(search);
 
 		const enabledList = document.createElement('div');
 		enabledList.className = 'sidex-models-enabled-list';
 		this._enabledListContainer = enabledList;
 		this._renderEnabledModels(enabledList);
 		card.appendChild(enabledList);
+		this._refreshModels = attachSettingsList(label, enabledList, 'Search your models');
 
 		this._customRowContainer = this._buildAddCustomRow();
 		card.appendChild(this._customRowContainer);
@@ -211,20 +223,6 @@ export class ModelsSection implements SettingsSection {
 		return dropdown;
 	}
 
-	private _buildSearchInput(): HTMLElement {
-		const wrap = document.createElement('div');
-		wrap.className = 'sidex-settings-model-search';
-		const icon = document.createElement('span');
-		icon.className = 'codicon codicon-search';
-		wrap.appendChild(icon);
-		const input = document.createElement('input');
-		input.type = 'text';
-		input.placeholder = 'Search your models';
-		input.addEventListener('input', () => this._onSearch(input.value));
-		wrap.appendChild(input);
-		return wrap;
-	}
-
 	private _renderEnabledModels(container: HTMLElement): void {
 		if (this._disableAllButton) {
 			this._disableAllButton.disabled = !this._invoke || this._enabledIds.size === 0;
@@ -240,13 +238,12 @@ export class ModelsSection implements SettingsSection {
 		container.replaceChildren(enabled, disabled);
 		if (this._customModels.length === 0) {
 			const empty = document.createElement('div');
-			empty.className = 'sidex-settings-row-description';
+			empty.className = 'sidex-settings-row-description sidex-settings-empty-state';
 			empty.style.padding = '8px 14px';
 			empty.textContent = 'No models added yet. Add a model ID below to enable it.';
 			container.appendChild(empty);
 		}
-		const query = this._container?.querySelector<HTMLInputElement>('.sidex-settings-model-search input')?.value;
-		if (query) { this._onSearch(query); }
+		this._refreshModels?.();
 	}
 
 	private _buildModelRow(id: string, isOn: boolean): HTMLElement {
@@ -254,7 +251,7 @@ export class ModelsSection implements SettingsSection {
 		row.className = 'sidex-settings-model-item';
 		const displayName = this._modelNames.get(id);
 		row.dataset.modelId = id;
-		row.dataset.modelName = `${displayName ?? ''} ${id}`.toLowerCase();
+		row.dataset.searchText = `${displayName ?? ''} ${id}`;
 
 		const nameEl = document.createElement('div');
 		nameEl.className = 'sidex-settings-model-name';
@@ -411,16 +408,6 @@ export class ModelsSection implements SettingsSection {
 		}
 	}
 
-	private _onSearch(query: string): void {
-		if (!this._container) { return; }
-		const q = query.toLowerCase();
-		this._container.querySelectorAll('.sidex-settings-model-item').forEach(el => {
-			const name = (el as HTMLElement).dataset.modelName || '';
-			const id = (el as HTMLElement).dataset.modelId || '';
-			(el as HTMLElement).style.display = (!q || name.includes(q) || id.includes(q)) ? '' : 'none';
-		});
-	}
-
 	private _renderApiKeysSection(container: HTMLElement): void {
 		container.innerHTML = '';
 		const section = document.createElement('div');
@@ -443,46 +430,41 @@ export class ModelsSection implements SettingsSection {
 			(this._providerStatus.get(provider.id)?.configured ? configured : rest).push(provider);
 		}
 
-		// Past a handful of providers the full catalog is too long to scan on
-		// open, so whatever is already working stays pinned in view and
-		// everything else collapses behind a disclosure. On a fresh install
-		// nothing is configured yet, so there's no "long tail" to hide —
-		// showing the whole list is what's actually useful there.
-		if (configured.length > 0) {
-			const header = document.createElement('div');
-			header.className = 'sidex-settings-model-group-header';
-			header.textContent = 'Configured';
+		const header = document.createElement('div');
+		header.className = 'sidex-settings-model-group-header';
+		header.textContent = 'Configured';
+		if (configured.length) {
 			card.appendChild(header);
 			for (const provider of configured) { card.appendChild(this._buildProviderCard(provider)); }
 		}
 
-		if (rest.length > 0) {
-			if (configured.length === 0) {
-				for (const provider of rest) { card.appendChild(this._buildProviderCard(provider)); }
-			} else {
-				const expanded = this._apiKeysExpanded;
-				const disclosureHeader = document.createElement('div');
-				disclosureHeader.className = 'sidex-settings-expandable-header' + (expanded ? ' expanded' : '');
-				const chevron = document.createElement('span');
-				chevron.className = 'codicon codicon-chevron-right';
-				disclosureHeader.appendChild(chevron);
-				const disclosureLabel = document.createElement('span');
-				disclosureLabel.textContent = `${rest.length} more provider${rest.length === 1 ? '' : 's'}`;
-				disclosureHeader.appendChild(disclosureLabel);
-				disclosureHeader.addEventListener('click', () => {
-					this._apiKeysExpanded = !this._apiKeysExpanded;
-					this._renderApiKeysSection(container);
-				});
-				card.appendChild(disclosureHeader);
-
-				const disclosureContent = document.createElement('div');
-				disclosureContent.className = 'sidex-settings-expandable-content' + (expanded ? ' visible' : '');
-				for (const provider of rest) { disclosureContent.appendChild(this._buildProviderCard(provider)); }
-				card.appendChild(disclosureContent);
-			}
-		}
-
+		// Searching includes the collapsed catalog without rebuilding credential fields.
+		const more = document.createElement('button');
+		more.type = 'button';
+		more.className = 'sidex-settings-expandable-header';
+		const chevron = document.createElement('span');
+		chevron.className = 'codicon codicon-chevron-right';
+		more.append(chevron, `${rest.length} more provider${rest.length === 1 ? '' : 's'}`);
+		const others = document.createElement('div');
+		others.className = 'sidex-settings-expandable-content';
+		for (const provider of rest) { others.appendChild(this._buildProviderCard(provider)); }
+		if (configured.length && rest.length) { card.appendChild(more); }
+		card.appendChild(others);
+		const showProviders = (searching: boolean) => {
+			const expanded = searching || !configured.length || this._apiKeysExpanded;
+			header.hidden = more.hidden = searching;
+			more.setAttribute('aria-expanded', String(expanded));
+			more.classList.toggle('expanded', expanded);
+			others.classList.toggle('visible', expanded);
+		};
+		more.onclick = () => {
+			this._apiKeysExpanded = !this._apiKeysExpanded;
+			showProviders(false);
+		};
 		section.appendChild(card);
+		attachSettingsList(title, card, 'Search providers', {
+			state: this._providerList, selector: '.sidex-settings-row', onFilter: showProviders
+		});
 		container.appendChild(section);
 	}
 
@@ -506,7 +488,8 @@ export class ModelsSection implements SettingsSection {
 
 	private _buildProviderCard(config: ProviderCatalogEntry): HTMLElement {
 		const row = document.createElement('div');
-		row.className = 'sidex-settings-row';
+		row.className = 'sidex-settings-row sidex-provider-row';
+		row.dataset.searchText = `${config.label} ${config.id} ${config.envVars.join(' ')}`;
 
 		// The row itself is a flex container, so the label and its description
 		// have to share one column or they end up side by side.
@@ -826,6 +809,9 @@ export class ModelsSection implements SettingsSection {
 		}
 
 		section.appendChild(card);
+		if (local.length || accounts.length || fromEnv.length) {
+			attachSettingsList(title, card, 'Search servers and accounts', { state: this._discoveryList });
+		}
 		container.appendChild(section);
 	}
 

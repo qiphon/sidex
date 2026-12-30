@@ -1,4 +1,5 @@
 import './backupSection.css';
+import { attachSettingsList } from '../settingsList.js';
 import type { SettingsSection } from '../sidexSettingsPanel.js';
 import { BackupPlatformClient, backupControls } from '../backupPlatformClient.js';
 
@@ -143,7 +144,7 @@ export class BackupSection implements SettingsSection {
 		directory.disabled = saveDirectory.disabled = true;
 		button(credentialActions, '清除本机应用凭据', async () => {
 			if (window.confirm('清除本机 AppKey、SecretKey 和登录令牌，并停止自动备份？')) {
-				await api.forgetApp(); appKey.value = ''; secretKey.value = ''; directory.value = ''; list.replaceChildren(); cursor = undefined;
+				await api.forgetApp(); appKey.value = ''; secretKey.value = ''; directory.value = ''; clearHistory();
 			}
 		});
 		const login = async (mode: 'device' | 'directory' | 'standard') => {
@@ -246,7 +247,7 @@ export class BackupSection implements SettingsSection {
 			filePassword.value = '';
 			const result = await api.importLogin(password);
 			if (this.disposed || result.cancelled) { return; }
-			appKey.value = ''; secretKey.value = ''; directory.value = ''; list.replaceChildren(); cursor = undefined;
+			appKey.value = ''; secretKey.value = ''; directory.value = ''; clearHistory();
 			await refresh();
 			if (result.linked !== true) { await login('device'); }
 		});
@@ -297,6 +298,7 @@ export class BackupSection implements SettingsSection {
 		folderHeader.appendChild(folderTitle);
 		folders.appendChild(folderHint);
 		const folderList = row(folders, 'backup-list');
+		const updateFolders = attachSettingsList(folderTitle, folderList, '搜索文件夹');
 		const refreshOptions = async (foldersOnly = false) => {
 			const options = await api.options();
 			if (this.disposed) { return; }
@@ -312,6 +314,7 @@ export class BackupSection implements SettingsSection {
 				const item = row(folderList, 'backup-item');
 				const name = document.createElement('span');
 				name.textContent = path;
+				item.dataset.searchText = path;
 				item.appendChild(name);
 				button(item, '移除', async () => {
 					await api.removeFolder(index);
@@ -319,6 +322,7 @@ export class BackupSection implements SettingsSection {
 					scopeResult.textContent = '已从备份范围移除文件夹，原文件保留。';
 				});
 			}
+			updateFolders();
 		};
 		button(scopeActions, '保存范围和频率', async () => {
 			const minutes = interval.valueAsNumber;
@@ -352,10 +356,23 @@ export class BackupSection implements SettingsSection {
 			scopeResult.textContent = coverage.categories.filter(c => Object.hasOwn(labels, String(c.id))).map(c => `${labels[String(c.id)]} ${c.count} 项（${Math.ceil(Number(c.bytes) / 1024)} KiB）`).join(' · ') || '未发现可备份配置。';
 		}, 'configure');
 		button(sessionActions, '刷新状态', refresh);
-		button(sessionActions, '退出登录', async () => { if (window.confirm('解除连接并停止自动备份？云端已有备份不会被删除。')) { await api.disconnect(); list.replaceChildren(); cursor = undefined; } }, 'linked');
+		button(sessionActions, '退出登录', async () => { if (window.confirm('解除连接并停止自动备份？云端已有备份不会被删除。')) { await api.disconnect(); clearHistory(); } }, 'linked');
 		cloud.appendChild(feedback);
-		const list = row(cloud, 'backup-list');
+		const history = document.createElement('div');
+		const historyTitle = document.createElement('strong');
+		historyTitle.textContent = '历史备份';
+		history.appendChild(historyTitle);
+		history.hidden = true;
+		cloud.appendChild(history);
+		const list = row(history, 'backup-list');
+		const updateHistory = attachSettingsList(historyTitle, list, '搜索已加载的备份');
 		let cursor: string | undefined;
+		const clearHistory = () => {
+			cursor = undefined;
+			history.hidden = true;
+			list.replaceChildren();
+			updateHistory();
+		};
 		const loadPage = async (next: boolean) => {
 			if (next && !cursor) { return; }
 			const result = await api.list(next ? cursor : undefined);
@@ -381,8 +398,11 @@ export class BackupSection implements SettingsSection {
 					} catch (e) { feedback.textContent = typeof e === 'string' ? e : '恢复失败'; }
 					finally { pending = false; }
 				};
+				entry.dataset.searchText = `${item.snapshotId} ${summary.textContent}`;
 				entry.append(summary, restore);
 			}
+			updateHistory();
+			history.hidden = false;
 		};
 		button(cloudActions, '查看历史备份', () => loadPage(false), 'history');
 		button(cloudActions, '下一页备份', () => loadPage(true), 'history');

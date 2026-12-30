@@ -4,6 +4,7 @@
  *  Includes allowed/denied command patterns, auto web requests, and allowed origins lists.
  *--------------------------------------------------------------------------------------------*/
 
+import { attachSettingsList } from '../settingsList.js';
 import type { SettingsSection } from '../sidexSettingsPanel.js';
 import { createCustomDropdown } from '../sidexSettingsStyles.js';
 
@@ -40,6 +41,7 @@ export class ConfigurationSection implements SettingsSection {
 	private _allowList: string[] = [];
 	private _denyList: string[] = [];
 
+	private readonly _listStates = { allowList: {}, denyList: {}, allowedOrigins: {} };
 	private _originsContainer!: HTMLElement;
 	private _allowListContainer!: HTMLElement;
 	private _denyListContainer!: HTMLElement;
@@ -213,7 +215,7 @@ export class ConfigurationSection implements SettingsSection {
 		
 		if (list.length === 0) {
 			const empty = document.createElement('div');
-			empty.style.cssText = 'display:flex; align-items:center; justify-content:center; height:120px; font-size:12px; color:var(--vscode-descriptionForeground);';
+			empty.className = 'sidex-settings-empty-state';
 			empty.textContent = 'No items';
 			listScroll.appendChild(empty);
 		} else {
@@ -256,6 +258,7 @@ export class ConfigurationSection implements SettingsSection {
 			});
 		}
 		container.appendChild(listBox);
+		attachSettingsList(lbl, listScroll, 'Search ' + label.toLowerCase(), { state: this._listStates[key] });
 	}
 
 	// Allowed Origins Section Renderer
@@ -306,7 +309,7 @@ export class ConfigurationSection implements SettingsSection {
 
 		if (this._origins.length === 0) {
 			const empty = document.createElement('div');
-			empty.style.cssText = 'display:flex; align-items:center; justify-content:center; height:120px; font-size:12px; color:var(--vscode-descriptionForeground);';
+			empty.className = 'sidex-settings-empty-state';
 			empty.textContent = 'No items';
 			listScroll.appendChild(empty);
 		} else {
@@ -349,6 +352,7 @@ export class ConfigurationSection implements SettingsSection {
 			});
 		}
 		container.appendChild(listBox);
+		attachSettingsList(lbl, listScroll, 'Search allowed origins', { state: this._listStates.allowedOrigins });
 
 		// Import / Export / Reset controls
 		const footer = document.createElement('div');

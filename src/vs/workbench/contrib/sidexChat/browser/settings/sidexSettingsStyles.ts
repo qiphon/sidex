@@ -608,37 +608,128 @@ const SETTINGS_CSS = `
 	color: var(--vscode-errorForeground, #f85149);
 }
 
-.sidex-settings-model-search {
+/* Settings collections keep the heading, search and primary actions outside the scroll area. */
+.sidex-list-toggle,
+.sidex-list-clear,
+button.sidex-settings-expandable-header {
+	appearance: none;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	border: 0;
+	padding: 0;
+	cursor: pointer;
+}
+.sidex-list-toggle {
+	display: inline-flex;
+	align-items: center;
+	text-align: left;
+	min-height: 28px;
+	max-width: 100%;
+	gap: 7px;
+}
+.sidex-list-toggle .codicon {
+	font-size: 14px;
+	color: var(--vscode-descriptionForeground, #aaa);
+}
+.sidex-list-toggle[aria-expanded="true"] .codicon {
+	transform: rotate(90deg);
+}
+.sidex-list-count {
+	border-radius: 10px;
+	padding: 1px 7px;
+	font-size: 11px;
+	line-height: 16px;
+	font-variant-numeric: tabular-nums;
+	font-weight: 500;
+	white-space: nowrap;
+	color: var(--vscode-badge-foreground, #fff);
+	background: var(--vscode-badge-background, #555);
+}
+.sidex-list-body { min-width: 0; }
+.sidex-list-body[hidden],
+.sidex-list-body [hidden],
+.sidex-list-viewport .sidex-list-filtered {
+	display: none !important;
+}
+.sidex-list-search {
 	display: flex;
 	align-items: center;
+	gap: 7px;
+	margin: 8px 20px;
+	padding: 0 8px;
+	min-height: 32px;
 	box-sizing: border-box;
 	border-radius: 6px;
-	border: 1px solid var(--vscode-widget-border, rgba(255,255,255,0.09));
-	background: var(--vscode-menu-background, var(--vscode-dropdown-background));
-	margin: 12px 20px 8px;
-	padding: 0 8px;
-	gap: 6px;
-	transition: border-color 0.15s ease;
+	border: 1px solid var(--vscode-input-border, var(--vscode-widget-border, #555));
+	background: var(--vscode-input-background, var(--vscode-dropdown-background));
+	color: var(--vscode-input-foreground, var(--vscode-foreground));
 }
-.sidex-settings-model-search .codicon {
-	font-size: 14px;
-	opacity: 0.5;
+.sidex-list-search:focus-within {
+	border-color: var(--vscode-focusBorder, #007acc);
 }
-.sidex-settings-model-search input {
-	display: inline-block;
-	box-sizing: border-box;
-	width: 100%;
-	border: none;
-	font-family: inherit;
-	font-size: 13px;
-	color: var(--vscode-foreground, #ccc);
+.sidex-list-search .codicon { font-size: 14px; }
+.sidex-list-search input {
+	flex: 1;
+	min-width: 0;
+	appearance: none;
+	border: 0;
 	background: transparent;
+	color: inherit;
+	font: inherit;
+	font-size: 13px;
 	padding: 5px 0;
-	outline: none;
 }
-.sidex-settings-model-search input::placeholder {
-	color: var(--vscode-input-placeholderForeground, #7a7a7a);
+.sidex-list-search input::-webkit-search-cancel-button { display: none; }
+.sidex-list-search input::placeholder {
+	color: var(--vscode-input-placeholderForeground, #888);
 }
+.sidex-list-clear {
+	width: 24px;
+	height: 24px;
+	border-radius: 4px;
+}
+.sidex-list-clear:hover,
+.sidex-list-toggle:hover .codicon {
+	background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,0.2));
+}
+.sidex-list-viewport {
+	max-height: min(360px, 42vh);
+	overflow-y: auto;
+	box-sizing: border-box;
+	scrollbar-width: thin;
+	scrollbar-color: var(--vscode-scrollbarSlider-background, #777) transparent;
+	container-type: inline-size;
+}
+.sidex-list-viewport::-webkit-scrollbar { width: 7px; }
+.sidex-list-viewport::-webkit-scrollbar-thumb {
+	background: var(--vscode-scrollbarSlider-background, #777);
+	border-radius: 5px;
+}
+.sidex-list-viewport .sidex-settings-row {
+	gap: 12px;
+}
+.sidex-list-viewport .sidex-settings-row > :first-child,
+.sidex-list-viewport .sidex-settings-model-name {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+.sidex-list-viewport .sidex-settings-row:hover,
+.sidex-list-viewport .sidex-settings-model-item:hover {
+	background: var(--vscode-list-hoverBackground, rgba(128,128,128,0.1));
+}
+@container (max-width: 540px) {
+	.sidex-provider-row {
+		flex-direction: column;
+		align-items: stretch;
+	}
+	.sidex-provider-row .sidex-input-wrapper { max-width: none; }
+}
+.sidex-backup .sidex-list-search { margin: 4px 0 10px; }
+.sidex-backup .sidex-list-toggle { min-height: 32px; }
+.sidex-backup .sidex-list-clear { width: 32px; height: 32px; }
+.sidex-backup .backup-item .sidex-list-toggle span { flex: none; }
+.sidex-list-viewport.backup-list .backup-item { flex-shrink: 0; }
 
 .sidex-settings-model-group-header {
 	font-size: 11px;
@@ -649,9 +740,9 @@ const SETTINGS_CSS = `
 	letter-spacing: 0.5px;
 }
 
-.sidex-new-models:not(:empty) {
-	max-height: 230px;
-	overflow-y: auto;
+.sidex-new-models > .sidex-settings-row-label { padding: 8px 20px 0; }
+.sidex-new-models .sidex-list-viewport { max-height: min(230px, 42vh); }
+.sidex-new-models {
 	margin-bottom: 12px;
 	border: 1px solid var(--vscode-focusBorder, #007acc);
 }
@@ -765,15 +856,7 @@ const SETTINGS_CSS = `
 	margin-top: 8px;
 }
 .sidex-settings-list-scroll {
-	max-height: 50vh;
-	min-height: 120px;
-	overflow-y: auto;
 	padding: 6px;
-	box-sizing: border-box;
-	scrollbar-width: none; /* Hide scrollbars */
-}
-.sidex-settings-list-scroll::-webkit-scrollbar {
-	display: none; /* Hide scrollbars */
 }
 .sidex-settings-list-item {
 	position: relative;
@@ -947,7 +1030,7 @@ const SETTINGS_CSS = `
 .monaco-workbench .modal-editor-part .sidex-settings-toggle:focus,
 .monaco-workbench .modal-editor-part .sidex-custom-select-trigger:focus,
 .monaco-workbench .modal-editor-part .sidex-search-wrapper:focus-within,
-.monaco-workbench .modal-editor-part .sidex-settings-model-search:focus-within {
+.monaco-workbench .modal-editor-part .sidex-list-search:focus-within {
 	outline: none !important;
 	outline-width: 0 !important;
 	box-shadow: none !important;

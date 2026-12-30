@@ -5,6 +5,7 @@
 
 import { isAbsolute, join } from '../../../../../../base/common/path.js';
 import type { ICommandService } from '../../../../../../platform/commands/common/commands.js';
+import { attachSettingsList, type SettingsListState } from '../settingsList.js';
 import type { SettingsSection } from '../sidexSettingsPanel.js';
 
 type TauriInvoke = ((cmd: string, args?: Record<string, unknown>) => Promise<unknown>) | null;
@@ -46,6 +47,7 @@ export class RulesSection implements SettingsSection {
 	private readonly _roots: Partial<Record<Scope, string>> = {};
 	private readonly _commands = (globalThis as { __sidex_commandService?: ICommandService }).__sidex_commandService;
 	private _hooks: HookItem[] = [];
+	private readonly _lists: Record<LocationKind, SettingsListState> = { rules: {}, skills: {}, hooks: {} };
 	private _locations?: UserLocations;
 	private readonly _drafts: Partial<Record<LocationKind, string>> = {};
 	private _home?: string;
@@ -343,14 +345,17 @@ export class RulesSection implements SettingsSection {
 		headerRow.querySelector('.sidex-settings-row-action')!.appendChild(newBtn);
 
 		// List items
+		const list = document.createElement('div');
+		card.appendChild(list);
 		if (opts.items.length === 0) {
 			const empty = document.createElement('div');
 			empty.className = 'sidex-settings-empty-state';
 			empty.textContent = opts.emptyText;
-			card.appendChild(empty);
+			list.appendChild(empty);
 		} else {
 			for (const item of opts.items) {
-				const row = this._createRow(card, item.name, item.scope === 'project' ? 'Project' : 'User');
+				const row = this._createRow(list, item.name, item.scope === 'project' ? 'Project' : 'User');
+				row.dataset.searchText = `${item.name} ${item.scope} ${item.path}`;
 				const action = row.querySelector('.sidex-settings-row-action')!;
 				const editBtn = document.createElement('button');
 				editBtn.className = 'sidex-settings-btn';
@@ -360,6 +365,9 @@ export class RulesSection implements SettingsSection {
 			}
 		}
 
+		attachSettingsList(headerRow.querySelector<HTMLElement>('.sidex-settings-row-label')!, list, 'Search ' + opts.title.toLowerCase(), {
+			state: this._lists[opts.kind]
+		});
 		container.appendChild(card);
 	}
 
@@ -379,14 +387,16 @@ export class RulesSection implements SettingsSection {
 			header.querySelector('.sidex-settings-row-action')!.appendChild(edit);
 		}
 
+		const list = document.createElement('div');
+		card.appendChild(list);
 		if (this._hooks.length === 0) {
 			const empty = document.createElement('div');
 			empty.className = 'sidex-settings-empty-state';
 			empty.textContent = 'No hooks configured. Choose a trusted hooks JSON file under User.';
-			card.appendChild(empty);
+			list.appendChild(empty);
 		} else {
 			for (const hook of this._hooks) {
-				const row = this._createRow(card, hook.name, hook.event ?? hook.events?.join(', '));
+				const row = this._createRow(list, hook.name, hook.event ?? hook.events?.join(', '));
 				const action = row.querySelector('.sidex-settings-row-action')!;
 				const statusEl = document.createElement('span');
 				statusEl.style.cssText = 'font-size:11px;color:var(--vscode-descriptionForeground);font-weight:500;';
@@ -395,6 +405,9 @@ export class RulesSection implements SettingsSection {
 			}
 		}
 
+		attachSettingsList(header.querySelector<HTMLElement>('.sidex-settings-row-label')!, list, 'Search hooks', {
+			state: this._lists.hooks
+		});
 		container.appendChild(card);
 	}
 

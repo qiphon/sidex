@@ -221,8 +221,13 @@ export class SidexSettingsPanel extends Disposable {
 			}
 		});
 
-		// Force wheel events to scroll the content (bypasses any parent interception)
+		// Let nested lists scroll natively until the wheel reaches their boundary.
 		contentWrapper.addEventListener('wheel', (e) => {
+			const list = e.target instanceof Element ? e.target.closest<HTMLElement>('.sidex-list-viewport, .sidex-custom-dropdown-menu') : null;
+			if (list && (e.deltaY < 0 ? list.scrollTop > 0 : list.scrollTop + list.clientHeight < list.scrollHeight - 1)) {
+				e.stopPropagation();
+				return;
+			}
 			this._content.scrollTop += e.deltaY;
 			this._content.scrollLeft += e.deltaX;
 			e.preventDefault();
@@ -529,9 +534,14 @@ export class SidexSettingsPanel extends Disposable {
 		}) as EventListener);
 
 		const onKeyDown = (e: KeyboardEvent) => {
-			if (this._isOpen && e.key === 'Escape') {
+			if (this._isOpen && e.key === 'Escape' && !e.isComposing) {
 				e.preventDefault();
 				e.stopPropagation();
+				if (e.target instanceof HTMLInputElement && e.target.matches('.sidex-list-search input') && e.target.value) {
+					e.target.value = '';
+					e.target.dispatchEvent(new Event('input'));
+					return;
+				}
 				this.close();
 			}
 		};

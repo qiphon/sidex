@@ -1,3 +1,4 @@
+import { attachSettingsList } from '../settingsList.js';
 import type { SettingsSection } from '../sidexSettingsPanel.js';
 import { getSelfCheck } from '../../selfCheckContribution.js';
 import { showConfirmDialog } from '../../components/confirmDialog.js';
@@ -27,6 +28,7 @@ function renderRecentErrors(container: HTMLElement): void {
 	refresh.style.width = 'auto';
 	refresh.textContent = '刷新';
 	const output = document.createElement('pre');
+	output.className = 'sidex-list-viewport';
 	output.style.cssText = 'max-height:280px;overflow:auto;white-space:pre-wrap;user-select:text;font:inherit;line-height:1.6';
 	const show = () => {
 		const entries = runtimeErrors.search(search.value);
@@ -104,6 +106,7 @@ export class SelfCheckSection implements SettingsSection {
 		container.appendChild(actions);
 		const result = document.createElement('div');
 		container.appendChild(result);
+		const checksState = {};
 		const refresh = () => {
 			if (this.disposed) { return; }
 			run.disabled = check.running;
@@ -116,7 +119,10 @@ export class SelfCheckSection implements SettingsSection {
 			const list = document.createElement('ul');
 			const names = { ok: '通过', warning: '警告', error: '失败', unknown: '未知' };
 			for (const item of report.checks) { const li = document.createElement('li'); li.textContent = `${names[item.status]}：${item.message}`; list.appendChild(li); }
-			result.append(list);
+			const checksTitle = document.createElement('strong');
+			checksTitle.textContent = '检查结果';
+			result.append(checksTitle, list);
+			attachSettingsList(checksTitle, list, '搜索检查结果', { state: checksState });
 			const summary = document.createElement('p'); summary.style.whiteSpace = 'pre-wrap';
 			summary.textContent = report.ai.state === 'ready' ? `AI 建议：${report.ai.summary}` : report.ai.state === 'disabled' ? 'AI 分析未运行。' : report.ai.state === 'stale' ? '配置已调整，重新检查可生成最新 AI 建议。' : 'AI 分析不可用，请检查 OpenAI API 配置或网络。';
 			result.append(summary);
