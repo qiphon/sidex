@@ -20,7 +20,21 @@ function pick(value: unknown, keys: readonly string[]): Fields {
 }
 export class BackupPlatformClient {
 	constructor(private readonly invoke: BackupInvoke) {}
-	async status() { return pick(await this.invoke('backup_status'), ['linked', 'enabled', 'state', 'lastSuccessMs', 'accountLabel', 'appName', 'errorCode', 'cloudAvailable', 'schemaVersion', 'keyConfigured', 'authConfigured']); }
+	private provider?: string;
+	private selected(cmd: string, args?: Fields) {
+		return this.invoke(cmd, this.provider ? { ...args, provider: this.provider } : args);
+	}
+	async status() {
+		const result = pick(await this.invoke('backup_status'), ['provider', 'linked', 'enabled', 'state', 'lastSuccessMs', 'accountLabel', 'appName', 'errorCode', 'cloudAvailable', 'schemaVersion', 'keyConfigured', 'authConfigured']);
+		this.provider = typeof result.provider === 'string' ? result.provider : undefined;
+		return result;
+	}
+	async selectProvider(provider: string) {
+		await this.invoke('backup_select_provider', { provider });
+	}
+	async connectWebdav(provider: string, endpoint: string, username: string, password: string) {
+		await this.invoke('backup_connect_webdav', { provider, endpoint, username, password });
+	}
 	async importLogin(password: string) {
 		return pick(await this.invoke('backup_import_login', { password }), ['linked', 'cancelled']);
 	}
@@ -56,15 +70,15 @@ export class BackupPlatformClient {
 	async openAuth(attemptId: string) { await this.invoke('backup_open_auth', { attemptId }); }
 	async cancelAuth(attemptId: string) { await this.invoke('backup_cancel_auth', { attemptId }); }
 	async pollAuth(attemptId: string) { return pick(await this.invoke('backup_poll_auth', { attemptId }), ['linked', 'accountLabel', 'state', 'retryAfterMs', 'verifying']); }
-	async setEnabled(enabled: boolean) { await this.invoke('backup_set_enabled', { enabled }); }
-	async configureKey(passphrase: string) { await this.invoke('backup_configure_key', { passphrase }); }
+	async setEnabled(enabled: boolean) { await this.selected('backup_set_enabled', { enabled }); }
+	async configureKey(passphrase: string) { await this.selected('backup_configure_key', { passphrase }); }
 	async setProfileName(name: string) { await this.invoke('backup_set_profile_name', { name }); }
-	async runNow() { return pick(await this.invoke('backup_run_now'), ['jobId', 'state', 'excluded']); }
+	async runNow() { return pick(await this.selected('backup_run_now'), ['jobId', 'state', 'excluded']); }
 	async list(cursor?: string) {
-		const result = await this.invoke('backup_list', { cursor }) as { items?: unknown[]; cursor?: string };
+		const result = await this.selected('backup_list', { cursor }) as { items?: unknown[]; cursor?: string };
 		return { items: (result.items ?? []).map(v => pick(v, ['snapshotId', 'size', 'createdAtMs'])), cursor: typeof result.cursor === 'string' ? result.cursor : undefined };
 	}
-	async previewRestore(snapshotId: string, categories?: string[]) { return pick(await this.invoke('backup_preview_restore', categories ? { snapshotId, categories } : { snapshotId }), ['restoreId', 'summary', 'reviewRequired']); }
-	async confirmRestore(restoreId: string) { await this.invoke('backup_confirm_restore', { restoreId }); }
-	async disconnect() { await this.invoke('backup_disconnect'); }
+	async previewRestore(snapshotId: string, categories?: string[]) { return pick(await this.selected('backup_preview_restore', categories ? { snapshotId, categories } : { snapshotId }), ['restoreId', 'summary', 'reviewRequired']); }
+	async confirmRestore(restoreId: string) { await this.selected('backup_confirm_restore', { restoreId }); }
+	async disconnect() { await this.selected('backup_disconnect'); }
 }

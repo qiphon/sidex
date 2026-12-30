@@ -23,3 +23,13 @@ test('manage gear menu opens the backup settings section', () => {
   assert.match(panel,/id: 'backup'/);
   assert.match(panel,/new BackupSection/);
 });
+
+test('general cloud backup entry and native WebDAV commands are wired', () => {
+  const read = path => readFileSync(new URL('../../' + path, import.meta.url),'utf8');
+  assert.match(read('src/vs/workbench/contrib/sidexChat/browser/sidexChat.contribution.ts'), /'sidex.backup.open', '云盘备份'/);
+  assert.match(read('src/vs/workbench/contrib/sidexChat/browser/settings/sidexSettingsPanel.ts'), /id: 'backup', label: '云盘备份'/);
+  for (const name of ['backup_select_provider','backup_connect_webdav']) {
+    assert.ok(read('src-tauri/src/lib.rs').includes('commands::backup::' + name));
+    assert.ok(read('src-tauri/src/commands/backup.rs').includes('pub async fn ' + name));
+  }
+});

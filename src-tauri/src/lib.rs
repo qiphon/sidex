@@ -894,6 +894,8 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             // Layered settings
             commands::settings_get,
             commands::backup::backup_status,
+            commands::backup::backup_select_provider,
+            commands::backup::backup_connect_webdav,
             commands::backup::backup_import_login,
             commands::backup::backup_options,
             commands::backup::backup_set_options,

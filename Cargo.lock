@@ -4875,6 +4875,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b66c2058c55a409d601666cffe35f04333cf1013010882cec174a7467cd4e21c"
 dependencies = [
  "memchr",
+ "serde",
 ]
 
 [[package]]
@@ -6478,6 +6479,7 @@ dependencies = [
  "md5",
  "notify 7.0.0",
  "pbkdf2",
+ "quick-xml",
  "rand 0.8.5",
  "reqwest 0.12.28",
  "serde",

@@ -28,7 +28,7 @@ SideX 是一款跨平台桌面代码编辑器。它在 Tauri 2 的系统 WebView
 | 项目开发 | 资源管理器、文件监控、文本搜索和集成终端。终端通过原生 PTY 运行 shell。源代码管理面板提供差异、暂存、提交和分支操作。 |
 | 扩展 | 可以搜索和安装扩展。SideX 默认查询自己的扩展市场，主服务不可用时可回退到 Open VSX。自定义市场的查询不会发送到默认备用服务。第三方扩展的可用能力取决于宿主已实现的 API。[市场路由](src/vs/platform/extensionManagement/common/marketplaceQuery.ts) · [API 覆盖情况](EXTENSION_API_COVERAGE.md) · [故障排查](docs/MARKETPLACE_TROUBLESHOOTING.md) |
 | AI 对话与代码评论 | 在 **SideX Settings → Models** 中配置并启用模型，在 **General** 中选择默认模型。可以在多处代码上添加评论，再一次发送给 AI。[代码评论用法](docs/AI_CODE_COMMENTS.md) |
-| 配置备份 | 从左下角齿轮进入 **百度云备份**。选择可信的 AutoBackup 或 JSON 登录文件，也可手动填写应用凭据。没有有效令牌时按提示完成设备码授权。设置独立的备份密码后，可选择 SideX 配置、扩展和自选文件夹，并调整自动检查间隔。 |
+| 云盘备份 | 从左下角齿轮进入 **云盘备份**，选择百度网盘、123 云盘、坚果云、群晖 NAS 或自定义 WebDAV。百度保留原有的配置文件登录和设备码授权。其他服务使用 WebDAV 账号和应用密码。可备份配置、扩展和指定文件夹，支持自定义自动备份间隔。 |
 
 ## 技术架构
 
@@ -108,7 +108,7 @@ SideX 沿用 VS Code 的服务接口和依赖注入机制。[通用工作台入�
 | AI 会话和用量 | [桌面会话记录](src-tauri/src/commands/chat_sessions.rs)保存在 `sidex_state.db`，Go 服务把[模型用量](sidexai/sidex-server/internal/usage/service.go)记入本机 `usage.db`。选择远端模型时，请求可包含消息、相关代码和工具结果。 |
 | AI 上下文检索 | [本地检索工具](crates/sidex-agent/src/tools/context.rs)默认用 BM25 对代码片段排序。仅当设置了 `SIDEX_CLOUD_API` 且工具收到令牌时，才会向指定服务的 `/v1/index/search` 发送工作目录、查询和结果数量上限，合并远端匹配项。 |
 | 遥测与联网 | [工作台遥测](src/vs/workbench/services/telemetry/browser/telemetryService.ts)和 SideX 提供的扩展遥测接口均已禁用。扩展市场、更新、公开模型价格查询和第三方扩展仍可能联网。第三方扩展自行发起的请求不受上述接口控制。 |
-| 百度网盘备份 | 自动备份默认关闭。开启后，[备份调度与传输](crates/sidex-settings/src/backup/runtime.rs)按设定间隔检查摘要，所选文件发生变化时在本机[分卷、压缩并加密](crates/sidex-settings/src/backup/full.rs)，先上传数据卷，再上传清单。自选文件夹包含隐藏文件，可能带有 `.env` 和私钥，选择前请检查范围。[备份与恢复说明](docs/BAIDU_NETDISK_BACKUP_DESIGN.md) |
+| 云盘备份 | 自动备份默认关闭。开启后，[备份调度与传输](crates/sidex-settings/src/backup/runtime.rs)按设定间隔检查摘要，所选文件发生变化时在本机[分卷、压缩并加密](crates/sidex-settings/src/backup/full.rs)，先上传数据卷，再上传清单。自选文件夹包含隐藏文件，可能带有 `.env` 和私钥，选择前请检查范围。[备份与恢复说明](docs/BAIDU_NETDISK_BACKUP_DESIGN.md) |
 
 ## 从源码运行
 

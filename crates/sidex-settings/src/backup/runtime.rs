@@ -13,6 +13,7 @@ use super::{
 use super::{
     full::{self, Options, Snapshot, Sources},
     login::{self, AppCredentials},
+    webdav::{Profile, Provider, WebDav},
 };
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -116,7 +117,28 @@ impl AuthAttempt {
     }
 }
 
+enum UploadTarget<'a> {
+    Baidu {
+        client: BaiduClient<'a, ReqwestTransport>,
+        app: String,
+    },
+    Dav(WebDav),
+}
+
+impl UploadTarget<'_> {
+    fn put(&mut self, folder: &str, name: &str, bytes: &[u8]) -> Result<u64, String> {
+        match self {
+            Self::Baidu { client, app } => {
+                let plan = plan_upload(app, folder, name, bytes)?;
+                Ok(client.upload(&plan, bytes)?.fs_id)
+            }
+            Self::Dav(dav) => dav.upload(folder, name, bytes),
+        }
+    }
+}
+
 pub struct BackupRuntime {
+    provider: Provider,
     root: PathBuf,
     vault: Box<dyn Vault>,
     options: Option<Options>,
@@ -133,6 +155,7 @@ impl BackupRuntime {
         let state = read_json(&root.join("backup/state.json")).unwrap_or(json!({}));
         let sources = Sources::new(root.clone(), root.join("extensions"), vec![]);
         let mut runtime = Self {
+            provider: Provider::default(),
             root,
             vault,
             sources,
@@ -171,6 +194,7 @@ impl BackupRuntime {
             .map(|o| o.folders.clone())
             .unwrap_or_default();
         self.options = options;
+        self.provider = serde_json::from_value(state["provider"].clone()).unwrap_or_default();
         self.scheduler = scheduler;
         self.account = account;
         self.persisted = state;
@@ -287,12 +311,100 @@ impl BackupRuntime {
             state["fileOptions"] = json!(opts);
         }
         state["excludedLogins"] = json!(self.sources.excluded);
+        state["provider"] = json!(self.provider);
+        // Preserve the Baidu account and its original vault keys across switches.
         state["account"] = json!(self.account);
         state["enabled"] = json!(self.scheduler.enabled());
         state["scheduler"] = self.scheduler.snapshot_state()?;
         atomic_json(&self.root.join("backup/state.json"), &state)?;
         self.persisted = state;
         Ok(())
+    }
+    pub fn select_provider(&mut self, name: &str) -> Result<(), String> {
+        let provider = Provider::parse(name)?;
+        if self.provider == provider {
+            return Ok(());
+        }
+        self.provider = provider;
+        self.reset_destination()
+    }
+
+    fn reset_destination(&mut self) -> Result<(), String> {
+        self.scheduler.disconnect();
+        self.restore = None;
+        self.attempt = None;
+        self.error = None;
+        if let Err(error) = self.save() {
+            self.apply_state(self.persisted.clone());
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn connect_webdav(
+        &mut self,
+        provider: &str,
+        endpoint: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        self.check_provider(provider)?;
+        let profile = Profile::new(self.provider, endpoint, username, password)?;
+        let raw = serde_json::to_string(&profile).map_err(|_| "无法保存 WebDAV 凭据")?;
+        WebDav::new(profile)?.prepare()?;
+        // Stop the old automatic job before switching its credentials.
+        self.reset_destination()?;
+        self.vault.set(self.provider.slot(), &raw)
+    }
+
+    pub fn check_provider(&self, name: &str) -> Result<(), String> {
+        if self.provider != Provider::parse(name)? {
+            return Err("备份服务已切换，请刷新状态".into());
+        }
+        Ok(())
+    }
+
+    fn profile(&self) -> Result<Profile, String> {
+        let raw = self
+            .vault
+            .get(self.provider.slot())?
+            .ok_or("请先连接 WebDAV 服务")?;
+        serde_json::from_str(&raw).map_err(|_| "请重新连接 WebDAV 服务".into())
+    }
+
+    fn webdav(&self) -> Result<WebDav, String> {
+        WebDav::new(self.profile()?)
+    }
+
+    fn active_account(&self) -> Result<String, String> {
+        if self.provider != Provider::Baidu {
+            return Ok(self.profile()?.identity(self.provider));
+        }
+        self.grant()?;
+        self.app_name()?;
+        self.account.clone().ok_or("请先登录百度网盘".into())
+    }
+
+    fn key_slot(&self) -> Result<String, String> {
+        if self.provider == Provider::Baidu {
+            return Ok("key".into());
+        }
+        Ok(format!("key-{}", self.profile()?.identity(self.provider)))
+    }
+
+    fn upload_target(&self, volumes: bool) -> Result<UploadTarget<'_>, String> {
+        if self.provider != Provider::Baidu {
+            let dav = self.webdav()?;
+            dav.prepare()?;
+            return Ok(UploadTarget::Dav(dav));
+        }
+        let app = self.app_name()?;
+        let mut client = self.client()?;
+        self.ensure_cloud_dir(&mut client)?;
+        if volumes {
+            client.ensure_directory(&format!("/apps/{app}/SideX-backups/v2/objects"))?;
+        }
+        Ok(UploadTarget::Baidu { client, app })
     }
     fn app_name(&self) -> Result<String, String> {
         if let Some(name) = self.credentials()?.app_name {
@@ -313,6 +425,7 @@ impl BackupRuntime {
         Ok(name)
     }
     fn credentials(&self) -> Result<AppCredentials, String> {
+        self.check_provider("baidu")?;
         let raw = self.vault.get("oauth-app")?.ok_or("请先保存百度应用凭据")?;
         serde_json::from_str(&raw).map_err(|_| "请重新保存百度应用凭据".into())
     }
@@ -346,6 +459,7 @@ impl BackupRuntime {
         self.store_app(&creds.validate()?)
     }
     fn store_app(&mut self, creds: &AppCredentials) -> Result<(), String> {
+        self.check_provider("baidu")?;
         let raw = serde_json::to_string(creds).map_err(|_| "无法保存百度应用凭据")?;
         if self.vault.get("oauth-app")?.as_deref() == Some(&raw) {
             return Ok(());
@@ -363,6 +477,7 @@ impl BackupRuntime {
         password: &str,
         verify: impl FnOnce(&str, &str) -> Result<String, String>,
     ) -> Result<Value, String> {
+        self.check_provider("baidu")?;
         let path = path.canonicalize().map_err(|_| "无法读取所选文件")?;
         let profile = login::read(&path, password)?;
         let name = match &profile.app.app_name {
@@ -404,10 +519,12 @@ impl BackupRuntime {
     }
 
     pub fn forget_app(&mut self) -> Result<(), String> {
+        self.check_provider("baidu")?;
         self.disconnect()?;
         self.vault.delete("oauth-app")
     }
     fn grant(&self) -> Result<Value, String> {
+        self.check_provider("baidu")?;
         let account = self.account.as_deref().ok_or("请先登录百度网盘")?;
         let raw = self.vault.get("grant")?.ok_or("请先登录百度网盘")?;
         let grant: Value = serde_json::from_str(&raw).map_err(|_| "请重新登录百度网盘")?;
@@ -427,7 +544,7 @@ impl BackupRuntime {
     }
     fn key(&self) -> Result<String, String> {
         self.vault
-            .get("key")?
+            .get(&self.key_slot()?)?
             .filter(|s| (8..=1024).contains(&s.len()))
             .ok_or("请先设置备份密码".into())
     }
@@ -506,26 +623,32 @@ impl BackupRuntime {
         Ok(dir)
     }
     pub fn status(&self) -> Value {
-        let linked = self.grant().is_ok();
+        let baidu = self.provider == Provider::Baidu;
         let app_name = self.app_name().ok();
-        let configured = app_name.is_some();
-        let label = if linked {
-            self.account.as_ref().map(|s| {
-                format!(
-                    "百度网盘 · {}",
-                    s.chars()
-                        .rev()
-                        .take(4)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect::<String>()
-                )
+        let configured = !baidu || app_name.is_some();
+        let label = if baidu {
+            self.grant().ok().and(self.account.as_ref()).map(|id| {
+                let end: String = id
+                    .chars()
+                    .rev()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                format!("百度网盘 · {end}")
             })
         } else {
-            None
+            self.profile().ok().map(|p| p.label().to_owned())
         };
-        json!({"linked":linked,"appName":app_name,"accountLabel":label,"enabled":linked && self.scheduler.enabled(),"state":if linked {"idle"}else{"login_required"},"cloudAvailable":configured,"authConfigured":configured,"keyConfigured":self.key().is_ok(),"schemaVersion":2,"lastSuccessMs":if linked {self.scheduler.last_success_ms()}else{None},"errorCode":self.error})
+        let linked = label.is_some();
+        json!({
+            "provider":self.provider, "linked":linked, "appName":app_name, "accountLabel":label,
+            "enabled":linked && self.scheduler.enabled(), "state":if linked {"idle"}else{"login_required"},
+            "cloudAvailable":configured, "authConfigured":configured, "keyConfigured":self.key().is_ok(),
+            "schemaVersion":2, "lastSuccessMs":if linked {self.scheduler.last_success_ms()}else{None},
+            "errorCode":self.error
+        })
     }
     pub fn begin_auth(&mut self) -> Result<Value, String> {
         self.begin_auth_with_mode(false)
@@ -733,19 +856,16 @@ impl BackupRuntime {
         if pass.len() < 8 || pass.len() > 1024 {
             return Err("备份密码长度须为 8 至 1024 字节".into());
         }
-        self.vault.set("key", pass)?;
+        self.vault.set(&self.key_slot()?, pass)?;
         self.restore = None;
         self.scheduler.invalidate_upload();
         self.save()
     }
     pub fn enable(&mut self, enabled: bool) -> Result<(), String> {
         if enabled {
-            self.grant()?;
+            let account = self.active_account()?;
             self.key()?;
-            self.app_name()?;
-            self.credentials()?;
-            self.scheduler
-                .link(self.account.clone().ok_or("请先登录百度网盘")?);
+            self.scheduler.link(account);
         }
         self.scheduler.enable(enabled, now())?;
         self.scheduler.reset_scan();
@@ -793,11 +913,9 @@ impl BackupRuntime {
         {
             return Ok(json!({"state":"waiting"}));
         }
-        self.grant()?;
+        let account = self.active_account()?;
         let pass = self.key()?;
-        let app = self.app_name()?;
-        self.scheduler
-            .link(self.account.clone().ok_or("请先登录百度网盘")?);
+        self.scheduler.link(account);
         let mut config = None;
         let mut files = None;
         let mut excluded = 0;
@@ -839,20 +957,14 @@ impl BackupRuntime {
         };
         log::info!("[Backup] phase=upload state=starting");
         let result = (|| -> Result<(), String> {
-            let mut c = self.client()?;
-            self.ensure_cloud_dir(&mut c)?;
+            let mut target = self.upload_target(files.is_some())?;
             let blob = if let Some(snapshot) = files {
-                c.ensure_directory(&format!("/apps/{app}/SideX-backups/v2/objects"))?;
-                snapshot.pack(&pass, |name, body| {
-                    let plan = plan_upload(&app, "objects", name, body)?;
-                    Ok(c.upload(&plan, body)?.fs_id)
-                })?
+                snapshot.pack(&pass, |name, body| target.put("objects", name, body))?
             } else {
                 pack_config_backup(&config.ok_or("缺少配置快照")?, &pass)?
             };
             let id = format!("cfg-{}-{}", now(), random_id());
-            let plan = plan_upload(&app, "config", &id, &blob)?;
-            c.upload(&plan, &blob)?;
+            target.put("config", &id, &blob)?;
             Ok(())
         })();
         self.scheduler.complete(&job_id, result.is_ok(), now())?;
@@ -869,6 +981,9 @@ impl BackupRuntime {
         Ok(json!({"jobId":job_id,"state":"success","excluded":excluded}))
     }
     pub fn list(&mut self, cursor: Option<String>) -> Result<Value, String> {
+        if self.provider != Provider::Baidu {
+            return self.webdav()?.list(cursor);
+        }
         let mut client = self.client()?;
         let dir = self.cloud_dir()?;
         client.list_config_backups(&dir, cursor)
@@ -881,13 +996,8 @@ impl BackupRuntime {
         id: &str,
         categories: Option<Vec<String>>,
     ) -> Result<Value, String> {
-        let id = id
-            .parse::<u64>()
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or("invalid backup ID")?;
         let pass = self.key()?;
-        let account = self.account.clone().ok_or("请先登录百度网盘")?;
+        let account = self.active_account()?;
         let explicit = categories.is_some();
         let selected = categories
             .unwrap_or_else(|| CONFIG_CATEGORIES.iter().map(ToString::to_string).collect());
@@ -899,7 +1009,16 @@ impl BackupRuntime {
             return Err("invalid restore categories".into());
         }
         self.restore = None;
-        let blob = self.client()?.download_config(&self.cloud_dir()?, id)?;
+        let blob = if self.provider == Provider::Baidu {
+            let id = id
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or("invalid backup ID")?;
+            self.client()?.download_config(&self.cloud_dir()?, id)?
+        } else {
+            self.webdav()?.config(id)?
+        };
         if blob.starts_with(full::MAGIC) {
             if explicit {
                 return Err("请按完整快照恢复文件备份".into());
@@ -947,17 +1066,21 @@ impl BackupRuntime {
         Ok(result)
     }
     pub fn confirm_restore(&mut self, id: &str) -> Result<(), String> {
-        self.grant()?;
+        let account = self.active_account()?;
         let pass = self.key()?;
         if !self
             .restore
             .as_ref()
-            .is_some_and(|p| p.id == id && Some(&p.account) == self.account.as_ref())
+            .is_some_and(|p| p.id == id && p.account == account)
         {
             return Err("恢复预览已失效，请重新预览".into());
         }
         let mut pending = self.restore.take().unwrap();
         if let Some(full) = pending.full.take() {
+            if self.provider != Provider::Baidu {
+                let dav = self.webdav()?;
+                return full.confirm(|name, _| dav.volume(name));
+            }
             let dir = format!("/apps/{}/SideX-backups/v2/objects", self.app_name()?);
             let mut client = self.client()?;
             return full.confirm(|name, id| client.download_volume(&dir, name, id));
@@ -969,14 +1092,11 @@ impl BackupRuntime {
         Ok(())
     }
     pub fn disconnect(&mut self) -> Result<(), String> {
-        self.account = None;
-        self.scheduler.disconnect();
-        self.attempt = None;
-        self.restore = None;
-        self.error = None;
-        self.vault.delete("grant")?;
-        self.save()?;
-        Ok(())
+        if self.provider == Provider::Baidu {
+            self.account = None;
+        }
+        self.vault.delete(self.provider.slot())?;
+        self.reset_destination()
     }
 }
 

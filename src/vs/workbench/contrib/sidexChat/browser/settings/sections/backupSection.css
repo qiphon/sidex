@@ -52,6 +52,7 @@
 	gap: 10px;
 }
 
+.sidex-backup .backup-group[hidden],
 .sidex-backup button[hidden],
 .sidex-backup [role="status"]:empty,
 .sidex-backup .backup-list:empty {
@@ -81,6 +82,7 @@
 	min-width: 0;
 }
 
+.sidex-backup .backup-field select,
 .sidex-backup .backup-field input {
 	box-sizing: border-box;
 	min-width: 0;
@@ -91,6 +93,20 @@
 	background: var(--vscode-input-background, var(--backup-surface));
 	color: var(--vscode-input-foreground, var(--backup-text));
 	font: inherit;
+}
+
+.sidex-backup .backup-field select {
+	cursor: pointer;
+	max-width: 360px;
+}
+
+.sidex-backup .backup-field select:focus-visible {
+	outline: 1px solid var(--vscode-focusBorder, #007acc);
+	outline-offset: 2px;
+}
+
+.sidex-backup .backup-field input:read-only {
+	color: var(--backup-muted);
 }
 
 .sidex-backup .backup-field input::placeholder {

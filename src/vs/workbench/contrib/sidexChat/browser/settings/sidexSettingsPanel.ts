@@ -40,7 +40,7 @@ const NAV_ITEMS: NavItem[] = [
 	{ id: 'tools', label: 'Tools & MCPs', icon: 'codicon-tools' },
 	{ id: 'configuration', label: 'Configuration', icon: 'codicon-gear' },
 	{ id: 'self-check', label: 'AI 自检', icon: 'codicon-pulse' },
-	{ id: 'backup', label: '百度云备份', icon: 'codicon-cloud-upload' },
+	{ id: 'backup', label: '云盘备份', icon: 'codicon-cloud-upload' },
 	{ type: 'separator' },
 	{ id: 'preferences', label: 'Preferences', icon: 'codicon-settings' },
 	{ id: 'notifications', label: 'Notifications', icon: 'codicon-bell' },

@@ -122,3 +122,18 @@ test('file backups expose skipped counts for preview and manual runs without sou
   assert.deepEqual(await api.coverage(), { schemaVersion: 2, categories: [], excluded: 2 });
   assert.deepEqual(await api.runNow(), { state: 'success', excluded: 2 });
 });
+
+test('cloud destinations use explicit selection and never expose WebDAV passwords in status', async () => {
+  const calls = [];
+  const api = new BackupPlatformClient(async (cmd, args) => {
+    calls.push([cmd,args]);
+    return { provider:'webdav', linked:true, password:'hidden', username:'hidden', accountLabel:'nas.example' };
+  });
+  await api.selectProvider('webdav');
+  await api.connectWebdav('webdav','https://nas.example/dav/','name','app-secret');
+  assert.deepEqual(await api.status(), { provider:'webdav', linked:true, accountLabel:'nas.example' });
+  assert.deepEqual(calls.slice(0,2), [
+    ['backup_select_provider',{provider:'webdav'}],
+    ['backup_connect_webdav',{provider:'webdav', endpoint:'https://nas.example/dav/',username:'name',password:'app-secret'}]
+  ]);
+});

@@ -3,6 +3,26 @@ import { attachSettingsList } from '../settingsList.js';
 import type { SettingsSection } from '../sidexSettingsPanel.js';
 import { BackupPlatformClient, backupControls } from '../backupPlatformClient.js';
 
+const providers: Record<string, { label: string; endpoint?: string; hint?: string; placeholder?: string }> = {
+	baidu: { label: '百度网盘' },
+	'123pan': {
+		label: '123 云盘', endpoint: 'https://webdav.123pan.cn/webdav/',
+		hint: '在 123 云盘的「工具中心 → 第三方挂载」开启 WebDAV，使用手机号和应用密码。此服务可能需要会员。'
+	},
+	jianguoyun: {
+		label: '坚果云', endpoint: 'https://dav.jianguoyun.com/dav/',
+		hint: '在坚果云「账户信息 → 安全选项 → 第三方应用管理」添加应用，使用账号邮箱和应用密码。'
+	},
+	synology: {
+		label: '群晖 NAS', placeholder: 'https://nas.example.com:5006/共享文件夹/',
+		hint: '在群晖 WebDAV Server 开启 HTTPS，填写含共享文件夹的地址。建议使用仅可读写该文件夹的专用账号。'
+	},
+	webdav: {
+		label: '自定义 WebDAV', placeholder: 'https://cloud.example.com/dav/',
+		hint: '填写可读写的 WebDAV 目录地址和凭据。请使用 HTTPS 和受信任的服务器证书。'
+	}
+};
+
 function skippedNotice(count: unknown): string {
 	return typeof count === 'number' && count > 0 ? ` 已跳过 ${count} 项（符号链接、特殊文件或已排除的文件）。` : '';
 }
@@ -14,11 +34,11 @@ export class BackupSection implements SettingsSection {
 	render(container: HTMLElement): void {
 		container.classList.add('sidex-backup');
 		const title = document.createElement('h2');
-		title.textContent = '百度云备份';
+		title.textContent = '云盘备份';
 		container.appendChild(title);
 		const desc = document.createElement('p');
 		desc.className = 'backup-hint';
-		desc.textContent = '备份在本机加密后上传至百度网盘。请妥善保管独立的备份密码，换设备恢复时仍需使用。';
+		desc.textContent = '备份在本机加密后上传到所选网盘。请妥善保管备份加密密码，换设备恢复时仍需使用。';
 		container.appendChild(desc);
 		const status = document.createElement('p');
 		status.setAttribute('role', 'status');
@@ -41,16 +61,43 @@ export class BackupSection implements SettingsSection {
 			container.appendChild(box);
 			return row(box, 'backup-group');
 		}
-		function field(label: string, input: HTMLInputElement, parent: HTMLElement) {
+		function field(label: string, input: HTMLInputElement | HTMLSelectElement, parent: HTMLElement) {
 			const wrapper = document.createElement('label');
 			wrapper.className = 'backup-field';
 			wrapper.textContent = label;
 			wrapper.appendChild(input);
 			parent.appendChild(wrapper);
 		}
-		const signIn = group('网盘账号');
-		signIn.appendChild(status);
-		const sessionActions = row(signIn);
+		const connection = group('网盘账号');
+		const provider = document.createElement('select');
+		provider.disabled = true;
+		for (const [id, preset] of Object.entries(providers)) {
+			provider.add(new Option(preset.label, id));
+		}
+		field('备份服务', provider, row(connection, 'backup-row'));
+		connection.appendChild(status);
+		const sessionActions = row(connection);
+		const signIn = row(connection, 'backup-group');
+		const dav = row(connection, 'backup-group');
+		dav.hidden = true;
+		const davHint = document.createElement('p');
+		davHint.className = 'backup-hint';
+		dav.appendChild(davHint);
+		const endpoint = document.createElement('input');
+		endpoint.type = 'url';
+		endpoint.spellcheck = false;
+		field('WebDAV 地址', endpoint, row(dav, 'backup-row'));
+		const davLogin = row(dav, 'backup-row');
+		const username = document.createElement('input');
+		const password = document.createElement('input');
+		username.autocomplete = 'off';
+		username.spellcheck = false;
+		password.type = 'password';
+		password.autocomplete = 'new-password';
+		field('WebDAV 账号', username, davLogin);
+		field('应用密码', password, davLogin);
+		let active = '';
+		let automatic = false;
 		const fileLogin = row(signIn, 'backup-row');
 		const filePassword = document.createElement('input');
 		filePassword.type = 'password'; filePassword.autocomplete = 'new-password'; filePassword.maxLength = 4096;
@@ -94,14 +141,43 @@ export class BackupSection implements SettingsSection {
 			const s = await api.status();
 			if (!this.disposed) {
 				const state = backupControls(s);
+				const next = typeof s.provider === 'string' && Object.hasOwn(providers, s.provider) ? s.provider : 'baidu';
+				const preset = providers[next];
+				const baidu = next === 'baidu';
+				if (next !== active) {
+					active = next;
+					provider.value = next;
+					clearHistory();
+					feedback.textContent = '';
+					key.value = appKey.value = secretKey.value = filePassword.value = '';
+					username.value = password.value = '';
+					endpoint.value = preset.endpoint ?? '';
+					endpoint.readOnly = !!preset.endpoint;
+					endpoint.placeholder = preset.placeholder ?? '';
+					davHint.textContent = preset.hint ?? '';
+				}
+				automatic = s.enabled === true;
+				provider.disabled = false;
+				signIn.hidden = !baidu;
+				dav.hidden = baidu || s.linked === true;
 				status.dataset.linked = String(s.linked === true);
 				appName = typeof s.appName === 'string' ? s.appName : 'sidex';
 				directory.placeholder = `百度开放平台登记的应用名，当前为 ${appName}`;
 				directory.disabled = saveDirectory.disabled = s.linked === true || s.authConfigured !== true;
-				signInButton.hidden = alternatives.hidden = s.linked === true;
+				signInButton.hidden = alternatives.hidden = !baidu || s.linked === true;
 				for (const {button, type} of controls) { button.disabled = type === 'linked' ? s.linked !== true : !state[type]; }
 				key.disabled = name.disabled = !state.configure;
-				status.textContent = [s.linked ? `已连接：${s.accountLabel || '百度网盘'} · /apps/${appName}` : '请先登录百度网盘', s.authConfigured === false ? '请先填写并保存本机应用凭据。' : '本机应用凭据已保存', s.linked && !s.keyConfigured ? '请设置备份密码' : '', s.enabled ? '自动备份已开启' : '自动备份已关闭', s.lastSuccessMs ? `最近成功：${new Date(Number(s.lastSuccessMs)).toLocaleString()}` : '', s.errorCode].filter(Boolean).join(' · ');
+				const accountStatus = baidu
+					? (s.linked ? `已连接：${s.accountLabel || '百度网盘'} · /apps/${appName}` : '请先登录百度网盘')
+					: (s.linked ? `已连接：${preset.label} · ${s.accountLabel || ''}SideX-backups/v2/` : `请连接${preset.label}`);
+				status.textContent = [
+					accountStatus,
+					baidu ? (s.authConfigured === false ? '请先填写并保存本机应用凭据。' : '本机应用凭据已保存') : '',
+					s.linked && !s.keyConfigured ? '请设置备份密码' : '',
+					automatic ? '自动备份已开启' : '自动备份已关闭',
+					s.lastSuccessMs ? `最近成功：${new Date(Number(s.lastSuccessMs)).toLocaleString()}` : '',
+					s.errorCode
+				].filter(Boolean).join(' · ');
 			}
 		};
 		const scopeResult = document.createElement('div');
@@ -133,6 +209,33 @@ export class BackupSection implements SettingsSection {
 			target.appendChild(b);
 			return b;
 		};
+		provider.addEventListener('change', async () => {
+			const next = provider.value;
+			if (pending || this.disposed || (automatic && !window.confirm('切换网盘将停止当前的自动备份。切换后需重新开启，是否继续？'))) {
+				provider.value = active;
+				return;
+			}
+			pending = provider.disabled = true;
+			try {
+				await api.selectProvider(next);
+				await refresh();
+			} catch (e) {
+				provider.value = active;
+				status.textContent = typeof e === 'string' ? e : '切换备份服务失败，请刷新状态。';
+			} finally {
+				pending = provider.disabled = false;
+			}
+		});
+		button(davLogin, '验证并连接', async () => {
+			const secret = password.value;
+			password.value = '';
+			if (!endpoint.value.trim() || !username.value.trim() || !secret) {
+				throw new Error('请填写 WebDAV 地址、账号和应用密码。');
+			}
+			await api.connectWebdav(active, endpoint.value.trim(), username.value.trim(), secret);
+			username.value = '';
+			clearHistory();
+		}, undefined, true);
 		button(credentialActions, '保存应用凭据', async () => {
 			const app = appKey.value.trim(), secret = secretKey.value.trim();
 			if (!app || !secret) { throw new Error('请完整填写 AppKey 和 SecretKey。'); }
@@ -352,7 +455,7 @@ export class BackupSection implements SettingsSection {
 		button(cloudActions, '关闭自动备份', () => api.setEnabled(false), 'linked');
 		button(cloudActions, '立即备份', async () => {
 			const result = await api.runNow();
-			feedback.textContent = result.state === 'success' ? '备份已加密上传至百度网盘。' : result.state === 'unchanged' ? '备份内容没有变化，无需重复上传。' : result.state === 'waiting' ? '备份等待重试或调度，请稍后查看。' : '本次未上传备份。';
+			feedback.textContent = result.state === 'success' ? `备份已加密上传至${providers[active].label}。` : result.state === 'unchanged' ? '备份内容没有变化，无需重复上传。' : result.state === 'waiting' ? '备份等待重试或调度，请稍后查看。' : '本次未上传备份。';
 			feedback.textContent += skippedNotice(result.excluded);
 		}, 'upload', true);
 		button(scopeActions, '查看备份范围', async () => {
@@ -362,7 +465,7 @@ export class BackupSection implements SettingsSection {
 			scopeResult.textContent += skippedNotice(coverage.excluded);
 		}, 'configure');
 		button(sessionActions, '刷新状态', refresh);
-		button(sessionActions, '退出登录', async () => { if (window.confirm('解除连接并停止自动备份？云端已有备份不会被删除。')) { await api.disconnect(); clearHistory(); } }, 'linked');
+		button(sessionActions, '退出登录', async () => { if (window.confirm('解除连接并停止自动备份？云端已有备份不会被删除。')) { await api.disconnect(); key.value = password.value = ''; clearHistory(); } }, 'linked');
 		cloud.appendChild(feedback);
 		const history = document.createElement('div');
 		const historyTitle = document.createElement('strong');

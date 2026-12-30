@@ -37,7 +37,8 @@ registerAction2(class extends Action2 {
 	constructor() {
 		super({
 			id: 'sidex.backup.open',
-			title: nls.localize2('sidex.backup.open', '百度云备份'),
+			title: nls.localize2('sidex.backup.open', '云盘备份'),
+			tooltip: nls.localize('sidex.backup.tooltip', '管理百度云备份、123 云盘、坚果云、群晖 NAS 和自定义 WebDAV'),
 			f1: true,
 			menu: { id: MenuId.GlobalActivity, group: '2_configuration', order: 6 },
 		});

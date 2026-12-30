@@ -21,6 +21,7 @@ sha2 = "0.10"
 rand = "0.8"
 md5 = "0.7"
 url = "2"
+quick-xml = { version = "0.38", features = ["serialize"] }
 reqwest = { workspace = true, features = ["blocking", "json"] }
 
 [lints]

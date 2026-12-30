@@ -21,6 +21,7 @@ async function withBackup(check) {
       const orig = window.__TAURI_INTERNALS__.invoke;
       const options = { settings:true, extensions:true, intervalMinutes:5, folders:[] };
       window.calls = [];
+      let provider = 'baidu';
       let linked = false;
       let attempts = 0;
       let appName = 'sidex';
@@ -29,7 +30,9 @@ async function withBackup(check) {
         window.calls.push([cmd,args]);
         switch (cmd) {
           case 'backup_configure_app': appName = args.appName; return;
-          case 'backup_status': return { appName, linked, authConfigured:true, cloudAvailable:linked, keyConfigured:linked };
+          case 'backup_select_provider': provider = args.provider; linked = false; return;
+          case 'backup_connect_webdav': linked = true; return;
+          case 'backup_status': return { provider, appName, linked, authConfigured:true, cloudAvailable:linked, keyConfigured:linked };
           case 'backup_options': return options;
           case 'backup_coverage': return { schemaVersion:2, categories:[{id:'extensions', count:3, bytes:500}], excluded:2 };
           case 'backup_run_now': return { state:'success', excluded:1 };
@@ -193,4 +196,40 @@ test('backup scope and manual upload show how many entries were skipped', () => 
   await box.getByText(/扩展 3 项.*已跳过 2 项/).waitFor({timeout:3000});
   await button('立即备份').click();
   await box.getByText(/备份已加密上传.*已跳过 1 项/).waitFor({timeout:3000});
+}),60000);
+
+test('cloud backup switches providers, clears credentials and retains the Baidu login UI', () => withBackup(async ({page, box, button}) => {
+  const select = box.getByRole('combobox', { name:'备份服务' });
+  await select.waitFor({timeout:3000});
+  expect(await select.locator('option').allTextContents()).toEqual(['百度网盘','123 云盘','坚果云','群晖 NAS','自定义 WebDAV']);
+  const endpoint = box.getByLabel('WebDAV 地址', {exact:true});
+  const password = box.getByLabel('应用密码', {exact:true});
+  for (const [provider, url] of [['123pan','https://webdav.123pan.cn/webdav/'],['jianguoyun','https://dav.jianguoyun.com/dav/']]) {
+    await select.selectOption(provider);
+    await endpoint.waitFor({timeout:3000});
+    expect(await endpoint.inputValue()).toBe(url);
+    expect(await endpoint.isEditable()).toBe(false);
+    expect(await button('登录百度网盘').isVisible()).toBe(false);
+    expect(await password.inputValue()).toBe('');
+    await password.fill('clear-on-switch');
+  }
+  await select.selectOption('synology');
+  expect(await endpoint.isEditable()).toBe(true);
+  await select.selectOption('webdav');
+  await endpoint.fill('https://nas.example/dav/');
+  await box.getByLabel('WebDAV 账号').fill('user');
+  await password.fill('app-secret');
+  await button('验证并连接').click();
+  await box.getByText(/已连接.*自定义 WebDAV/).first().waitFor({timeout:3000});
+  expect(await password.inputValue()).toBe('');
+  expect(await page.evaluate(() => window.calls.find(([c])=>c==='backup_connect_webdav')[1]))
+    .toEqual({provider:'webdav',endpoint:'https://nas.example/dav/',username:'user',password:'app-secret'});
+  await button('立即备份').click();
+  await box.getByText(/备份已加密上传.*自定义 WebDAV/).waitFor({timeout:3000});
+  await button('查看历史备份').click();
+  await button('恢复').waitFor({timeout:3000});
+  await select.selectOption('baidu');
+  await button('登录百度网盘').waitFor({timeout:3000});
+  expect(await button('恢复').count()).toBe(0);
+  expect(await endpoint.isVisible()).toBe(false);
 }),60000);

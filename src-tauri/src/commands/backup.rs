@@ -87,6 +87,38 @@ async fn call<T: Send + 'static>(
 pub async fn backup_status(app: AppHandle) -> Result<Value, String> {
     call(app, |r| Ok(r.status())).await
 }
+
+#[tauri::command]
+pub async fn backup_select_provider(app: AppHandle, provider: String) -> Result<(), String> {
+    call(app, move |r| r.select_provider(&provider)).await
+}
+#[tauri::command]
+pub async fn backup_connect_webdav(
+    app: AppHandle,
+    provider: String,
+    endpoint: String,
+    username: String,
+    password: String,
+) -> Result<(), String> {
+    call(app, move |r| {
+        r.connect_webdav(&provider, &endpoint, &username, &password)
+    })
+    .await
+}
+
+// An older window must not upload to or disconnect a newly selected provider.
+async fn selected<T: Send + 'static>(
+    app: AppHandle,
+    provider: Option<String>,
+    operation: impl FnOnce(&mut BackupRuntime) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    call(app, move |r| {
+        r.check_provider(provider.as_deref().unwrap_or("baidu"))?;
+        operation(r)
+    })
+    .await
+}
+
 // The renderer cannot supply arbitrary paths. Only accept local native dialog selections.
 async fn pick(app: AppHandle, folder: bool) -> Result<Option<PathBuf>, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -197,8 +229,12 @@ pub async fn backup_cancel_auth(app: AppHandle, attempt_id: String) -> Result<()
     .await
 }
 #[tauri::command]
-pub async fn backup_configure_key(app: AppHandle, passphrase: String) -> Result<(), String> {
-    call(app, move |r| r.configure_key(&passphrase)).await
+pub async fn backup_configure_key(
+    app: AppHandle,
+    provider: Option<String>,
+    passphrase: String,
+) -> Result<(), String> {
+    selected(app, provider, move |r| r.configure_key(&passphrase)).await
 }
 #[tauri::command]
 pub async fn backup_set_profile_name(app: AppHandle, name: String) -> Result<(), String> {
@@ -211,32 +247,45 @@ pub async fn backup_set_profile_name(app: AppHandle, name: String) -> Result<(),
     .await
 }
 #[tauri::command]
-pub async fn backup_set_enabled(app: AppHandle, enabled: bool) -> Result<(), String> {
-    call(app, move |r| r.enable(enabled)).await
+pub async fn backup_set_enabled(
+    app: AppHandle,
+    provider: Option<String>,
+    enabled: bool,
+) -> Result<(), String> {
+    selected(app, provider, move |r| r.enable(enabled)).await
 }
 #[tauri::command]
-pub async fn backup_run_now(app: AppHandle) -> Result<Value, String> {
-    call(app, |r| r.tick(true)).await
+pub async fn backup_run_now(app: AppHandle, provider: Option<String>) -> Result<Value, String> {
+    selected(app, provider, |r| r.tick(true)).await
 }
 #[tauri::command]
-pub async fn backup_list(app: AppHandle, cursor: Option<String>) -> Result<Value, String> {
-    call(app, move |r| r.list(cursor)).await
+pub async fn backup_list(
+    app: AppHandle,
+    provider: Option<String>,
+    cursor: Option<String>,
+) -> Result<Value, String> {
+    selected(app, provider, move |r| r.list(cursor)).await
 }
 #[tauri::command]
 pub async fn backup_preview_restore(
     app: AppHandle,
+    provider: Option<String>,
     snapshot_id: String,
     categories: Option<Vec<String>>,
 ) -> Result<Value, String> {
-    call(app, move |r| {
+    selected(app, provider, move |r| {
         r.preview_restore_categories(&snapshot_id, categories)
     })
     .await
 }
 #[tauri::command]
-pub async fn backup_confirm_restore(app: AppHandle, restore_id: String) -> Result<(), String> {
+pub async fn backup_confirm_restore(
+    app: AppHandle,
+    provider: Option<String>,
+    restore_id: String,
+) -> Result<(), String> {
     let handle = app.clone();
-    call(app, move |r| {
+    selected(app, provider, move |r| {
         r.confirm_restore(&restore_id)?;
         let settings = handle.state::<Arc<super::settings::SettingsStore>>();
         settings.load_user(&crate::app_dirs::app_data_dir().join("UserData/User/settings.json"))
@@ -244,6 +293,6 @@ pub async fn backup_confirm_restore(app: AppHandle, restore_id: String) -> Resul
     .await
 }
 #[tauri::command]
-pub async fn backup_disconnect(app: AppHandle) -> Result<(), String> {
-    call(app, |r| r.disconnect()).await
+pub async fn backup_disconnect(app: AppHandle, provider: Option<String>) -> Result<(), String> {
+    selected(app, provider, |r| r.disconnect()).await
 }

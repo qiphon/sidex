@@ -225,13 +225,13 @@ flowchart TD
 
 注意区分：本 `docs/` 图谱是人工核实的项目架构层知识图谱；`sidex-context::CodeGraph` 是应用运行时的代码关系图。当前文档 JSON 并非运行时索引格式，也不会自动载入数据库。
 
-## 8. 用户设置、数据与百度云备份
+## 8. 用户设置、数据与云盘备份
 
 ```mermaid
 flowchart TD
     Settings["左下角设置 / Preferences"] --> Panel["SidexSettingsPanel"]
     Panel --> Pref["Editor / Keybindings / Import / Reset"]
-    Panel --> Backup["Baidu Backup section"]
+    Panel --> Backup["Cloud Backup section"]
     Pref --> Local["用户配置文件 / Storage"]
     Backup --> Client["backupPlatformClient"]
     Client --> Cmd["commands/backup.rs"]
@@ -239,9 +239,9 @@ flowchart TD
     Runtime --> Snapshot["快照与加密"]
     Local --> Snapshot
     Runtime --> Key["OS Keyring"]
-    Runtime --> Broker["OAuth Broker"]
-    Snapshot -. "V2 云端待接入" .-> Netdisk["百度网盘"]
-    Broker --> Netdisk
+    Snapshot --> Netdisk["百度网盘"]
+    Snapshot --> DAV["WebDAV"]
+    DAV --> Services["123 云盘、坚果云、群晖 NAS、自定义服务"]
 ```
 
 | 数据或能力 | 权威入口 | 边界 |
@@ -250,11 +250,11 @@ flowchart TD
 | Workbench 状态 | `TauriStorageDatabase`、`sidex_storage.db` | SQLite 持久化 |
 | Rust 业务状态 | `sidex-db`、`sidex_state.db` | 与 Workbench 存储用途不同 |
 | Preferences | [`generalSection.ts`](../src/vs/workbench/contrib/sidexChat/browser/settings/sections/generalSection.ts) | 打开原生设置/快捷键、VS Code 导入、重置对话；最新 `preferencesActions.ts` 与 `preferencesImport.ts` 尚为本地待提交工作 |
-| 备份管理 | [`backupSection.ts`](../src/vs/workbench/contrib/sidexChat/browser/settings/sections/backupSection.ts)、[`backupPlatformClient.ts`](../src/vs/workbench/contrib/sidexChat/browser/settings/backupPlatformClient.ts) | 用户授权及 V2 覆盖；云端操作暂时禁用 |
+| 备份管理 | [`backupSection.ts`](../src/vs/workbench/contrib/sidexChat/browser/settings/sections/backupSection.ts)、[`backupPlatformClient.ts`](../src/vs/workbench/contrib/sidexChat/browser/settings/backupPlatformClient.ts) | 服务选择、账号连接、自动和手动备份、历史和恢复预览 |
 | 跨平台数据位置 | [`app_dirs.rs`](../src-tauri/src/app_dirs.rs) | 数据目录解析及旧位置迁移 |
 | 凭据管理 | [`commands/backup.rs`](../src-tauri/src/commands/backup.rs) | OS 安全凭据库；日志、图谱、备份不能直接记录密钥或 token |
 
-备份后端在 [`crates/sidex-settings/src/backup`](../crates/sidex-settings/src/backup) 内分为 `snapshot`、`runtime`、`scheduler`、`baidu`、`v2` 和 `v2_archive`；独立 [`OAuth Broker`](../tools/baidu-backup-broker) 承担服务端授权交互。V1 单文件实现已移除，V2 云端上传和恢复暂时禁用，离线事务已验证。更完整的协议与数据范围见 [BAIDU_NETDISK_BACKUP_DESIGN.md](BAIDU_NETDISK_BACKUP_DESIGN.md)。
+[备份后端](../crates/sidex-settings/src/backup)共用 `runtime`、`scheduler` 和加密快照。`baidu` 和 `webdav` 分别负责各自的云端读写。详见[云盘备份说明](BAIDU_NETDISK_BACKUP_DESIGN.md)。
 
 ## 9. 构建、测试与交付关系
 
@@ -323,4 +323,4 @@ node --input-type=module -e 'import fs from "node:fs"; const g=JSON.parse(fs.rea
 
 当前待提交的编辑体验 P0 首批实现与验收缺口见 [EDITOR_P0_IMPLEMENTATION.md](EDITOR_P0_IMPLEMENTATION.md)。结构化图谱的 `highlighting_pending`、`cli_pending`、`vsix_pending` 节点对应这三条新增本地链路，其状态并非已发布或完整验收通过。
 
-百度云备份 V2 的离线 manifest、加密内容块与恢复事务模块已新增到本地工作区（`backup_v2_pending`），完整云端对象传输与桌面来源/恢复适配仍待实现，详见 [BAIDU_NETDISK_BACKUP_V2.md](BAIDU_NETDISK_BACKUP_V2.md)。
+云盘备份的连接方式、备份范围与恢复流程见[云盘备份说明](BAIDU_NETDISK_BACKUP_DESIGN.md)。
