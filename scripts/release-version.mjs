@@ -8,7 +8,8 @@ export function releaseVersion(base, type, ref, run) {
     throw Error('Release tag must match v' + base);
   }
   if (!/^[1-9]\d*$/.test(run)) throw Error('Invalid workflow run number');
-  return base + '-preview.' + run;
+  const branchVersion = type === 'branch' ? /^release-(\d+\.\d+\.\d+)$/.exec(ref)?.[1] : undefined;
+  return (branchVersion ?? base) + '-preview.' + run;
 }
 
 if (import.meta.main) {
@@ -35,7 +36,7 @@ if (import.meta.main) {
     const config = JSON.parse(readFileSync(path, 'utf8'));
     config.bundle.windows ??= {};
     config.bundle.windows.wix ??= {};
-    config.bundle.windows.wix.version = base + '.' + (Number(env.GITHUB_RUN_NUMBER) % 65536);
+    config.bundle.windows.wix.version = version.split('-')[0] + '.' + (Number(env.GITHUB_RUN_NUMBER) % 65536);
     writeFileSync(path, JSON.stringify(config, null, 2) + '\n');
   }
   appendFileSync(env.GITHUB_OUTPUT, `tag=v${version}\npreview=${version.includes('-')}\n`);

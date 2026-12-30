@@ -43,8 +43,8 @@ After completing any code modification task, **must push to remote**:
 - Use project skill: `.agents/skills/sidex-development/SKILL.md`
 - Check `git status --porcelain=v1 -b` - if ahead of remote, auto push
 - Push command: `git push` or `git push -u origin <branch>`
-- After the last successful push in a development task, wait **10 minutes (600 seconds)** from push completion, then perform exactly one GitHub Actions status check for the latest remote SHA. Do not make an immediate Actions query, repeat the check, or poll while any job is queued or running. Cancel any pending check for a superseded push and reset the 10-minute timer for the new final SHA.
-- Report the result of that single check even if jobs are still running or no workflow has been dispatched. If any required job failed, inspect its available logs and repair code-caused failures; only a newly pushed repair commit starts another independent 10-minute single-check timer. Do not check the same SHA again automatically.
+- Immediately after a successful push, run `bun scripts/schedule-actions-check.mjs` in the cloud workspace. It verifies the remote SHA and detaches a single GitHub Actions check due 10 minutes (600 seconds) after the push. Finish the current task without waiting. Do not run a foreground delay, query Actions immediately or poll.
+- Use `bun scripts/schedule-actions-check.mjs --show` to read the saved local result on the next task. Report pending work accurately. Inspect logs and repair code-caused failures per the project skill. A new push supersedes the previous timer. If the cloud environment stops, the check may not run.
 - Use workflow concurrency to handle superseded runs; do not add status polling for cancellation. Follow the canonical skill for blockers and any explicitly requested manual cancellation or verification.
 - Workflow changes (`.github/workflows/`) require explicit user approval; do not push a partial change when the matching workflow migration is necessary for CI.
 

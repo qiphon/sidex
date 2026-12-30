@@ -155,7 +155,7 @@ bun run tauri build
 
 桌面构建会暂存 Go 服务并检查其健康状态，打包 Bun、TypeScript 服务和 WASM 扩展。需要支持 CGO 的 C 编译器。脚本优先使用兼容的本地 Go SDK，缺少时会下载并校验固定版本。指定已有 SDK 可设置 `SIDEX_GO_BINARY`。本机默认目标的安装包位于 `target/release/bundle/`。指定目标架构时位于 `target/<target>/release/bundle/`。
 
-**分支与版本。** `release-0.3.0` 是开发分支名。[版本脚本](scripts/release-version.mjs)读取 [Tauri 配置](src-tauri/tauri.conf.json)中的基础版本（当前为 `0.2.0`），分支构建会追加 `-preview.<工作流运行编号>`。例如第 306 次运行对应 `0.2.0-preview.306`。
+**分支与版本。** [版本脚本](scripts/release-version.mjs)从 `release-X.Y.Z` 分支名提取基础版本，再追加 `-preview.<工作流运行编号>`。例如 `release-0.3.0` 的第 304 次构建生成 `0.3.0-preview.304`，对应的 Windows MSI 版本为 `0.3.0.304`。其他分支沿用 [Tauri 配置](src-tauri/tauri.conf.json)中的基础版本。发布正式版时，标签 `vX.Y.Z` 必须与仓库中记录的应用版本一致。
 
 [发布工作流](.github/workflows/release.yml)并行准备同一提交的前端和 WASM 产物。Windows 和 Linux 在各自平台构建。macOS 按触发方式选择构建环境。
 
