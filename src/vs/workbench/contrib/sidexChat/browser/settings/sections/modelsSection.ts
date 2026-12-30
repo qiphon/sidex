@@ -1,4 +1,5 @@
 import type { SettingsSection } from '../sidexSettingsPanel.js';
+import { dismissModelUpdates, observeModelUpdates } from '../../modelUpdates.js';
 import { restartServer } from '../../localServer.js';
 import { showConfirmDialog } from '../../components/confirmDialog.js';
 import { createProductMark, productMarkKind } from '../productMarks.js';
@@ -44,6 +45,7 @@ export class ModelsSection implements SettingsSection {
 	private _addModelProvider = '';
 	private _enabledListContainer: HTMLElement | null = null;
 	private _disableAllButton: HTMLButtonElement | null = null;
+	private _updates?: { dispose(): void };
 	private _modelSaveError: HTMLElement | null = null;
 	private _apiKeysContainer: HTMLElement | null = null;
 	private _discoveryContainer: HTMLElement | null = null;
@@ -61,6 +63,7 @@ export class ModelsSection implements SettingsSection {
 		this._container = container;
 		container.innerHTML = '';
 		await this._loadState();
+		if (!this._container) { return; }
 		this._renderModelListSection(container);
 
 		// Create API Keys Container placeholder and render it
@@ -151,6 +154,29 @@ export class ModelsSection implements SettingsSection {
 		this._modelSaveError.setAttribute('role', 'alert');
 		this._modelSaveError.hidden = true;
 		section.appendChild(this._modelSaveError);
+
+		const updates = document.createElement('div');
+		updates.className = 'sidex-settings-card sidex-new-models';
+		this._updates = observeModelUpdates(notices => {
+			updates.replaceChildren();
+			for (const notice of notices) {
+				for (const id of notice.ids) {
+					const row = this._buildInfoRow(id, `New · ${notice.label}`);
+					const enable = document.createElement('button');
+					enable.className = 'sidex-settings-btn';
+					enable.textContent = 'Enable';
+					enable.setAttribute('aria-label', `Enable ${id}`);
+					enable.onclick = async () => {
+						updates.inert = true;
+						try { await this._addCustomModel(id); }
+						finally { updates.inert = false; }
+					};
+					row.appendChild(enable);
+					updates.appendChild(row);
+				}
+			}
+		});
+		section.appendChild(updates);
 
 		const card = document.createElement('div');
 		card.className = 'sidex-settings-card';
@@ -950,6 +976,7 @@ export class ModelsSection implements SettingsSection {
 			await restartServer();
 		} catch { /* the chat panel surfaces the disconnected state on its own */ }
 		await this._refreshProviderStatus();
+		window.dispatchEvent(new CustomEvent('sidex-providers-changed'));
 		if (this._apiKeysContainer) { this._renderApiKeysSection(this._apiKeysContainer); }
 		if (this._discoveryContainer) { await this._renderDiscoverySection(this._discoveryContainer); }
 
@@ -1014,13 +1041,14 @@ export class ModelsSection implements SettingsSection {
 		} catch (e) { console.error(`Failed to delete key for ${provider}:`, e); }
 	}
 
-	private async _saveCustomModels(): Promise<void> {
+	private async _saveCustomModels(models = this._customModels): Promise<void> {
 		if (!this._invoke) { return; }
-		const value = this._customModels.map(id => {
+		const value = models.map(id => {
 			const name = this._modelNames.get(id);
 			return name ? { id, name } : id;
 		});
 		await this._invoke('settings_update', { key: 'sidex.models.custom', value, scope: 'user' });
+		this._customModels = models;
 		this._needsRegistryMigration = false;
 	}
 
@@ -1049,22 +1077,28 @@ export class ModelsSection implements SettingsSection {
 		if (!this._invoke) { return; }
 		await this._invoke('settings_update', { key: 'sidex.models.enabled', value: [...enabled], scope: 'user' });
 		this._enabledIds = enabled;
+		dismissModelUpdates(localStorage, enabled);
 		window.dispatchEvent(new CustomEvent('sidex-models-changed'));
 	}
 
 	private async _addCustomModel(id: string): Promise<void> {
 		if (!this._invoke) { return; }
-		if (!this._customModels.includes(id)) { this._customModels.push(id); }
-		this._enabledIds.add(id);
-		this._addingCustom = false;
-		this._addModelProvider = '';
+		if (this._modelSaveError) { this._modelSaveError.hidden = true; }
 		try {
-			await this._saveCustomModels();
-			await this._saveEnabledModels();
-		} catch (e) { console.error('Failed to add custom model:', e); }
+			const models = this._customModels.includes(id) ? this._customModels : [...this._customModels, id];
+			await this._saveCustomModels(models);
+			await this._saveEnabledModels(new Set([...this._enabledIds, id]));
+			this._addingCustom = false;
+			this._addModelProvider = '';
+			this._updateCustomRow();
+		} catch {
+			if (this._modelSaveError) {
+				this._modelSaveError.textContent = 'Could not enable this model. Try again.';
+				this._modelSaveError.hidden = false;
+			}
+		}
 
 		if (this._enabledListContainer) { this._renderEnabledModels(this._enabledListContainer); }
-		this._updateCustomRow();
 	}
 
 	private async _removeCustomModel(id: string): Promise<void> {
@@ -1080,6 +1114,7 @@ export class ModelsSection implements SettingsSection {
 	}
 
 	dispose(): void {
+		this._updates?.dispose();
 		this._container = null;
 	}
 }

@@ -25,6 +25,8 @@ import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser
 import { IStatusbarService, StatusbarAlignment } from '../../../services/statusbar/browser/statusbar.js';
 import { SidexChatViewPane } from './sidexChatView.js';
 import './sidexChatService.js';
+import { scheduleModelUpdates } from './modelUpdates.js';
+import type { ModelInvoke } from './modelPreferences.js';
 import './inline/codeCommentEditor.js';
 import './settings/preferencesActions.js';
 
@@ -120,6 +122,17 @@ import { IConfigurationService } from '../../../../platform/configuration/common
 import { ICodeEditorService } from '../../../../editor/browser/services/codeEditorService.js';
 import { InlineEditController } from './inline/inlineEditController.js';
 import { isCodeEditor } from '../../../../editor/browser/editorBrowser.js';
+
+class ModelUpdatesContribution implements IWorkbenchContribution {
+	private readonly scheduler?: IDisposable;
+	constructor() {
+		const bridge = (globalThis as { __TAURI_INTERNALS__?: { invoke: ModelInvoke } }).__TAURI_INTERNALS__;
+		if (bridge) { this.scheduler = scheduleModelUpdates((cmd, args) => bridge.invoke(cmd, args)); }
+	}
+	dispose(): void { this.scheduler?.dispose(); }
+}
+
+registerWorkbenchContribution2('sidex.modelUpdates', ModelUpdatesContribution, WorkbenchPhase.AfterRestored);
 
 class SidexStatusBarContribution implements IWorkbenchContribution {
 	static readonly ID = 'sidex.statusbar';

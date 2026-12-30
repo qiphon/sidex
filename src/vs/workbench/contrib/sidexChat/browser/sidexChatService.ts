@@ -16,6 +16,7 @@ import { LocalToolExecutor, ILocalToolRequest, LOCAL_TOOLS_SUPPORTED } from './l
 import { SubagentRegistry, SubagentType, SUBAGENT_CONFIGS, getAllowedTools, buildSubagentPrompt } from './subagentTypes.js';
 import { IExplorerService } from '../../files/browser/files.js';
 import { resolveServerEndpoint, serverWsUrl, SERVER_RESTARTED_EVENT } from './localServer.js';
+import { readModelPreferences } from './modelPreferences.js';
 import { IndexRefreshController } from './indexRefreshController.js';
 import { IUpdateService } from '../../../../platform/update/common/update.js';
 import { IRecentEditTracker } from '../../sidexComplete/browser/recentEditTracker.js';
@@ -189,7 +190,8 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	private _osInfo: { platform: string; arch: string; shell: string } | null = null;
 
 	private static readonly MODEL_STORAGE_KEY = 'sidex.selectedModel';
-	private static DEFAULT_MODEL = 'anthropic/claude-sonnet-4.6';
+	private _newChatModel = '';
+	private _manualSelection = false;
 	private static readonly MAX_SAVED_SESSIONS = 50;
 	private static readonly MAX_RECENT_EDIT_CONTEXT = 5;
 	private readonly _localExecutor = new LocalToolExecutor(() => ({
@@ -262,13 +264,24 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	) {
 		super();
 		SidexChatService.INSTANCE = this;
-		// Restore saved model or use default immediately
-		try {
-			const saved = localStorage.getItem(SidexChatService.MODEL_STORAGE_KEY);
-			this._serverModel = saved || SidexChatService.DEFAULT_MODEL;
-		} catch {
-			this._serverModel = SidexChatService.DEFAULT_MODEL;
-		}
+		// Only restore the last selection for legacy profiles without an enabled list.
+		try { this._serverModel = localStorage.getItem(SidexChatService.MODEL_STORAGE_KEY) || ''; } catch { /* unavailable */ }
+
+		const onDefaultChanged = (event: globalThis.Event) => {
+			const id = (event as CustomEvent<string>).detail;
+			if (!this._availableModels.some(m => m.id === id) || this._modelRefreshInFlight) {
+				this.refreshModels();
+				return;
+			}
+			this._newChatModel = id;
+			if (!this._messages.length && !this._sessionId) {
+				this._manualSelection = false;
+				this._serverModel = id;
+				this._onDidChangeModels.fire(this._availableModels);
+			}
+		};
+		window.addEventListener('sidex-default-model-changed', onDefaultChanged);
+		this._register({ dispose: () => window.removeEventListener('sidex-default-model-changed', onDefaultChanged) });
 
 		// Re-filter model list whenever the user changes enabled models in Settings
 		const onModelsChanged = () => this.refreshModels();
@@ -345,6 +358,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	}
 
 	setSelectedModel(modelId: string): void {
+		this._manualSelection = true;
 		this._serverModel = modelId;
 		try { localStorage.setItem(SidexChatService.MODEL_STORAGE_KEY, modelId); } catch { /* */ }
 	}
@@ -822,6 +836,11 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	}
 
 	clearMessages(): void {
+		this._manualSelection = false;
+		if (this._newChatModel && this._availableModels.some(m => m.id === this._newChatModel)) {
+			this._serverModel = this._newChatModel;
+			this._onDidChangeModels.fire(this._availableModels);
+		}
 		this._messages = [];
 		this._revertedMessages = [];
 		this._sessionId = null;
@@ -2073,14 +2092,6 @@ ${prompt}`,
 	private _doFetchServerInfo(generation = ++this._modelRequestGeneration): Promise<void> {
 		const httpUrl = this._serverUrl.replace(/^ws/, 'http');
 		const tauriInvoke = (globalThis as { __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } }).__TAURI_INTERNALS__?.invoke;
-		const readSetting = async (section: string): Promise<unknown> => {
-			if (!tauriInvoke) { return null; }
-			try {
-				const raw = await tauriInvoke('settings_get', { section });
-				return typeof raw === 'string' ? JSON.parse(raw) : raw;
-			} catch { return null; }
-		};
-
 		return Promise.all([
 			fetch(httpUrl + '/v1/models').then(r => {
 				if (r.ok) { return r.json(); }
@@ -2090,20 +2101,9 @@ ${prompt}`,
 				console.warn('[SideX-AI] model catalog request failed');
 				return [];
 			}),
-			readSetting('sidex.models.custom'),
-			readSetting('sidex.models.enabled'),
-			readSetting('sidex.general'),
-		]).then(([allModels, customRaw, enabledRaw, generalRaw]) => {
+			readModelPreferences(tauriInvoke),
+		]).then(([allModels, { names, enabled, defaultId }]) => {
 			if (generation !== this._modelRequestGeneration) { return; }
-
-			let defaultModelId = SidexChatService.DEFAULT_MODEL;
-			if (generalRaw && typeof generalRaw === 'object') {
-				const g = generalRaw as Record<string, unknown>;
-				if (typeof g.defaultModel === 'string' && g.defaultModel.trim()) {
-					defaultModelId = g.defaultModel.trim();
-				}
-			}
-			SidexChatService.DEFAULT_MODEL = defaultModelId;
 
 			let models = ((Array.isArray(allModels) ? allModels : []) as Array<{ id: string; name: string; provider: string; default?: boolean; context_window?: number; contextWindow?: number }>).filter(m => m && typeof m.id === 'string' && m.id.length > 0).map(m => ({
 				id: m.id,
@@ -2114,27 +2114,26 @@ ${prompt}`,
 
 			// Custom models (arbitrary OpenRouter IDs added in Settings) are
 			// first-class: append any that aren't already in the server list.
-			if (Array.isArray(customRaw)) {
-				for (const entry of customRaw as Array<string | { id?: string; name?: string }>) {
-					const id = typeof entry === 'string' ? entry : entry?.id;
-					if (id && models.some(m => m.provider === 'openrouter') && !models.find(m => m.id === id)) {
-						const name = typeof entry === 'object' && entry?.name ? entry.name : id;
-						models = [...models, { id, name, provider: 'custom', contextWindow: contextWindowForModel(id) }];
+			if (models.some(m => m.provider === 'openrouter')) {
+				const live = new Set(models.map(m => m.id));
+				for (const [id, name] of names) {
+					if (!live.has(id)) {
+						models.push({ id, name, provider: 'custom', contextWindow: contextWindowForModel(id) });
 					}
 				}
 			}
 
-			// An unset preference keeps live discovery. An explicit [] disables every model.
-			if (Array.isArray(enabledRaw)) {
-				const enabled = new Set(enabledRaw);
-				models = models.filter(m => enabled.has(m.id));
+			if (enabled) {
+				const allowed = new Set(enabled);
+				models = models.filter(m => allowed.has(m.id));
 			}
-			if (!models.some(m => m.id === this._serverModel)) {
-				const preferred = models.find(m => m.id === defaultModelId)
-					|| models.find(m => /sonnet/i.test(m.id))
-					|| models.find(m => /haiku/i.test(m.id))
-					|| models[0];
-				this._serverModel = preferred?.id ?? '';
+			const available = new Set(models.map(m => m.id));
+			this._newChatModel = defaultId && available.has(defaultId)
+				? defaultId : enabled?.find(id => available.has(id)) ?? '';
+			const fresh = !this._messages?.length && !this._sessionId && !this._manualSelection;
+			if (!available.has(this._serverModel) || (fresh && this._newChatModel)) {
+				this._manualSelection = false;
+				this._serverModel = this._newChatModel || models[0]?.id || '';
 			}
 			this._availableModels = models;
 			if (this._serverModel) {

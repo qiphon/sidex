@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import ts from 'typescript';
+import { readModelPreferences } from '../../src/vs/workbench/contrib/sidexChat/browser/modelPreferences.ts';
 
 const source = fs.readFileSync('src/vs/workbench/contrib/sidexChat/browser/sidexChatService.ts','utf8');
 
@@ -25,7 +26,7 @@ function harness(models, fetchModels = async()=>({ok:true,json:async()=>models})
   const code=ts.transpileModule(`class SidexChatService { static DEFAULT_MODEL='anthropic/old'; static MODEL_STORAGE_KEY='model'; ${method} }`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
   const storage={getItem:()=> 'anthropic/old',setItem:()=>{}};
   const desktop = settings ? { __TAURI_INTERNALS__: { invoke: async (_, {section}) => settings[section] ?? null } } : {};
-  const Chat=new Function('fetch','localStorage','contextWindowForModel','globalThis',`${code}; return SidexChatService;`)(fetchModels,storage,()=>128000,desktop);
+  const Chat=new Function('readModelPreferences','fetch','localStorage','contextWindowForModel','globalThis',`${code}; return SidexChatService;`)(readModelPreferences,fetchModels,storage,()=>128000,desktop);
   const chat=new Chat(); chat._serverUrl='ws://127.0.0.1:7433'; chat._serverModel='anthropic/old'; chat._availableModels=[]; chat._modelRequestGeneration=0;
   let publish;
   const notified=new Promise(resolve=>publish=resolve);
@@ -100,4 +101,32 @@ test('chat model footer also updates the active dropdown option when selection c
   const setter=input.slice(input.indexOf('\n\tsetModel(model:'),input.indexOf('\n\tgetModel()'));
   assert.match(setter,/classList\.toggle\('active'/);
   assert.match(setter,/No model available/);
+});
+
+test('new chats prefer the saved enabled default over a stale picker, and keep manual choices while active', async () => {
+  const models = ['openai/a','openai/b','openai/c'].map(id => ({id, name:id, provider:'openai'}));
+  const settings = { 'sidex.models.enabled':['openai/b','openai/a'], 'sidex.general.defaultModel':'"openai/a"' };
+  const {chat} = harness(models, undefined, settings);
+  chat._serverModel = 'openai/b';
+  await chat._doFetchServerInfo();
+  assert.equal(chat._serverModel, 'openai/a');
+  chat._messages = [{role:'user'}];
+  chat._serverModel = 'openai/b';
+  await chat._doFetchServerInfo();
+  assert.equal(chat._serverModel, 'openai/b');
+  settings['sidex.models.enabled'] = ['openai/a'];
+  await chat._doFetchServerInfo();
+  assert.equal(chat._serverModel, 'openai/a');
+});
+
+test('unavailable or disabled defaults fall back in enabled order and read legacy general preferences', async () => {
+  const models = ['p/a','p/b','p/disabled'].map(id => ({id, name:id, provider:'p'}));
+  const settings = { 'sidex.models.enabled':['p/missing','p/b','p/a'], 'sidex.general.defaultModel':'p/disabled' };
+  const {chat} = harness(models, undefined, settings);
+  await chat._doFetchServerInfo();
+  assert.equal(chat._serverModel, 'p/b');
+  delete settings['sidex.general.defaultModel'];
+  settings['sidex.general'] = {defaultModel:'p/a'};
+  await chat._doFetchServerInfo();
+  assert.equal(chat._serverModel, 'p/a');
 });

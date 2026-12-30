@@ -649,6 +649,22 @@ const SETTINGS_CSS = `
 	letter-spacing: 0.5px;
 }
 
+.sidex-new-models:not(:empty) {
+	max-height: 230px;
+	overflow-y: auto;
+	margin-bottom: 12px;
+	border: 1px solid var(--vscode-focusBorder, #007acc);
+}
+.sidex-new-models .sidex-settings-row {
+	gap: 10px;
+	min-height: 44px;
+	padding: 8px 16px;
+}
+.sidex-new-models .sidex-settings-row-label {
+	flex: 1;
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
 .sidex-models-enabled-list {
 	margin: 0;
 }
@@ -781,6 +797,25 @@ const SETTINGS_CSS = `
 	position: relative;
 	display: inline-block;
 }
+.sidex-settings-row:has(.sidex-default-model) {
+	flex-wrap: wrap;
+	gap: 8px;
+}
+.sidex-default-model {
+	width: clamp(160px, 23vw, 360px);
+}
+.sidex-default-model .sidex-custom-select-text {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.sidex-default-model .sidex-custom-dropdown-menu {
+	overflow-y: auto;
+	max-height: min(320px, 45vh);
+}
+.sidex-default-model .sidex-custom-dropdown-item {
+	flex-shrink: 0;
+}
 .sidex-custom-select-trigger {
 	display: flex;
 	align-items: center;
@@ -911,7 +946,8 @@ export interface DropdownOption {
 export function createCustomDropdown(
 	options: (string | DropdownOption)[],
 	currentValue: string,
-	onChange: (newValue: string) => void
+	onChange: (newValue: string) => void,
+	signal?: AbortSignal
 ): HTMLElement {
 	const container = document.createElement('div');
 	container.className = 'sidex-custom-select-container';
@@ -1038,7 +1074,7 @@ export function createCustomDropdown(
 		container.classList.remove('open');
 		trigger.setAttribute('aria-expanded', 'false');
 	};
-	document.addEventListener('click', globalClickHandler);
+	document.addEventListener('click', globalClickHandler, { signal });
 
 	(container as any).setValue = (val: string) => {
 		const opt = normalizedOpts.find(o => o.value === val);

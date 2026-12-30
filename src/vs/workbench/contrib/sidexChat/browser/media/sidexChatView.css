@@ -2550,3 +2550,50 @@ i.cursor-icon { font-style: normal; }
 .cursor-icon, i.cursor-icon {
 	font-style: normal !important;
 }
+
+/* Provider announcements stay outside the transcript and the send payload. */
+.sc-model-updates:not([hidden]) {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin: 6px 12px;
+	padding: 10px;
+	border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border));
+	border-radius: 8px;
+	color: var(--vscode-foreground);
+	background: var(--vscode-editorWidget-background);
+	font-size: 12px;
+	line-height: 1.5;
+}
+
+.sc-model-updates-info {
+	flex: 1 1 120px;
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.sc-model-updates-info div {
+	color: var(--vscode-descriptionForeground);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.sc-model-updates button {
+	cursor: pointer;
+	border: 0;
+	border-radius: 4px;
+	background: transparent;
+	color: var(--vscode-textLink-foreground);
+	padding: 5px;
+	font: inherit;
+}
+
+.sc-model-updates button.codicon {
+	color: var(--vscode-foreground);
+}
+
+.sc-model-updates button:hover {
+	background: var(--vscode-toolbar-hoverBackground);
+}

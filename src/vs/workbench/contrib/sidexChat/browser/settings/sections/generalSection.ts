@@ -3,6 +3,7 @@
  *  Renders using VS Code settings-editor row structure for 1:1 parity.
  *--------------------------------------------------------------------------------------------*/
 
+import { readModelPreferences } from '../../modelPreferences.js';
 import type { SettingsSection } from '../sidexSettingsPanel.js';
 import { createCustomDropdown } from '../sidexSettingsStyles.js';
 
@@ -12,16 +13,14 @@ interface SettingsData {
 	[key: string]: unknown;
 }
 
-interface ModelOption {
-	value: string;
-	label: string;
-}
-
 export class GeneralSection implements SettingsSection {
 	private _container: HTMLElement | null = null;
 	private _invoke: TauriInvoke;
 	private _settings: SettingsData = {};
-	private _modelOptions: ModelOption[] = [];
+	private _modelRow?: HTMLElement;
+	private _modelRevision = 0;
+	private readonly _onModelsChanged = () => void this._refreshModelRow();
+	private _modelDropdown?: AbortController;
 
 	constructor(invoke: TauriInvoke) {
 		this._invoke = invoke;
@@ -30,20 +29,12 @@ export class GeneralSection implements SettingsSection {
 	async render(container: HTMLElement): Promise<void> {
 		this._container = container;
 
-		if (this._invoke) {
-			try {
-				const data = await this._invoke('settings_get', { section: 'sidex.general' }) as SettingsData | null;
-				if (data) { this._settings = data; }
-			} catch { /* use defaults */ }
-			await this._loadModelOptions();
-		}
-
 		this._createSectionTitle(container, 'General');
-
 		const card = this._createCard(container);
-
-		// 1. Default Model
-		this._addDefaultModelRow(card);
+		this._modelRow = this._createRow(card, 'Default AI Model', 'Loading enabled models…');
+		window.addEventListener('sidex-models-changed', this._onModelsChanged);
+		await this._refreshModelRow();
+		if (!this._container) { return; }
 
 		// 2. Default Agent Mode
 		this._addSelectRow(
@@ -178,54 +169,45 @@ export class GeneralSection implements SettingsSection {
 			'sidex.general.dataSharing', this._getSetting('dataSharing', true) as boolean);
 	}
 
-
-
-	/**
-	 * There is no curated model catalog anymore (see ModelsSection) — a
-	 * default can only be one of the models the user has actually added,
-	 * so this reads the same 'sidex.models.custom' list that section owns
-	 * rather than hardcoding a preset.
-	 */
-	private async _loadModelOptions(): Promise<void> {
-		if (!this._invoke) { return; }
-		try {
-			const raw = await this._invoke('settings_get', { section: 'sidex.models.custom' });
-			const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
-			if (!Array.isArray(arr)) { return; }
-			this._modelOptions = arr
-				.map((entry: string | { id?: string; name?: string }) => {
-					const id = typeof entry === 'string' ? entry : entry?.id;
-					if (!id) { return null; }
-					const name = typeof entry === 'object' ? entry?.name : undefined;
-					return { value: id, label: name ? `${name} (${id})` : id };
-				})
-				.filter((opt): opt is ModelOption => opt !== null);
-		} catch { /* no models configured yet */ }
-	}
-
-	private _addDefaultModelRow(card: HTMLElement): void {
-		if (this._modelOptions.length === 0) {
-			// Nothing to default to until the user adds a model — a dropdown
-			// with no real entries would look broken rather than empty.
-			const row = this._createRow(card, 'Default AI Model', 'Add a model in the Models section to set a default for new conversations.');
+	private async _refreshModelRow(): Promise<void> {
+		const revision = ++this._modelRevision;
+		const { names, enabled, defaultId, general } = await readModelPreferences(this._invoke);
+		if (!this._modelRow || revision !== this._modelRevision) { return; }
+		if (general && typeof general === 'object') { this._settings = general; }
+		const row = this._modelRow;
+		const description = row.querySelector<HTMLElement>('.sidex-settings-row-description')!;
+		const action = row.querySelector<HTMLElement>('.sidex-settings-row-action')!;
+		action.replaceChildren();
+		this._modelDropdown?.abort();
+		if (!enabled?.length || !defaultId) {
+			description.textContent = 'Enable a model in Models to choose a default for new conversations.';
 			this._addButton(row, 'Configure Models', () => {
 				window.dispatchEvent(new CustomEvent('sidex-settings-navigate', { detail: 'models' }));
 			});
 			return;
 		}
 
-		// A blank saved value means "no override" — represent that as its own
-		// option instead of silently defaulting the dropdown to whichever
-		// model happens to be first, which would look chosen without being saved.
-		const options: ModelOption[] = [{ value: '', label: 'No default (use first available)' }, ...this._modelOptions];
-		this._addSelectRow(
-			card,
-			'Default AI Model',
-			'Select which AI model new conversations will start with by default.',
-			options,
-			this._getSetting('defaultModel', '') as string,
-			'sidex.general.defaultModel'
-		);
+		description.textContent = 'Choose an enabled model for new conversations.';
+		const options = enabled.map(id => {
+			const name = names.get(id);
+			return { value: id, label: name && name !== id ? `${name} (${id})` : id };
+		});
+		this._modelDropdown = new AbortController();
+		const picker = createCustomDropdown(options, defaultId, async value => {
+			if (!this._invoke) { return; }
+			picker.inert = true;
+			try {
+				await this._invoke('settings_update', { key: 'sidex.general.defaultModel', value, scope: 'user' });
+				window.dispatchEvent(new CustomEvent('sidex-default-model-changed', { detail: value }));
+			} catch {
+				this._showToast('Could not save the default model. Try again.');
+				await this._refreshModelRow();
+			} finally {
+				picker.inert = false;
+			}
+		}, this._modelDropdown.signal);
+		picker.classList.add('sidex-default-model');
+		action.appendChild(picker);
 	}
 
 	// --- Helpers ---
@@ -332,6 +314,9 @@ export class GeneralSection implements SettingsSection {
 	}
 
 	dispose(): void {
+		window.removeEventListener('sidex-models-changed', this._onModelsChanged);
+		this._modelDropdown?.abort();
+		this._modelRow = undefined;
 		this._container = null;
 	}
 }

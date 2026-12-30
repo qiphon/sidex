@@ -1,0 +1,104 @@
+// Run against the production bundle. Only the native settings and remote catalogs are fixtures.
+import { expect, test } from 'bun:test';
+import { chromium } from 'playwright';
+import { installDesktop } from './workbench.mjs';
+
+async function withModels(check) {
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || Bun.which('chromium') || undefined});
+  try {
+    const page = await browser.newPage({viewport:{width:1440,height:900}});
+    const origin = 'https://tauri.localhost/';
+    await page.route('**/*', route => {
+      const url = new URL(route.request().url());
+      if (!url.href.startsWith(origin)) return route.abort();
+      return route.fulfill({path: 'dist' + (url.pathname === '/' ? '/index.html' : url.pathname)}).catch(() => route.abort());
+    });
+    await page.addInitScript(installDesktop, {folder:'/project', files:[], launches:[]});
+    await page.addInitScript(() => {
+      window.settings = {
+        'sidex.models.enabled':['test/b','test/a'],
+        'sidex.models.custom':[{id:'test/a',name:'Alpha'},'test/c'],
+        'sidex.general.defaultModel':'test/a',
+      };
+      const realTime = Date.now;
+      window.elapsed = 0;
+      Date.now = () => realTime() + window.elapsed;
+      const models = () => ['a','b','c',...(window.elapsed ? ['new'] : [])]
+        .map(id => ({id:'test/'+id,name:id.toUpperCase(),provider:'test'}));
+      window.checks = 0;
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      window.__TAURI_INTERNALS__.invoke = async (cmd, args, options) => {
+        if (cmd === 'settings_get') return window.settings[args.section] ?? null;
+        if (cmd === 'settings_update') {
+          if (window.failEnable && args.key === 'sidex.models.enabled') throw Error('Test save failure');
+          window.settings[args.key] = args.value;
+          return;
+        }
+        if (cmd === 'server_endpoint') return {running:true, port:7433, wsUrl:'ws://127.0.0.1:7433', httpUrl:'http://127.0.0.1:7433'};
+        if (cmd === 'providers_status') return [{id:'test',label:'Test API',enabled:true,configured:true}];
+        if (cmd === 'providers_list_models') { window.checks++; return models(); }
+        if (cmd.startsWith('providers_') || cmd === 'accounts_list') return [];
+        return invoke(cmd,args,options);
+      };
+      const fetch = window.fetch;
+      window.fetch = (input, ...args) => String(input).endsWith('/v1/models')
+        ? Promise.resolve(Response.json(models())) : fetch(input, ...args);
+    });
+    await page.goto(origin,{waitUntil:'domcontentloaded'});
+    await page.waitForFunction(() => window.__sidex_commandService);
+    if (!await page.locator('.sc-model-btn').isVisible()) {
+      await page.evaluate(() => window.__sidex_commandService.executeCommand('workbench.action.toggleSidexChat'));
+    }
+    await page.locator('.sc-model-btn').waitFor({timeout:8000});
+    await check(page);
+  } finally { await browser.close(); }
+}
+
+test('only enabled models are default options and the selected default starts each new chat', () => withModels(async page => {
+  await page.evaluate(() => window.__sidex_commandService.executeCommand('sidex.backup.open'));
+  const general = page.locator('#section-general .sidex-settings-row').first();
+  const trigger = general.locator('.sidex-custom-select-trigger');
+  await trigger.click();
+  expect(await general.getByRole('option').allTextContents()).toEqual(['test/b','Alpha (test/a)']);
+  expect(await trigger.textContent()).toContain('Alpha');
+  await general.getByRole('option',{name:'test/b'}).click();
+  await page.waitForFunction(() => window.settings['sidex.general.defaultModel'] === 'test/b');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.querySelector('.sc-model-menu-item.active')?.dataset.modelId === 'test/b');
+  await page.locator('.sc-model-btn').click();
+  await page.locator('.sc-model-menu-item[data-model-id="test/a"]').click();
+  await page.locator('[title="New Chat"]').first().click();
+  expect(await page.locator('.sc-model-menu-item.active').getAttribute('data-model-id')).toBe('test/b');
+  await page.evaluate(() => window.__sidex_commandService.executeCommand('sidex.backup.open'));
+  await page.locator('#section-models [data-model-id="test/b"] .sidex-settings-toggle').click();
+  await general.getByText('Alpha (test/a)',{exact:true}).first().waitFor();
+  await page.locator('#section-models').getByRole('button',{name:'Disable All'}).click();
+  await general.getByRole('button',{name:'Configure Models'}).waitFor();
+}),90000);
+
+test('a daily change is reviewable from chat and enabling a new model requires a click', () => withModels(async page => {
+  await page.waitForFunction(() => window.checks === 1, null, {timeout:8000});
+  const notice = page.locator('.sc-model-updates');
+  expect(await notice.isVisible()).toBe(false);
+  await page.evaluate(() => {
+    window.elapsed = 86400001;
+    window.dispatchEvent(new Event('focus'));
+  });
+  await notice.waitFor({timeout:5000});
+  expect(await notice.textContent()).toContain('Test API');
+  expect(await notice.textContent()).toContain('test/new');
+  expect(await page.evaluate(() => window.settings['sidex.models.enabled'])).toEqual(['test/b','test/a']);
+  await notice.getByRole('button',{name:'查看模型'}).click();
+  const models = page.locator('#section-models');
+  const enable = models.getByRole('button',{name:'Enable test/new'});
+  await page.evaluate(() => { window.failEnable = true; });
+  await enable.click();
+  await models.getByRole('alert').waitFor({timeout:4000});
+  expect(await models.locator('[data-model-id="test/new"] .sidex-settings-toggle.on').count()).toBe(0);
+  await page.evaluate(() => { window.failEnable = false; });
+  await enable.click();
+  await page.waitForFunction(() => window.settings['sidex.models.enabled'].includes('test/new'));
+  await page.keyboard.press('Escape');
+  await notice.waitFor({state:'hidden'});
+  expect(await page.evaluate(() => window.checks)).toBe(2);
+}),90000);

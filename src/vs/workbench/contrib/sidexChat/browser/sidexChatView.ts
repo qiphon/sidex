@@ -3,6 +3,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import './media/sidexChatView.css';
+import { dismissModelUpdates, observeModelUpdates } from './modelUpdates.js';
 import { ViewPane, IViewPaneOptions } from '../../../browser/parts/views/viewPane.js';
 import * as DOM from '../../../../base/browser/dom.js';
 import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
@@ -125,6 +126,31 @@ export class SidexChatViewPane extends ViewPane {
 </svg>`;
 
 		this._welcomeEl.innerHTML = logoSvg;
+
+		const notice = DOM.append(parent, $('div.sc-model-updates'));
+		notice.setAttribute('role', 'status');
+		this._viewDisposables.add(observeModelUpdates(updates => {
+			notice.replaceChildren();
+			notice.hidden = !updates.length;
+			if (!updates.length) { return; }
+			const ids = updates.flatMap(p => p.ids);
+			const details = DOM.append(notice, $('div.sc-model-updates-info'));
+			const provider = updates.length === 1 ? updates[0].label : `${updates.length} 个服务`;
+			DOM.append(details, $('strong')).textContent = `${provider} 有 ${ids.length} 个新模型`;
+			const summary = DOM.append(details, $('div'));
+			summary.textContent = ids.slice(0, 3).join('、') + (ids.length > 3 ? '…' : '');
+			summary.title = summary.textContent;
+			const review = DOM.append(notice, $('button'));
+			review.textContent = '查看模型';
+			review.onclick = async () => {
+				const { SidexSettingsPanel } = await import('./settings/sidexSettingsPanel.js');
+				SidexSettingsPanel.getInstance().show('models');
+			};
+			const dismiss = DOM.append(notice, $('button.codicon.codicon-close'));
+			dismiss.title = '忽略这些新模型';
+			dismiss.setAttribute('aria-label', dismiss.title);
+			dismiss.onclick = () => dismissModelUpdates(localStorage);
+		}));
 
 		this._input = new ChatInput(this.chatService, this.codeComments, (text, comments) => {
 			this._prepareTurn();
