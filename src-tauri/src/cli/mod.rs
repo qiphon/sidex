@@ -1,4 +1,5 @@
 pub mod args;
+pub(crate) mod focus;
 #[cfg(unix)]
 mod install;
 #[cfg(unix)]

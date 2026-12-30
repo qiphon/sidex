@@ -10,7 +10,7 @@ function run(command, args) {
 }
 try {
   run(process.execPath, ['test', '--max-concurrency', '1', 'tests/highlighting/grammar.test.mjs', 'tests/highlighting/package.test.mjs', 'tests/highlighting/packaged-runtime.test.mjs', 'tests/highlighting/theme-colors.test.mjs', 'tests/highlighting/worker-url.test.mjs', 'tests/cli/entry.test.mjs', 'tests/cli/new-window.test.mjs', 'tests/cli/macos-regression.test.mjs', 'tests/vsix/entry.test.mjs']);
-  for (const name of ['parser', 'install', 'install_path', 'add', 'instance', 'instance_process']) {
+  for (const name of ['parser', 'focus', 'install', 'install_path', 'add', 'instance', 'instance_process']) {
     const output = join(temp, `${name}${process.platform === 'win32' ? '.exe' : ''}`);
     run('rustc', ['--edition', '2021', '--test', `tests/cli/${name}.rs`, '-o', output]);
     run(output, []);

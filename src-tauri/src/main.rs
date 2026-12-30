@@ -148,5 +148,5 @@ Use --reuse-window to open a path in the running editor on macOS or Linux.");
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
 
-    sidex_lib::run();
+    sidex_lib::run_with_startup_focus(desktop_child);
 }

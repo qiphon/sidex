@@ -456,8 +456,12 @@ fn fix_macos_path() {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
-#[allow(clippy::too_many_lines)]
 pub fn run() {
+    run_with_startup_focus(false);
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn run_with_startup_focus(mut focus_on_startup: bool) {
     let application_startup = startup::StartupScope::start("desktop-app");
     // Inherit the user's login-shell PATH before anything (terminals, git,
     // LSP servers, extension hosts) is spawned.
@@ -1190,7 +1194,9 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
-        .run(|app_handle, event| {
+        .run(move |app_handle, event| {
+            cli::focus::on_event(app_handle, &event, &mut focus_on_startup);
+
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Opened { ref urls } = event {
                 for url in urls {

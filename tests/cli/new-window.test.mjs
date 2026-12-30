@@ -14,6 +14,7 @@ test('shell launches return the terminal while the desktop keeps the requested p
   const release = join(dir, 'close');
   const done = join(dir, 'done');
   const detached = join(dir, 'detached');
+  const focus = join(dir, 'focus');
   mkdirSync(project);
   writeFileSync(source, '');
   if (process.platform !== 'win32') {
@@ -39,7 +40,9 @@ test('shell launches return the terminal while the desktop keeps the requested p
       }
     }
     #[cfg(unix)] extern "C" { pub fn setsid() -> i32; fn getsid(pid: i32) -> i32; }
-    pub fn run() {
+    pub fn run() { run_with_startup_focus(false); }
+    pub fn run_with_startup_focus(focus: bool) {
+      if focus { std::fs::write(std::env::var_os("FOCUS").unwrap(), "").unwrap(); }
       eprintln!("desktop startup");
       #[cfg(unix)]
       if unsafe { getsid(0) } == std::process::id() as i32 {
@@ -52,7 +55,7 @@ test('shell launches return the terminal while the desktop keeps the requested p
       }
     }`);
     const lib = join(dir, 'libfixture.rlib');
-    const env = { ...process.env, CARGO_PKG_VERSION: '0.0.0', OPENED: state, CLOSE: release, DETACHED: detached };
+    const env = { ...process.env, CARGO_PKG_VERSION: '0.0.0', OPENED: state, CLOSE: release, DETACHED: detached, FOCUS: focus };
     for (const args of [
       ['--crate-type=rlib', fixture, '-o', lib],
       ['src-tauri/src/main.rs', '--extern', 'sidex_lib=' + lib, '--extern', 'libc=' + lib, '-o', launcher],
@@ -71,6 +74,7 @@ test('shell launches return the terminal while the desktop keeps the requested p
     for (const [binary, args, expected] of cases) {
       rmSync(done, { force: true });
       rmSync(detached, { force: true });
+      rmSync(focus, { force: true });
       rmSync(state, { force: true });
       rmSync(release, { force: true });
       const proc = Bun.spawn([binary, ...args], { cwd: project, env, stdout: 'pipe', stderr: 'pipe' });
@@ -93,6 +97,7 @@ test('shell launches return the terminal while the desktop keeps the requested p
         for (let i = 0; i < 100 && !existsSync(done); i++) await Bun.sleep(20);
         expect(existsSync(done)).toBe(true);
       }
+      expect(existsSync(focus)).toBe(true);
     }
     const invalid = Bun.spawnSync([launcher, '-n', 'missing'], { cwd: project, env });
     expect(invalid.exitCode).toBe(2);

@@ -27,3 +27,8 @@ test('running desktop instance receives launch requests and adds a folder withou
   assert.match(contribution, /IWorkspaceEditingService/);
   assert.match(contribution, /\.addFolders\(/);
 });
+
+test('desktop startup handles the CLI focus request in the native event loop', () => {
+  const lib = read('src-tauri/src/lib.rs');
+  assert.match(lib, /\.run\(move \|app_handle, event\| \{\s*cli::focus::on_event\(app_handle, &event, &mut focus_on_startup\);/);
+});
