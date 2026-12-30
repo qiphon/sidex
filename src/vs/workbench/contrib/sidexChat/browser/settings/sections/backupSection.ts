@@ -52,7 +52,7 @@ export class BackupSection implements SettingsSection {
 		account.appendChild(fileLogin);
 		const fileHint = document.createElement('div');
 		fileHint.className = 'sidex-settings-row-description';
-		fileHint.textContent = '可选 AutoBackup 加密导出文件，或含 appKey、secretKey 和可选 appName 的 JSON。仅选择可信文件。未包含登录令牌时将打开百度授权页。也可在下方手动输入应用凭据。';
+		fileHint.textContent = '可选 AutoBackup 加密导出文件，或含 appKey、secretKey 和可选 appName 的 JSON。仅选择可信文件。没有有效登录令牌时将提示使用设备码授权。也可在下方手动输入应用凭据。';
 		account.appendChild(fileHint);
 		let appName = 'sidex';
 		const appKey = document.createElement('input');
@@ -117,43 +117,83 @@ export class BackupSection implements SettingsSection {
 				await api.forgetApp(); appKey.value = ''; secretKey.value = ''; list.replaceChildren(); cursor = undefined;
 			}
 		});
-		const login = async (standard: boolean) => {
-			if (standard && !window.confirm('标准授权可能允许访问应用目录以外的网盘文件。SideX 仅使用备份目录。是否继续？')) { return; }
+		const login = async (mode: 'device' | 'directory' | 'standard') => {
+			const device = mode === 'device';
+			if (mode === 'standard' && !window.confirm('标准授权可能允许访问应用目录以外的网盘文件。SideX 仅使用备份目录。是否继续？')) { return; }
 			const dialog = document.createElement('dialog');
 			dialog.style.cssText = 'max-width:460px;padding:24px;border:1px solid var(--vscode-widget-border);background:var(--vscode-editor-background);color:var(--vscode-editor-foreground)';
 			const heading = document.createElement('h2'); heading.textContent = '登录百度网盘';
-			const instructions = document.createElement('p'); instructions.textContent = `请在这台电脑的浏览器中登录百度网盘，授权访问 /apps/${appName}，然后返回 SideX。`;
+			const instructions = document.createElement('p');
+			instructions.textContent = device
+				? `打开百度授权页，输入下方设备码并确认授权。设备码授权可能允许访问应用目录之外的文件，SideX 仅使用 /apps/${appName} 下的备份目录。`
+				: `请在这台电脑的浏览器中登录百度网盘，授权访问 /apps/${appName}，然后返回 SideX。`;
 			const message = document.createElement('p'); message.setAttribute('role', 'status'); message.textContent = '正在准备授权…';
-			const reopen = document.createElement('button'); reopen.textContent = '重新打开百度登录页'; reopen.disabled = true;
+			const open = document.createElement('button');
+			open.textContent = device ? '打开百度授权页' : '重新打开百度登录页';
+			open.disabled = true;
 			const cancel = document.createElement('button'); cancel.textContent = '取消登录';
 			dialog.setAttribute('aria-label', heading.textContent);
 			const actions = document.createElement('div');
 			actions.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;margin-top:16px';
-			reopen.className = 'monaco-button'; cancel.className = 'monaco-button secondary';
-			reopen.style.width = cancel.style.width = 'auto';
-			actions.append(reopen, cancel);
+			open.className = 'monaco-button'; cancel.className = 'monaco-button secondary';
+			open.style.width = cancel.style.width = 'auto';
+			actions.append(open, cancel);
 			dialog.append(heading, instructions, message, actions); container.appendChild(dialog);
 			let cancelled = false; let id: string | undefined; let completed = false;
-			const stop = () => { cancelled = true; if (id) { void api.cancelAuth(id).catch(() => {}); } if (dialog.open) { dialog.close(); } };
+			let wake: (() => void) | undefined;
+			const stop = () => {
+				cancelled = true;
+				wake?.();
+				if (dialog.open) { dialog.close(); }
+			};
 			this.cancelLogin = stop;
 			cancel.onclick = stop; dialog.addEventListener('cancel', event => { event.preventDefault(); stop(); });
 			try {
 				dialog.showModal();
-				const a = await api.beginAuth(standard);
+				const a = device ? await api.beginDeviceAuth() : await api.beginAuth(mode === 'standard');
 				if (typeof a.attemptId !== 'string' || !a.attemptId) { throw new Error('无效的授权会话'); }
 				id = a.attemptId;
 				if (cancelled || this.disposed) { return; }
-				await api.openAuth(id);
-				reopen.disabled = false; reopen.onclick = () => { if (id && !cancelled) { void api.openAuth(id).catch(() => { message.textContent = '无法打开登录页，请重试。'; }); } };
-				message.textContent = standard ? '等待百度标准授权…' : '等待百度目录授权。如果网页提示“操作失败”，请取消登录后选择“使用标准授权登录”。';
-				for (let i = 0; i < 120; i++) {
-					await new Promise<void>(resolve => setTimeout(resolve, 3000));
+				if (device) {
+					if (typeof a.userCode !== 'string' || !a.userCode) { throw new Error('未获取到百度设备码，请重试。'); }
+					const code = document.createElement('code');
+					code.textContent = a.userCode;
+					code.style.cssText = 'font-size:22px;letter-spacing:2px;user-select:all;-webkit-user-select:all';
+					const copy = document.createElement('button');
+					copy.className = 'monaco-button secondary';
+					copy.style.cssText = 'width:auto;margin-left:12px';
+					copy.textContent = '复制设备码';
+					copy.onclick = async () => {
+						try { await navigator.clipboard.writeText(code.textContent!); copy.textContent = '已复制'; }
+						catch { message.textContent = '请选中设备码手动复制。'; }
+					};
+					message.before(code, copy);
+					message.textContent = '等待授权，完成后会自动连接。请勿向他人提供设备码。';
+				} else {
+					await api.openAuth(id);
+					message.textContent = '等待授权。若百度提示回调地址错误，请取消后选择“登录百度网盘”使用设备码。';
+				}
+				open.disabled = false;
+				open.onclick = () => {
+					if (id && !cancelled) {
+						void api.openAuth(id).catch(() => {
+							message.textContent = device ? '无法打开浏览器，请手动访问 https://openapi.baidu.com/device 并输入设备码。' : '无法打开登录页，请重试。';
+						});
+					}
+				};
+				// The native session owns the expiry and Baidu's minimum polling interval.
+				let delay = a.retryAfterMs;
+				while (!cancelled && !this.disposed) {
+					await new Promise<void>(resolve => {
+						const timer = setTimeout(resolve, typeof delay === 'number' ? Math.max(1000, delay) : 3000);
+						wake = () => { clearTimeout(timer); resolve(); };
+					});
 					if (cancelled || this.disposed) { return; }
 					const result = await api.pollAuth(id);
 					if (result.linked === true) { completed = true; return; }
 					if (result.state !== 'pending') { throw new Error('授权未完成，请重新登录'); }
+					delay = result.retryAfterMs;
 				}
-				throw new Error('授权等待超时，请重新登录');
 			} finally {
 				if (!completed && id) { await api.cancelAuth(id).catch(() => {}); }
 				if (dialog.open) { dialog.close(); } dialog.remove(); this.cancelLogin = undefined;
@@ -167,13 +207,21 @@ export class BackupSection implements SettingsSection {
 			if (this.disposed || result.cancelled) { return; }
 			appKey.value = ''; secretKey.value = ''; list.replaceChildren(); cursor = undefined;
 			await refresh();
-			if (result.linked !== true) { await login(false); }
+			if (result.linked !== true) { await login('device'); }
 		}, undefined, fileLogin);
-		button('登录百度网盘', () => login(false), 'login');
-		button('使用标准授权登录', () => login(true), 'login');
+		button('登录百度网盘', () => login('device'), 'login');
+		const alternatives = document.createElement('details');
+		alternatives.style.width = '100%';
+		const summary = document.createElement('summary');
+		summary.textContent = '其他登录方式（需要配置回调地址）';
 		const hint = document.createElement('p');
-		hint.textContent = '若目录授权页提示“操作失败”，请取消登录后尝试标准授权。标准授权可能允许访问应用目录之外的文件。';
-		account.appendChild(hint);
+		hint.textContent = '如需将权限限定在应用目录，可选择目录授权。两种方式均需应用维护者配置本机回调。若出现 redirect_uri_mismatch，请使用上方的设备码登录。';
+		const methods = document.createElement('div');
+		methods.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px';
+		button('使用目录授权登录', () => login('directory'), 'login', methods);
+		button('使用标准授权登录', () => login('standard'), 'login', methods);
+		alternatives.append(summary, hint, methods);
+		account.appendChild(alternatives);
 		button('设置备份密码', async () => {
 			if (!window.confirm('请妥善保存备份密码。更换密码后，旧备份仍需使用原密码才能恢复。')) { return; }
 			const value = key.value; key.value = ''; await api.configureKey(value);

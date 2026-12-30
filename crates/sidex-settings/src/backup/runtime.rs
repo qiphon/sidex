@@ -1,5 +1,6 @@
 //! Desktop orchestration. Credentials are delegated to an OS-backed vault.
-use super::loopback::{Attempt, REDIRECT};
+use super::device;
+use super::loopback::{self, REDIRECT};
 use super::{
     baidu::{plan_upload, validate_grant, BaiduClient, ReqwestTransport},
     scheduler::{BackupScheduler, Decision, Trigger},
@@ -14,6 +15,7 @@ use super::{
     login::{self, AppCredentials},
 };
 use serde_json::{json, Value};
+use std::time::Instant;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -101,6 +103,20 @@ impl Drop for RestorePending {
         }
     }
 }
+enum AuthAttempt {
+    Browser(loopback::Attempt),
+    Device(device::Attempt),
+}
+
+impl AuthAttempt {
+    fn id(&self) -> &str {
+        match self {
+            Self::Browser(a) => &a.id,
+            Self::Device(a) => &a.id,
+        }
+    }
+}
+
 pub struct BackupRuntime {
     root: PathBuf,
     vault: Box<dyn Vault>,
@@ -109,7 +125,7 @@ pub struct BackupRuntime {
     persisted: Value,
     scheduler: BackupScheduler,
     account: Option<String>,
-    attempt: Option<Attempt>,
+    attempt: Option<AuthAttempt>,
     error: Option<String>,
     restore: Option<RestorePending>,
 }
@@ -500,21 +516,69 @@ impl BackupRuntime {
         self.app_name()?;
         let creds = self.credentials()?;
         self.attempt = None;
-        let attempt = Attempt::start(&creds.app_key, standard)?;
+        let attempt = loopback::Attempt::start(&creds.app_key, standard)?;
         let id = attempt.id.clone();
-        self.attempt = Some(attempt);
+        self.attempt = Some(AuthAttempt::Browser(attempt));
         Ok(json!({"attemptId":id}))
     }
+    pub fn begin_device_auth(&mut self) -> Result<Value, String> {
+        self.begin_device_with(device::send)
+    }
+
+    fn begin_device_with(
+        &mut self,
+        send: impl FnOnce(reqwest::blocking::RequestBuilder) -> device::Reply,
+    ) -> Result<Value, String> {
+        self.app_name()?;
+        let creds = self.credentials()?;
+        self.attempt = None;
+        let (attempt, display) = device::Attempt::start(&creds.app_key, send)?;
+        self.attempt = Some(AuthAttempt::Device(attempt));
+        Ok(display)
+    }
+
     pub fn auth_url(&self, id: &str) -> Result<String, String> {
-        self.attempt
-            .as_ref()
-            .filter(|a| a.id == id && std::time::Instant::now() < a.deadline)
-            .map(|a| a.url.to_string())
-            .ok_or("授权会话已过期".into())
+        let now = Instant::now();
+        match self.attempt.as_ref().filter(|a| a.id() == id) {
+            Some(AuthAttempt::Browser(a)) if now < a.deadline => Ok(a.url.to_string()),
+            Some(AuthAttempt::Device(a)) if now < a.deadline => Ok(device::PAGE.into()),
+            _ => Err("授权会话已过期".into()),
+        }
     }
     pub fn cancel_auth(&mut self, id: &str) {
-        if self.attempt.as_ref().is_some_and(|a| a.id == id) {
+        if self.attempt.as_ref().is_some_and(|a| a.id() == id) {
             self.attempt = None;
+        }
+    }
+
+    fn poll_device_with(
+        &mut self,
+        id: &str,
+        now: Instant,
+        send: impl FnOnce(reqwest::blocking::RequestBuilder) -> device::Reply,
+        verify: impl FnOnce(&str, &str) -> Result<String, String>,
+    ) -> Result<Value, String> {
+        let Some(AuthAttempt::Device(mut attempt)) = self
+            .attempt
+            .take_if(|a| matches!(a, AuthAttempt::Device(d) if d.id == id))
+        else {
+            return Err("无效的授权会话".into());
+        };
+        match attempt.poll(now, &self.credentials()?, send)? {
+            device::Poll::Pending(status) => {
+                self.attempt = Some(AuthAttempt::Device(attempt));
+                Ok(status)
+            }
+            device::Poll::Granted(data) => {
+                let auth = Self::local_token(&data)?;
+                let account = verify(&auth.access_token, &self.app_name()?)?;
+                self.store_grant(
+                    account,
+                    &auth.access_token,
+                    data["refresh_token"].as_str().filter(|s| !s.is_empty()),
+                    auth.expires_at_ms,
+                )
+            }
         }
     }
 
@@ -576,11 +640,18 @@ impl BackupRuntime {
     }
 
     pub fn poll_auth(&mut self, id: &str) -> Result<Value, String> {
-        let attempt = self
-            .attempt
-            .as_ref()
-            .filter(|a| a.id == id)
-            .ok_or("无效的授权会话")?;
+        let attempt = match self.attempt.as_ref().filter(|a| a.id() == id) {
+            Some(AuthAttempt::Browser(a)) => a,
+            Some(AuthAttempt::Device(_)) => {
+                return self.poll_device_with(
+                    id,
+                    Instant::now(),
+                    device::send,
+                    Self::verify_account,
+                );
+            }
+            None => return Err("无效的授权会话".into()),
+        };
         let code = match attempt.poll() {
             Ok(None) => return Ok(json!({"linked":false,"state":"pending"})),
             Ok(Some(code)) => code,
@@ -918,6 +989,145 @@ mod baidu_config_tests {
             Ok(())
         }
     }
+    fn start_device(r: &mut BackupRuntime) -> String {
+        r.configure_app("test+app", "secret-123").unwrap();
+        let response = r
+            .begin_device_with(|request| {
+                let request = request.build().unwrap();
+                assert_eq!(request.method(), reqwest::Method::GET);
+                let url = request.url();
+                assert_eq!(url.host_str(), Some("openapi.baidu.com"));
+                assert_eq!(url.path(), "/oauth/2.0/device/code");
+                assert!(!url.as_str().contains("secret-123"));
+                let params: BTreeMap<_, _> = url.query_pairs().collect();
+                assert_eq!(params["client_id"], "test+app");
+                assert_eq!(params["response_type"], "device_code");
+                assert_eq!(params["scope"], "basic,netdisk");
+                assert!(!params.contains_key("redirect_uri"));
+                Ok((
+                    200,
+                    json!({"device_code":"private+code", "user_code":"AB12-CD34",
+                "expires_in":600, "interval":7, "verification_url":"https://example.invalid"}),
+                ))
+            })
+            .unwrap();
+        let id = response["attemptId"].as_str().unwrap();
+        assert_eq!(
+            response,
+            json!({"attemptId":id,"userCode":"AB12-CD34","retryAfterMs":7000})
+        );
+        assert_eq!(r.auth_url(id).unwrap(), "https://openapi.baidu.com/device");
+        id.to_owned()
+    }
+
+    #[test]
+    fn device_login_uses_no_redirect_and_verifies_account_before_linking() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = BackupRuntime::new(dir.path().into(), Box::<Memory>::default());
+        let id = start_device(&mut r);
+        assert!(r.poll_auth("other").is_err());
+        let at = Instant::now();
+        let early = r
+            .poll_device_with(&id, at, |_| panic!("early request"), |_, _| unreachable!())
+            .unwrap();
+        assert_eq!(early["state"], "pending");
+        let pending = r
+            .poll_device_with(
+                &id,
+                at + Duration::from_secs(8),
+                |_| Ok((400, json!({"error":"authorization_pending"}))),
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(pending["retryAfterMs"], 7000);
+        let slower = r
+            .poll_device_with(
+                &id,
+                at + Duration::from_secs(16),
+                |_| Ok((400, json!({"error":"slow_down"}))),
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(slower["retryAfterMs"], 12000);
+        assert!(r.grant().is_err());
+        let linked = r.poll_device_with(&id, at + Duration::from_secs(30), |request| {
+            let request = request.build().unwrap();
+            assert_eq!(request.method(), reqwest::Method::POST);
+            assert_eq!(request.url().as_str(),"https://openapi.baidu.com/oauth/2.0/token");
+            let fields: BTreeMap<_,_> = url::form_urlencoded::parse(request.body().unwrap().as_bytes().unwrap()).collect();
+            assert_eq!(fields["grant_type"], "device_token");
+            assert_eq!(fields["code"], "private+code");
+            assert_eq!(fields["client_id"], "test+app");
+            assert_eq!(fields["client_secret"], "secret-123");
+            assert!(!fields.contains_key("redirect_uri"));
+            Ok((200,json!({"access_token":"access-example","refresh_token":"refresh-example","expires_in":3600,"scope":"basic netdisk"})))
+        }, |access, _| { assert_eq!(access, "access-example"); Ok("12345".into()) }).unwrap();
+        assert_eq!(linked["linked"], true);
+        assert_eq!(r.grant().unwrap()["refreshToken"], "refresh-example");
+        assert!(r.poll_auth(&id).is_err());
+        let state = std::fs::read_to_string(dir.path().join("backup/state.json")).unwrap();
+        for secret in [
+            "access-example",
+            "refresh-example",
+            "private+code",
+            "AB12-CD34",
+            "secret-123",
+        ] {
+            assert!(!state.contains(secret));
+            assert!(!linked.to_string().contains(secret));
+        }
+    }
+
+    #[test]
+    fn device_login_handles_cancellation_expiry_denial_and_invalid_responses() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = BackupRuntime::new(dir.path().into(), Box::<Memory>::default());
+        let id = start_device(&mut r);
+        r.cancel_auth(&id);
+        assert!(r.auth_url(&id).is_err());
+        assert!(r.poll_auth(&id).is_err());
+        assert!(r
+            .begin_device_with(|_| Ok((200, json!({"user_code":"ABCD","expires_in":60}))))
+            .is_err());
+        let id = start_device(&mut r);
+        assert!(r
+            .poll_device_with(
+                &id,
+                Instant::now() + Duration::from_secs(610),
+                |_| panic!("expired request"),
+                |_, _| unreachable!()
+            )
+            .is_err());
+        for (status, response) in [
+            (
+                400,
+                json!({"error":"access_denied","error_description":"private"}),
+            ),
+            (400, json!({"error":"expired_token"})),
+            (
+                200,
+                json!({"access_token":"private","expires_in":3600,"scope":"basic"}),
+            ),
+            (
+                200,
+                json!({"access_token":"private","expires_in":3600,"scope":"basic netdisk"}),
+            ),
+        ] {
+            let id = start_device(&mut r);
+            let result = r.poll_device_with(
+                &id,
+                Instant::now() + Duration::from_secs(10),
+                |_| Ok((status, response)),
+                |_, _| Err("directory denied".into()),
+            );
+            assert!(!result.unwrap_err().contains("private"));
+            assert!(r.poll_auth(&id).is_err());
+            assert!(r.grant().is_err());
+        }
+    }
+
     #[test]
     fn imported_session_must_be_verified_and_directory_session_cannot_refresh() {
         let temp = tempfile::tempdir().unwrap();

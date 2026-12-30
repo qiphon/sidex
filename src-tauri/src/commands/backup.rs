@@ -158,9 +158,17 @@ pub async fn backup_forget_app(app: AppHandle) -> Result<(), String> {
     call(app, |r| r.forget_app()).await
 }
 #[tauri::command]
-pub async fn backup_begin_auth(app: AppHandle, standard: Option<bool>) -> Result<Value, String> {
+pub async fn backup_begin_auth(
+    app: AppHandle,
+    standard: Option<bool>,
+    device: Option<bool>,
+) -> Result<Value, String> {
     call(app, move |r| {
-        r.begin_auth_with_mode(standard.unwrap_or(false))
+        if device == Some(true) {
+            r.begin_device_auth()
+        } else {
+            r.begin_auth_with_mode(standard.unwrap_or(false))
+        }
     })
     .await
 }

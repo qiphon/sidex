@@ -1,4 +1,5 @@
 pub mod baidu;
+mod device;
 pub mod full;
 mod login;
 pub mod runtime;

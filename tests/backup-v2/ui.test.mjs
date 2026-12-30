@@ -86,3 +86,14 @@ test('native backup pickers return only login state and selected local options',
     ['backup_set_options',{settings:true,extensions:true,intervalMinutes:32}],
   ]);
 });
+
+test('device login only exposes the user-facing code and safe polling metadata', async () => {
+  const calls = [];
+  const api = new BackupPlatformClient(async (cmd,args) => {
+    calls.push([cmd,args]);
+    return { attemptId:'device-1', userCode:'ABCD1234', retryAfterMs:5000, deviceCode:'private', url:'private', accessToken:'private' };
+  });
+  assert.deepEqual(await api.beginDeviceAuth(), { attemptId:'device-1', userCode:'ABCD1234', retryAfterMs:5000 });
+  assert.deepEqual(await api.pollAuth('device-1'), { retryAfterMs:5000 });
+  assert.deepEqual(calls, [['backup_begin_auth',{device:true}], ['backup_poll_auth',{attemptId:'device-1'}]]);
+});
