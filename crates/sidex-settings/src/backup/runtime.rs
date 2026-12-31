@@ -22,8 +22,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub enum StatusError {
+    Locked,
+    Unavailable,
+}
+
 pub trait Vault: Send {
     fn get(&self, key: &str) -> Result<Option<String>, String>;
+    /// Reading the settings page must not launch an authorization dialog.
+    fn get_silent(&self, key: &str) -> Result<Option<String>, StatusError> {
+        self.get(key).map_err(|_| StatusError::Unavailable)
+    }
     fn set(&self, key: &str, value: &str) -> Result<(), String>;
     fn delete(&self, key: &str) -> Result<(), String>;
 }
@@ -407,7 +416,10 @@ impl BackupRuntime {
         Ok(UploadTarget::Baidu { client, app })
     }
     fn app_name(&self) -> Result<String, String> {
-        if let Some(name) = self.credentials()?.app_name {
+        Self::application_directory(self.credentials()?)
+    }
+    fn application_directory(credentials: AppCredentials) -> Result<String, String> {
+        if let Some(name) = credentials.app_name {
             return Self::registered_app_name(Some(name));
         }
         Self::default_name()
@@ -527,7 +539,10 @@ impl BackupRuntime {
         self.check_provider("baidu")?;
         let account = self.account.as_deref().ok_or("请先登录百度网盘")?;
         let raw = self.vault.get("grant")?.ok_or("请先登录百度网盘")?;
-        let grant: Value = serde_json::from_str(&raw).map_err(|_| "请重新登录百度网盘")?;
+        Self::validate_grant_record(&raw, account)
+    }
+    fn validate_grant_record(raw: &str, account: &str) -> Result<Value, String> {
+        let grant: Value = serde_json::from_str(raw).map_err(|_| "请重新登录百度网盘")?;
         if grant["account"].as_str() != Some(account)
             || grant["accessToken"].as_str().is_none_or(str::is_empty)
             || grant["mode"] != "loopback"
@@ -623,32 +638,78 @@ impl BackupRuntime {
         Ok(dir)
     }
     pub fn status(&self) -> Value {
-        let baidu = self.provider == Provider::Baidu;
-        let app_name = self.app_name().ok();
-        let configured = !baidu || app_name.is_some();
-        let label = if baidu {
-            self.grant().ok().and(self.account.as_ref()).map(|id| {
-                let end: String = id
-                    .chars()
-                    .rev()
-                    .take(4)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                format!("百度网盘 · {end}")
-            })
-        } else {
-            self.profile().ok().map(|p| p.label().to_owned())
+        self.status_with_unlock(false)
+    }
+
+    pub fn status_with_unlock(&self, unlock: bool) -> Value {
+        let read = |slot: &str| {
+            if unlock {
+                self.vault.get(slot).map_err(|_| StatusError::Locked)
+            } else {
+                self.vault.get_silent(slot)
+            }
         };
+        match self.read_status(read) {
+            Ok(status) => status,
+            Err(StatusError::Locked) => json!({"provider": self.provider, "state": "locked"}),
+            Err(StatusError::Unavailable) => json!({
+                "provider": self.provider, "state": "unavailable", "enabled": false, "cloudAvailable": false
+            }),
+        }
+    }
+
+    fn read_status(
+        &self,
+        read: impl Fn(&str) -> Result<Option<String>, StatusError>,
+    ) -> Result<Value, StatusError> {
+        // Read each required vault entry at most once. In particular, don't
+        // request the backup password until a matching account is present.
+        let baidu = self.provider == Provider::Baidu;
+        let mut app_name = None;
+        let (label, key_slot) = if baidu {
+            app_name = read("oauth-app")?
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .and_then(|app| Self::application_directory(app).ok());
+            let label = if let Some(account) = &self.account {
+                read("grant")?
+                    .and_then(|raw| Self::validate_grant_record(&raw, account).ok())
+                    .map(|_| {
+                        let end: String = account
+                            .chars()
+                            .rev()
+                            .take(4)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect();
+                        format!("百度网盘 · {end}")
+                    })
+            } else {
+                None
+            };
+            (label, "key".to_owned())
+        } else {
+            let profile = read(self.provider.slot())?
+                .and_then(|raw| serde_json::from_str::<Profile>(&raw).ok());
+            match profile {
+                Some(p) => (
+                    Some(p.label().to_owned()),
+                    format!("key-{}", p.identity(self.provider)),
+                ),
+                None => (None, String::new()),
+            }
+        };
+        let configured = !baidu || app_name.is_some();
         let linked = label.is_some();
-        json!({
+        let key_configured =
+            linked && read(&key_slot)?.is_some_and(|s| (8..=1024).contains(&s.len()));
+        Ok(json!({
             "provider":self.provider, "linked":linked, "appName":app_name, "accountLabel":label,
             "enabled":linked && self.scheduler.enabled(), "state":if linked {"idle"}else{"login_required"},
-            "cloudAvailable":configured, "authConfigured":configured, "keyConfigured":self.key().is_ok(),
+            "cloudAvailable":configured, "authConfigured":configured, "keyConfigured":key_configured,
             "schemaVersion":2, "lastSuccessMs":if linked {self.scheduler.last_success_ms()}else{None},
             "errorCode":self.error
-        })
+        }))
     }
     pub fn begin_auth(&mut self) -> Result<Value, String> {
         self.begin_auth_with_mode(false)

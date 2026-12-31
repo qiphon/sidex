@@ -24,10 +24,26 @@ export class BackupPlatformClient {
 	private selected(cmd: string, args?: Fields) {
 		return this.invoke(cmd, this.provider ? { ...args, provider: this.provider } : args);
 	}
-	async status() {
-		const result = pick(await this.invoke('backup_status'), ['provider', 'linked', 'enabled', 'state', 'lastSuccessMs', 'accountLabel', 'appName', 'errorCode', 'cloudAvailable', 'schemaVersion', 'keyConfigured', 'authConfigured']);
-		this.provider = typeof result.provider === 'string' ? result.provider : undefined;
-		return result;
+	async status(unlock = false) {
+		// A native credential service may never reply. Only the winning response
+		// can select a provider, including after a timeout and a successful retry.
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			const response = await Promise.race([
+				this.invoke('backup_status', unlock ? { unlock: true } : undefined),
+				new Promise<never>((_, reject) => {
+					timer = setTimeout(() => reject(new Error('读取备份状态超时，请检查系统凭据库后重试。')), unlock ? 60000 : 8000);
+				})
+			]);
+			const result = pick(response, ['provider', 'linked', 'enabled', 'state', 'lastSuccessMs', 'accountLabel', 'appName', 'errorCode', 'cloudAvailable', 'schemaVersion', 'keyConfigured', 'authConfigured']);
+			if (result.state === 'unavailable') {
+				throw new Error('无法读取备份状态，请稍后重试。');
+			}
+			this.provider = typeof result.provider === 'string' ? result.provider : undefined;
+			return result;
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 	async selectProvider(provider: string) {
 		await this.invoke('backup_select_provider', { provider });

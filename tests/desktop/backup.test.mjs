@@ -32,7 +32,12 @@ async function withBackup(check) {
           case 'backup_configure_app': appName = args.appName; return;
           case 'backup_select_provider': provider = args.provider; linked = false; return;
           case 'backup_connect_webdav': linked = true; return;
-          case 'backup_status': return { provider, appName, linked, authConfigured:true, cloudAvailable:linked, keyConfigured:linked };
+          case 'backup_status':
+            if (window.stallStatus) return new Promise(resolve => { window.resumeStatus = resolve; });
+            if (window.locked && !args?.unlock) return { provider, state:'locked' };
+            if (window.locked && !window.allowUnlock) throw '未能解锁备份凭据，请重试。';
+            if (window.locked) { linked = true; window.locked = false; }
+            return { provider, appName, linked, authConfigured:true, cloudAvailable:linked, keyConfigured:linked };
           case 'backup_options': return options;
           case 'backup_coverage': return { schemaVersion:2, categories:[{id:'extensions', count:3, bytes:500}], excluded:2 };
           case 'backup_run_now': return { state:'success', excluded:1 };
@@ -232,4 +237,43 @@ test('cloud backup switches providers, clears credentials and retains the Baidu 
   await button('登录百度网盘').waitFor({timeout:3000});
   expect(await button('恢复').count()).toBe(0);
   expect(await endpoint.isVisible()).toBe(false);
+}),60000);
+
+test('refresh reads status once and recovers after a stalled or late native response', () => withBackup(async ({page, box, button}) => {
+  const refresh = button('刷新状态');
+  await box.getByText(/请先登录百度网盘/).first().waitFor();
+  await page.evaluate(() => { window.calls.length = 0; });
+  await refresh.click();
+  await box.getByText(/请先登录百度网盘/).first().waitFor();
+  expect(await page.evaluate(() => window.calls.filter(([c]) => c === 'backup_status').length)).toBe(1);
+
+  await page.evaluate(() => { window.stallStatus = true; });
+  await refresh.click();
+  expect(await refresh.isDisabled()).toBe(true);
+  await box.getByText(/状态.*超时/).first().waitFor({timeout:12000});
+  expect(await refresh.isEnabled()).toBe(true);
+  await page.evaluate(() => { window.stallStatus = false; });
+  await refresh.click();
+  await box.getByText(/请先登录百度网盘/).first().waitFor({timeout:2000});
+  await page.evaluate(() => window.resumeStatus({provider:'webdav', linked:true, accountLabel:'obsolete'}));
+  expect(await box.getByRole('combobox', { name:'备份服务' }).inputValue()).toBe('baidu');
+  expect(await box.innerText()).not.toContain('obsolete');
+  await button('选择配置文件登录').click();
+  await box.getByText(/已连接/).first().waitFor({timeout:2000});
+}),60000);
+
+test('locked backup credentials require a separate explicit action and a denied read can be retried', () => withBackup(async ({page, box, button}) => {
+  await box.getByText(/请先登录百度网盘/).first().waitFor();
+  await page.evaluate(() => { window.locked = true; });
+  await button('刷新状态').click();
+  const unlock = button('解锁备份凭据');
+  await unlock.waitFor({timeout:2000});
+  expect(await page.evaluate(() => window.calls.some(([cmd,args]) => cmd === 'backup_status' && args?.unlock))).toBe(false);
+  await unlock.click();
+  await box.getByText(/未能解锁/).first().waitFor({timeout:2000});
+  await page.evaluate(() => { window.allowUnlock = true; });
+  await unlock.click();
+  await box.getByText(/已连接/).first().waitFor({timeout:2000});
+  expect(await unlock.isVisible()).toBe(false);
+  expect(await button('立即备份').isEnabled()).toBe(true);
 }),60000);

@@ -36,6 +36,9 @@ pub enum StorageError {
     #[error("macOS Keychain authorization required")]
     Locked,
 
+    #[error("keyring busy")]
+    Busy,
+
     #[error("value missing")]
     Missing,
 }
@@ -49,38 +52,45 @@ struct Access {
 
 // SecKeychainSetUserInteractionAllowed is process-wide. Other Keychain
 // operations (including backups) must not run inside the silent read scope.
+#[cfg(target_os = "macos")]
+static KEYRING: Mutex<()> = Mutex::new(());
+
 pub fn with_keyring<T>(operation: impl FnOnce() -> T) -> T {
     #[cfg(target_os = "macos")]
-    let _guard = {
-        static ACCESS: Mutex<()> = Mutex::new(());
-        ACCESS.lock()
-    };
+    let _guard = KEYRING.lock();
     operation()
 }
 
+/// Read a backup vault entry without waiting for an unrelated permission dialog.
 #[cfg(target_os = "macos")]
-fn read_keychain(key: &str, interactive: bool) -> Result<String, StorageError> {
+pub fn read_keyring_silent(entry: &keyring::Entry) -> Result<String, StorageError> {
+    let _guard = KEYRING
+        .try_lock_for(std::time::Duration::from_millis(250))
+        .ok_or(StorageError::Busy)?;
+    read_keychain(entry, false)
+}
+
+#[cfg(target_os = "macos")]
+fn read_keychain(entry: &keyring::Entry, interactive: bool) -> Result<String, StorageError> {
     use security_framework::os::macos::keychain::SecKeychain;
-    with_keyring(|| {
-        let _quiet = if !interactive
-            && SecKeychain::user_interaction_allowed().map_err(|_| StorageError::Locked)?
+    let _quiet = if !interactive
+        && SecKeychain::user_interaction_allowed().map_err(|_| StorageError::Locked)?
+    {
+        Some(SecKeychain::disable_user_interaction().map_err(|_| StorageError::Locked)?)
+    } else {
+        None
+    };
+    match entry.get_password() {
+        Ok(value) => Ok(value),
+        Err(keyring::Error::PlatformFailure(err))
+            if err
+                .downcast_ref::<security_framework::base::Error>()
+                .is_some_and(|e| matches!(e.code(), -25308 | -25315 | -25293 | -128)) =>
         {
-            Some(SecKeychain::disable_user_interaction().map_err(|_| StorageError::Locked)?)
-        } else {
-            None
-        };
-        match keyring_entry(key)?.get_password() {
-            Ok(value) => Ok(value),
-            Err(keyring::Error::PlatformFailure(err))
-                if err
-                    .downcast_ref::<security_framework::base::Error>()
-                    .is_some_and(|e| matches!(e.code(), -25308 | -25315 | -25293 | -128)) =>
-            {
-                Err(StorageError::Locked)
-            }
-            Err(err) => Err(err.into()),
+            Err(StorageError::Locked)
         }
-    })
+        Err(err) => Err(err.into()),
+    }
 }
 
 pub struct SecretStorage {
@@ -144,7 +154,9 @@ impl SecretStorage {
             return self.get_plain(key);
         }
         #[cfg(target_os = "macos")]
-        return self.read_with(key, interactive, |allow| read_keychain(key, allow));
+        return self.read_with(key, interactive, |allow| {
+            with_keyring(|| read_keychain(&keyring_entry(key)?, allow))
+        });
 
         #[cfg(not(target_os = "macos"))]
         {

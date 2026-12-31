@@ -85,3 +85,56 @@ fn personal_app_uses_only_the_vault_and_a_state_bound_local_callback() {
         assert!(!std::fs::read_to_string(root.join("backup/state.json")).unwrap_or_default().contains(key));
     }
 }
+
+#[test]
+fn disconnected_status_does_not_read_a_backup_password() {
+    struct NoPassword;
+    impl Vault for NoPassword {
+        fn get(&self, slot: &str) -> Result<Option<String>, String> {
+            assert_eq!(slot, "oauth-app");
+            Ok(None)
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        fn delete(&self, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = BackupRuntime::new(dir.path().into(), Box::new(NoPassword));
+    assert_eq!(runtime.status()["linked"], false);
+}
+
+#[test]
+fn silent_status_distinguishes_locked_credentials_from_sign_out() {
+    use sidex_settings::backup::runtime::StatusError;
+
+    struct Locked;
+    impl Vault for Locked {
+        fn get_silent(&self, _: &str) -> Result<Option<String>, StatusError> {
+            Err(StatusError::Locked)
+        }
+        fn get(&self, slot: &str) -> Result<Option<String>, String> {
+            assert_eq!(slot, "oauth-app");
+            Ok(Some(
+                json!({"appKey":"example", "secretKey":"never-exposed"}).to_string(),
+            ))
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        fn delete(&self, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = BackupRuntime::new(dir.path().into(), Box::new(Locked));
+    assert_eq!(
+        runtime.status(),
+        json!({"provider":"baidu", "state":"locked"})
+    );
+    let status = runtime.status_with_unlock(true);
+    assert_eq!(status["authConfigured"], true);
+    assert!(!status.to_string().contains("never-exposed"));
+}

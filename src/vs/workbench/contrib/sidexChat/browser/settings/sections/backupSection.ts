@@ -137,8 +137,8 @@ export class BackupSection implements SettingsSection {
 		field('用户显示名称', name, profileRow);
 		let pending = false;
 		const controls: { button: HTMLButtonElement; type: 'login' | 'configure' | 'upload' | 'history' | 'linked' }[] = [];
-		const refresh = async () => {
-			const s = await api.status();
+		const refresh = async (unlock = false) => {
+			const s = await api.status(unlock);
 			if (!this.disposed) {
 				const state = backupControls(s);
 				const next = typeof s.provider === 'string' && Object.hasOwn(providers, s.provider) ? s.provider : 'baidu';
@@ -156,8 +156,18 @@ export class BackupSection implements SettingsSection {
 					endpoint.placeholder = preset.placeholder ?? '';
 					davHint.textContent = preset.hint ?? '';
 				}
-				automatic = s.enabled === true;
+				const locked = s.state === 'locked';
+				unlockButton.hidden = !locked;
 				provider.disabled = false;
+				if (locked) {
+					status.textContent = unlock ? '未能解锁备份凭据，请重试。' : '系统凭据库需要授权，解锁后可查看备份状态。';
+					for (const { button } of controls) { button.disabled = true; }
+					signIn.hidden = dav.hidden = signInButton.hidden = alternatives.hidden = true;
+					key.disabled = name.disabled = true;
+					clearHistory();
+					return;
+				}
+				automatic = s.enabled === true;
 				signIn.hidden = !baidu;
 				dav.hidden = baidu || s.linked === true;
 				status.dataset.linked = String(s.linked === true);
@@ -355,8 +365,10 @@ export class BackupSection implements SettingsSection {
 			const result = await api.importLogin(password);
 			if (this.disposed || result.cancelled) { return; }
 			appKey.value = ''; secretKey.value = ''; directory.value = ''; clearHistory();
-			await refresh();
-			if (result.linked !== true) { await login('device'); }
+			if (result.linked !== true) {
+				await refresh();
+				await login('device');
+			}
 		});
 		const signInButton = button(sessionActions, '登录百度网盘', () => login('device'), 'login', true);
 		const alternatives = document.createElement('details');
@@ -464,7 +476,27 @@ export class BackupSection implements SettingsSection {
 			scopeResult.textContent = coverage.categories.filter(c => Object.hasOwn(labels, String(c.id))).map(c => `${labels[String(c.id)]} ${c.count} 项（${Math.ceil(Number(c.bytes) / 1024)} KiB）`).join(' · ') || '未发现可备份配置。';
 			scopeResult.textContent += skippedNotice(coverage.excluded);
 		}, 'configure');
-		button(sessionActions, '刷新状态', refresh);
+		// Other actions refresh after completion. A refresh itself must run exactly once.
+		const refreshButton = makeButton('刷新状态');
+		const unlockButton = makeButton('解锁备份凭据', true);
+		unlockButton.hidden = true;
+		sessionActions.append(refreshButton, unlockButton);
+		const refreshStatus = async (unlock = false) => {
+			if (pending || this.disposed) { return; }
+			pending = refreshButton.disabled = unlockButton.disabled = true;
+			status.textContent = unlock ? '请在系统凭据库中确认授权…' : '正在刷新备份状态…';
+			try {
+				await refresh(unlock);
+			} catch (e) {
+				if (!this.disposed) {
+					status.textContent = typeof e === 'string' ? e : e instanceof Error ? e.message : '无法读取备份状态，请重试。';
+				}
+			} finally {
+				pending = refreshButton.disabled = unlockButton.disabled = false;
+			}
+		};
+		refreshButton.onclick = () => refreshStatus();
+		unlockButton.onclick = () => refreshStatus(true);
 		button(sessionActions, '退出登录', async () => { if (window.confirm('解除连接并停止自动备份？云端已有备份不会被删除。')) { await api.disconnect(); key.value = password.value = ''; clearHistory(); } }, 'linked');
 		cloud.appendChild(feedback);
 		const history = document.createElement('div');
@@ -515,7 +547,7 @@ export class BackupSection implements SettingsSection {
 		};
 		button(cloudActions, '查看历史备份', () => loadPage(false), 'history');
 		button(cloudActions, '下一页备份', () => loadPage(true), 'history');
-		void refresh().catch(() => { status.textContent = '无法读取备份状态'; });
+		void refreshStatus();
 	}
 	dispose(): void { this.disposed = true; this.cancelLogin?.(); }
 }

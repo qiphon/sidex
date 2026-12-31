@@ -1,12 +1,10 @@
 use serde_json::Value;
 use sidex_settings::backup::runtime::{BackupRuntime, Vault};
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_shell::ShellExt;
+use tokio::sync::Mutex;
 
 struct KeyringVault;
 impl KeyringVault {
@@ -16,6 +14,23 @@ impl KeyringVault {
     }
 }
 impl Vault for KeyringVault {
+    #[cfg(target_os = "macos")]
+    fn get_silent(
+        &self,
+        key: &str,
+    ) -> Result<Option<String>, sidex_settings::backup::runtime::StatusError> {
+        use sidex_auth::StorageError;
+        use sidex_settings::backup::runtime::StatusError;
+
+        let entry = Self::entry(key).map_err(|_| StatusError::Unavailable)?;
+        match sidex_auth::storage::read_keyring_silent(&entry) {
+            Ok(value) => Ok(Some(value)),
+            Err(StorageError::Keyring(keyring::Error::NoEntry)) => Ok(None),
+            Err(StorageError::Locked) => Err(StatusError::Locked),
+            Err(_) => Err(StatusError::Unavailable),
+        }
+    }
+
     fn get(&self, key: &str) -> Result<Option<String>, String> {
         let entry = Self::entry(key)?;
         match sidex_auth::storage::with_keyring(|| entry.get_password()) {
@@ -78,16 +93,37 @@ async fn call<T: Send + 'static>(
     operation: impl FnOnce(&mut BackupRuntime) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let runtime = app.state::<RuntimeState>().inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut runtime = runtime.lock().map_err(|_| "备份服务不可用")?;
-        runtime.exclusive(operation)
-    })
-    .await
-    .map_err(|_| "备份服务不可用".to_string())?
+    // Bound the wait for the runtime, never the duration of an upload or restore.
+    let mut runtime = tokio::time::timeout(Duration::from_secs(2), runtime.lock_owned())
+        .await
+        .map_err(|_| "正在处理备份，请稍后重试")?;
+    tauri::async_runtime::spawn_blocking(move || runtime.exclusive(operation))
+        .await
+        .map_err(|_| "备份服务不可用".to_string())?
 }
+
+async fn read_status(runtime: RuntimeState, unlock: bool) -> Result<Value, String> {
+    // A queued refresh must not launch a delayed Keychain dialog after the
+    // user leaves. Allow a short concurrent options read to finish first.
+    let mut runtime = tokio::time::timeout(Duration::from_secs(1), runtime.lock_owned())
+        .await
+        .map_err(|_| "正在处理备份，请稍后刷新状态。")?;
+    let read = tauri::async_runtime::spawn_blocking(move || {
+        runtime.exclusive(|r| Ok(r.status_with_unlock(unlock)))
+    });
+    tokio::time::timeout(Duration::from_secs(if unlock { 55 } else { 5 }), read)
+        .await
+        .map_err(|_| "读取备份状态超时，请检查系统凭据库后重试。")?
+        .map_err(|_| "备份服务不可用".to_string())?
+}
+
 #[tauri::command]
-pub async fn backup_status(app: AppHandle) -> Result<Value, String> {
-    call(app, |r| Ok(r.status())).await
+pub async fn backup_status(app: AppHandle, unlock: Option<bool>) -> Result<Value, String> {
+    read_status(
+        app.state::<RuntimeState>().inner().clone(),
+        unlock.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -297,4 +333,27 @@ pub async fn backup_confirm_restore(
 #[tauri::command]
 pub async fn backup_disconnect(app: AppHandle, provider: Option<String>) -> Result<(), String> {
     selected(app, provider, |r| r.disconnect()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn refresh_does_not_queue_behind_a_running_backup() {
+        let runtime = Arc::new(Mutex::new(BackupRuntime::new(
+            std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
+            Box::new(KeyringVault),
+        )));
+        let guard = runtime.try_lock().unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            read_status(runtime.clone(), false),
+        )
+        .await
+        .expect("status must return before the backup finishes");
+        assert!(result.unwrap_err().contains("正在处理备份"));
+        drop(guard);
+        assert!(runtime.try_lock().is_ok());
+    }
 }
