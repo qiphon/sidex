@@ -1,24 +1,27 @@
 import { test, expect, afterEach } from 'bun:test';
 import * as loader from '../../src/nls-loader.ts';
+// Reproduce the release runner's order: workbench modules have installed readonly DOM accessors.
+import { mainWindow } from '../../src/vs/base/browser/window.ts';
 
 const id = 'MS-CEINTL.vscode-language-pack-zh-hans';
 const pack = message => JSON.stringify({ contents: { command: { example: message } } });
-const keys = ['window', 'localStorage', 'fetch', '_VSCODE_NLS_MESSAGES', '_VSCODE_NLS_LANGUAGE', '_VSCODE_PRODUCT_JSON'];
-const original = keys.map(key => Object.getOwnPropertyDescriptor(globalThis, key));
-afterEach(() => keys.forEach((key, i) => {
-  if (original[i]) Object.defineProperty(globalThis, key, original[i]);
-  else delete globalThis[key];
+const globals = ['localStorage', 'fetch', '_VSCODE_NLS_MESSAGES', '_VSCODE_NLS_LANGUAGE', '_VSCODE_PRODUCT_JSON'];
+const properties = [...globals.map(key => [globalThis, key]), [mainWindow, '__TAURI_INTERNALS__'], [mainWindow.document, 'cookie']];
+const original = properties.map(([target, key]) => Object.getOwnPropertyDescriptor(target, key));
+afterEach(() => properties.forEach(([target, key], i) => {
+  if (original[i]) Object.defineProperty(target, key, original[i]);
+  else delete target[key];
 }));
 
 function fixture({ installed, explicit = true } = {}) {
   const store = new Map([['vscode.nls.locale', 'zh-cn']]);
   if (explicit) store.set('vscode.nls.languagePackExtensionId', id);
   const calls = [];
-  globalThis.window = { __TAURI_INTERNALS__: { invoke: async command => {
+  mainWindow.__TAURI_INTERNALS__ = { invoke: async command => {
     calls.push(command);
     if (command === 'read_language_pack' && installed) return installed;
     throw Error('missing');
-  } } };
+  } };
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
     getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: k => store.delete(k)
   } });
@@ -32,6 +35,14 @@ function fixture({ installed, explicit = true } = {}) {
   };
   return { calls, store };
 }
+
+test('language fixture preserves the workbench window and document', () => {
+  const document = mainWindow.document;
+  fixture();
+  expect(globalThis.window).toBe(mainWindow);
+  expect(globalThis.document).toBe(document);
+  expect(typeof mainWindow.__TAURI_INTERNALS__.invoke).toBe('function');
+});
 
 test('first locale detection reads an installed pack once and reuses the native menu index', async () => {
   const { calls, store } = fixture({ installed: pack('local'), explicit: false });
@@ -87,15 +98,9 @@ test('explicit language choice primes the first reload and a broken cache cannot
 test('selecting a locale without a pack drops the old language extension ID', async () => {
   const { WebLocaleService } = await import('../../src/vs/workbench/services/localization/browser/localeService.ts');
   const { store } = fixture();
-  const previous = globalThis.document;
-  try {
-    globalThis.document = { cookie: '' };
-    const service = new WebLocaleService({ confirm: async () => ({ confirmed: false }) }, {}, { nameLong: 'SideX' });
-    await service.setLocale({ id: 'de', label: 'Deutsch' });
-    expect(store.get('vscode.nls.locale')).toBe('de');
-    expect(store.has('vscode.nls.languagePackExtensionId')).toBeFalse();
-  } finally {
-    if (previous) globalThis.document = previous;
-    else delete globalThis.document;
-  }
+  const service = new WebLocaleService({ confirm: async () => ({ confirmed: false }) }, {}, { nameLong: 'SideX' });
+  await service.setLocale({ id: 'de', label: 'Deutsch' });
+  expect(store.get('vscode.nls.locale')).toBe('de');
+  expect(store.has('vscode.nls.languagePackExtensionId')).toBeFalse();
+  expect(mainWindow.document.cookie).toContain('vscode.nls.locale=de');
 });
