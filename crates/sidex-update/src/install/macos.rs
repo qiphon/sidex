@@ -1,7 +1,7 @@
-//! macOS installer: replace the `.app` bundle atomically with `ditto`.
+//! macOS installer: copy the update to the preflighted `.app` with `ditto`.
 //!
 //! `SideX` ships as `SideX.app`. Tauri distributes updates as a `.tar.gz`
-//! containing the replacement `.app`; we extract to a scratch dir, swap
+//! containing the replacement `.app`. We extract to a scratch dir, copy
 //! the bundle with `ditto` (which preserves code-signing metadata and
 //! extended attributes), then remove the scratch copy.
 
@@ -12,15 +12,15 @@ use tokio::task;
 
 use crate::{UpdateError, UpdateResult};
 
-pub(super) async fn install(artifact: &Path) -> UpdateResult<()> {
+pub(super) async fn install(artifact: &Path, current_app: &Path) -> UpdateResult<()> {
     let artifact = artifact.to_path_buf();
-    task::spawn_blocking(move || install_blocking(&artifact))
+    let current_app = current_app.to_owned();
+    task::spawn_blocking(move || install_blocking(&artifact, &current_app))
         .await
         .map_err(|e| UpdateError::InstallFailed(format!("join error: {e}")))?
 }
 
-fn install_blocking(artifact: &Path) -> UpdateResult<()> {
-    let current_app = current_app_bundle()?;
+fn install_blocking(artifact: &Path, current_app: &Path) -> UpdateResult<()> {
     let staging =
         tempfile::tempdir().map_err(|e| UpdateError::InstallFailed(format!("staging dir: {e}")))?;
 
@@ -29,7 +29,7 @@ fn install_blocking(artifact: &Path) -> UpdateResult<()> {
 
     let status = Command::new("/usr/bin/ditto")
         .arg(&new_app)
-        .arg(&current_app)
+        .arg(current_app)
         .status()
         .map_err(|e| UpdateError::InstallFailed(format!("ditto spawn: {e}")))?;
     if !status.success() {
@@ -41,19 +41,13 @@ fn install_blocking(artifact: &Path) -> UpdateResult<()> {
     // Clear the quarantine bit so Gatekeeper doesn't warn on first launch.
     let _ = Command::new("/usr/bin/xattr")
         .args(["-rd", "com.apple.quarantine"])
-        .arg(&current_app)
+        .arg(current_app)
         .status();
 
     Ok(())
 }
 
-pub(super) fn relaunch(install_root: &Path) -> UpdateResult<()> {
-    let bundle = if install_root.extension().and_then(|s| s.to_str()) == Some("app") {
-        install_root.to_path_buf()
-    } else {
-        current_app_bundle().unwrap_or_else(|_| install_root.to_path_buf())
-    };
-
+pub(super) fn relaunch(bundle: &Path) -> UpdateResult<()> {
     Command::new("/usr/bin/open")
         .arg("-n")
         .arg(bundle)
@@ -62,25 +56,6 @@ pub(super) fn relaunch(install_root: &Path) -> UpdateResult<()> {
         .spawn()
         .map_err(|e| UpdateError::InstallFailed(format!("open -n spawn: {e}")))?;
     Ok(())
-}
-
-fn current_app_bundle() -> UpdateResult<PathBuf> {
-    let exe = std::env::current_exe()?;
-    // .../SideX.app/Contents/MacOS/SideX → .../SideX.app
-    let mut path = exe;
-    while let Some(parent) = path.parent() {
-        if parent
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-        {
-            return Ok(parent.to_path_buf());
-        }
-        path = parent.to_path_buf();
-    }
-    Err(UpdateError::InstallFailed(
-        "could not locate running .app bundle".into(),
-    ))
 }
 
 fn locate_app_bundle(root: &Path) -> UpdateResult<PathBuf> {

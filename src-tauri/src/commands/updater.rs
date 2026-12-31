@@ -101,19 +101,14 @@ impl UpdateObserver for EventEmitter {
 /// a no-op — see [`UpdateManagerState::is_configured`].
 pub fn initialize(app: &AppHandle) -> UpdateResult<()> {
     let state = app.state::<UpdateManagerState>();
-    let executable = std::env::current_exe()?;
-    // AppImage processes mount the same file at different temporary paths.
-    #[cfg(target_os = "linux")]
-    let executable = std::env::var_os("APPIMAGE").map_or(executable, PathBuf::from);
-    let executable = executable.canonicalize()?;
-    let window = Window::register(&crate::app_dirs::app_data_dir(), &executable)?;
+    let config = read_config(app);
+    let configured = !config.endpoints.is_empty();
+    let manager = UpdateManager::new(config)?;
+    let window = Window::register(&crate::app_dirs::app_data_dir(), manager.executable())?;
     if state.window.set(window).is_ok() {
         tauri::async_runtime::spawn(watch_restart(app.clone()));
     }
 
-    let config = read_config(app);
-    let configured = !config.endpoints.is_empty();
-    let manager = UpdateManager::new(config)?;
     manager.set_observer(Arc::new(EventEmitter { app: app.clone() }));
 
     state.set(manager);
@@ -333,14 +328,14 @@ pub async fn update_quit_and_install(
     state: tauri::State<'_, UpdateManagerState>,
 ) -> Result<(), String> {
     let manager = require_manager(&state)?.clone();
-    #[cfg(not(target_os = "windows"))]
-    let install_root = std::env::current_exe().map_err(|e| e.to_string())?;
     if !matches!(
         manager.state(),
         State::Ready { .. } | State::Downloaded { .. }
     ) {
         return Err("请先下载更新再重启。".into());
     }
+    #[cfg(not(target_os = "windows"))]
+    let install_root = manager.install_root().map_err(|e| e.to_string())?;
     let install = state.window()?.begin().map_err(|e| e.to_string())?;
     install
         .wait_for_windows(Duration::from_secs(20))
@@ -351,7 +346,7 @@ pub async fn update_quit_and_install(
     drop(install);
     // NSIS relaunches the new executable after replacing the running one.
     #[cfg(not(target_os = "windows"))]
-    sidex_update::install::relaunch(&install_root).map_err(|e| e.to_string())?;
+    sidex_update::install::relaunch(install_root).map_err(|e| e.to_string())?;
     app.exit(0);
     Ok(())
 }

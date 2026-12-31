@@ -77,6 +77,14 @@ test('restart applies the verified artifact before exiting', async () => {
   assert.match(restart, /apply_update\(\)[\s\S]*?\?[\s\S]*?relaunch\([\s\S]*?app\.exit/);
 });
 
+test('restart resolves the installation before asking other windows to close and reuses it for relaunch', async () => {
+  const native = await Bun.file('src-tauri/src/commands/updater.rs').text();
+  const restart = native.slice(native.indexOf('fn update_quit_and_install'));
+  assert.match(restart, /let install_root = manager\.install_root\(\).*?\?;.*?\.begin\(\).*?wait_for_windows/s);
+  assert.match(restart, /wait_for_windows.*?apply_update\(\).*?relaunch\(install_root\)/s);
+  assert.doesNotMatch(restart, /current_exe\(/);
+});
+
 test('failed installation leaves a visible reason', async () => {
   const { service, messages } = harness(() => { throw Error('invalid signature'); });
   await service.quitAndInstall();

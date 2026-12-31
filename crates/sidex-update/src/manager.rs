@@ -67,6 +67,7 @@ pub struct UpdateManager {
 
 struct Inner {
     config: UpdateConfig,
+    installation: install::Installation,
     pubkey: Option<VerifyingKey>,
     client: reqwest::Client,
     state: Mutex<State>,
@@ -94,6 +95,7 @@ impl UpdateManager {
 
         Ok(Self {
             inner: Arc::new(Inner {
+                installation: install::Installation::current()?,
                 pubkey,
                 client,
                 state: Mutex::new(State::idle(config.update_type)),
@@ -104,6 +106,16 @@ impl UpdateManager {
                 config,
             }),
         })
+    }
+
+    /// Canonical identity used to coordinate windows of the same installation.
+    pub fn executable(&self) -> &Path {
+        self.inner.installation.executable()
+    }
+
+    /// Resolve the relaunch target before asking other windows to shut down.
+    pub fn install_root(&self) -> UpdateResult<&Path> {
+        self.inner.installation.root()
     }
 
     /// Registers the sink for state-change notifications.
@@ -337,8 +349,8 @@ impl UpdateManager {
     /// Applies the staged update by invoking the platform installer.
     ///
     /// Used primarily on Windows where the installer runs and the
-    /// application quits itself. On macOS / Linux, [`Self::quit_and_install`]
-    /// is the preferred entry point.
+    /// application quits itself. On macOS / Linux the desktop command
+    /// coordinates window shutdown before calling this method.
     pub async fn apply_update(&self) -> UpdateResult<()> {
         let _guard = self
             .inner
@@ -378,7 +390,7 @@ impl UpdateManager {
             let bytes = tokio::fs::read(&artifact).await?;
             signature::verify(key, &sig, &bytes)?;
             drop(bytes);
-            install::install(&artifact).await
+            install::install_at(&artifact, self.install_root()?).await
         }
         .await
         .inspect_err(|e| {
