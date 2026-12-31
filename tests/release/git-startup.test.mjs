@@ -1,5 +1,7 @@
 import { test, expect } from 'bun:test';
 import ts from 'typescript';
+import { DisposableStore } from '../../src/vs/base/common/lifecycle.ts';
+import { Emitter } from '../../src/vs/base/common/event.ts';
 import { readFileSync } from 'node:fs';
 
 const source = readFileSync('src/vs/workbench/contrib/scm/browser/git.contribution.ts', 'utf8').replaceAll('\r\n', '\n');
@@ -31,9 +33,24 @@ const decorationStart = source.indexOf('class TauriGitDecorationProvider');
 const decorationJs = ts.transpileModule(source.slice(decorationStart, source.indexOf('\n}', decorationStart) + 2), {
 	compilerOptions: { target: ts.ScriptTarget.ES2022 }
 }).outputText;
-function provider(status) {
+function provider(status, branch = () => 'topic\n') {
+	const store = new DisposableStore();
+	const container = store.add(new Emitter());
+	const pane = store.add(new Emitter());
+	const views = {
+		onDidChangeViewContainerVisibility: container.event,
+		onDidChangeViewVisibility: pane.event,
+		isViewContainerVisible: () => false,
+		isViewVisible: () => false,
+		container,
+		pane
+	};
 	let pending;
 	const calls = {
+		branchReads: [],
+		tracked: [],
+		busy: 0,
+		warnings: [],
 		batches: [],
 		tick() {
 			const run = pending;
@@ -77,9 +94,18 @@ function provider(status) {
 		'localize',
 		'performance',
 		'timeout',
+		'DisposableStore',
+		'IntervalTimer',
+		'workspaceStartup',
+		'VIEWLET_ID',
+		'VIEW_PANE_ID',
 		js + '; return Provider;'
 	)(
-		async command => {
+		async (command, args) => {
+			if (command === 'git_run') {
+				calls.branchReads.push(args);
+				return branch();
+			}
 			if (command === 'git_log') return [];
 			expect(command).toBe('git_status');
 			return status(++calls.statuses);
@@ -96,7 +122,33 @@ function provider(status) {
 		async () => {
 			calls.yields++;
 			calls.onYield?.();
-		}
+		},
+		DisposableStore,
+		class {
+			cancelAndSet(fn, ms) {
+				calls.poll = { fn, ms };
+			}
+			dispose() {
+				calls.poll = undefined;
+			}
+		},
+		{
+			track(request) {
+				calls.tracked.push(calls.statuses);
+				calls.busy++;
+				return request.finally(() => calls.busy--);
+			},
+			schedule(kind, run) {
+				calls.initial = { kind, run, cancelled: false };
+				return {
+					dispose() {
+						calls.initial.cancelled = true;
+					}
+				};
+			}
+		},
+		'workbench.view.scm',
+		'workbench.scm'
 	);
 	const group = () => ({
 		resources: [],
@@ -118,7 +170,18 @@ function provider(status) {
 		decorations: new Decorations(),
 		_store: { isDisposed: false },
 		_refreshId: 0,
-		logService: { warn() {} },
+		logService: {
+			warn(...args) {
+				calls.warnings.push(args);
+			}
+		},
+		_register(value) {
+			return store.add(value);
+		},
+		dispose() {
+			this._store.isDisposed = true;
+			store.dispose();
+		},
 		_onDidChangeResources: {
 			fire() {
 				calls.notifications++;
@@ -136,7 +199,7 @@ function provider(status) {
 		_stagedGroup: group(),
 		_changesGroup: group()
 	});
-	return { instance, calls };
+	return { instance, calls, views };
 }
 
 const snapshot = (changes = [], branch = 'main') => ({ branch, merge_in_progress: false, changes });
@@ -261,4 +324,164 @@ test('decoration changes are bounded, deduplicated, and keep the latest staged s
 	instance.decorations.dispose();
 	calls.tick();
 	expect(calls.batches.flat()).toEqual(['app/1']);
+});
+
+test('hidden SCM shows the current branch before idle, with no status scans or polling', async () => {
+	const { instance, calls, views } = provider(() => snapshot());
+	instance.startAutoRefresh(views);
+	await instance.refresh('file');
+	await Bun.sleep(0);
+	expect(calls.initial.kind).toBe('git');
+	expect(calls.branchReads).toEqual([{ path: '/root', args: ['branch', '--show-current'] }]);
+	expect(calls.branches).toEqual(['$(git-branch) topic']);
+	expect(calls.statuses).toBe(0);
+	expect(calls.poll).toBeUndefined();
+	await calls.initial.run();
+	expect(calls.statuses).toBe(1);
+	expect(calls.poll.ms).toBe(10000);
+	await calls.poll.fn();
+	expect(calls.statuses).toBe(2);
+	instance.dispose();
+	expect(calls.poll).toBeUndefined();
+});
+
+test('visible SCM or revealing the moved changes pane bypasses idle exactly once', async () => {
+	for (const phase of ['visible', 'container', 'pane']) {
+		const { instance, calls, views } = provider(() => snapshot());
+		views.isViewContainerVisible = id => phase === 'visible' && id === 'workbench.view.scm';
+		instance.startAutoRefresh(views);
+		if (phase === 'visible') {
+			expect(calls.initial).toBeUndefined();
+			expect(calls.branchReads).toHaveLength(0);
+		} else {
+			views.container.fire({ id: 'other', visible: true });
+			views.pane.fire({ id: 'workbench.scm', visible: false });
+			expect(calls.statuses).toBe(0);
+			views[phase].fire({ id: phase === 'container' ? 'workbench.view.scm' : 'workbench.scm', visible: true });
+			expect(calls.initial.cancelled).toBe(true);
+			await calls.initial.run();
+		}
+		views.container.fire({ id: 'workbench.view.scm', visible: true });
+		await Bun.sleep(0);
+		expect(calls.statuses).toBe(1);
+		instance.dispose();
+	}
+});
+
+test('manual refresh and status-dependent commands bypass idle and share a pending first status', async () => {
+	for (const manual of [false, true]) {
+		const current = Promise.withResolvers();
+		const branch = Promise.withResolvers();
+		const { instance, calls, views } = provider(
+			() => current.promise,
+			() => branch.promise
+		);
+		instance.startAutoRefresh(views);
+		const read = manual ? instance.refresh() : instance.ensureInitialStatus();
+		const check = instance.ensureInitialStatus();
+		expect(calls.initial.cancelled).toBe(true);
+		expect(calls.statuses).toBe(1);
+		expect(calls.poll).toBeUndefined();
+		current.resolve(snapshot([], 'new-branch'));
+		await Promise.all([read, check]);
+		branch.resolve('old-branch');
+		await calls.initial.run();
+		await instance.ensureInitialStatus();
+		await Bun.sleep(0);
+		expect(calls.statuses).toBe(1);
+		expect(calls.branches).toEqual(['$(git-branch) new-branch']);
+		instance.dispose();
+	}
+});
+
+test('disposing during startup prevents stale branch publication, queued scans, and polling', async () => {
+	const { instance, calls, views } = provider(() => snapshot());
+	instance.startAutoRefresh(views);
+	instance.dispose();
+	expect(calls.initial.cancelled).toBe(true);
+	await calls.initial.run();
+	await Bun.sleep(0);
+	expect(calls.branches).toEqual([]);
+	expect(calls.statuses).toBe(0);
+	expect(calls.poll).toBeUndefined();
+});
+
+test('an unexpected background status error is reported and the next poll can recover', async () => {
+	const { instance, calls, views } = provider(() => snapshot());
+	const read = instance._refreshOnce;
+	instance._refreshOnce = async () => {
+		throw new Error('unavailable');
+	};
+	instance.startAutoRefresh(views);
+	await calls.initial.run();
+	expect(calls.warnings).toHaveLength(1);
+	instance._refreshOnce = read;
+	await calls.poll.fn();
+	expect(calls.statuses).toBe(1);
+	instance.dispose();
+});
+
+test('a preflight follows the replacement when a mutation supersedes the first status', async () => {
+	const first = Promise.withResolvers();
+	const { instance, calls, views } = provider(i => (i === 1 ? first.promise : snapshot([], 'after-mutation')));
+	instance.startAutoRefresh(views);
+	const preflight = instance.ensureInitialStatus();
+	const mutation = instance.refresh();
+	first.resolve(snapshot([], 'stale'));
+	await Promise.all([preflight, mutation]);
+	expect(calls.branches).toEqual(['$(git-branch) after-mutation']);
+	expect(calls.statuses).toBe(2);
+	instance.dispose();
+});
+
+test('a file event just before idle cannot schedule another scan behind the first one', async () => {
+	const { instance, calls, views } = provider(() => snapshot());
+	let scheduled = 0;
+	instance._fileRefresh = {
+		schedule() {
+			scheduled++;
+		}
+	};
+	instance.startAutoRefresh(views);
+	instance.onFileOperation();
+	await calls.initial.run();
+	expect(scheduled).toBe(0);
+	expect(calls.statuses).toBe(1);
+	instance.onFileOperation();
+	expect(scheduled).toBe(1);
+	instance.dispose();
+});
+
+test('a failed preflight reports unavailable status without repeatedly scanning', async () => {
+	const { instance, calls, views } = provider(() => {
+		throw new Error('git unavailable');
+	});
+	instance.startAutoRefresh(views);
+	await expect(instance.ensureInitialStatus()).rejects.toThrow('Could not read repository status');
+	expect(calls.statuses).toBe(1);
+	expect(calls.warnings).toHaveLength(1);
+	instance.dispose();
+});
+
+test('an immediate first status starts before tracking, keeps indexing informed and shares its promise', async () => {
+	for (const trigger of ['visible', 'revealed', 'manual', 'preflight']) {
+		const read = Promise.withResolvers();
+		const { instance, calls, views } = provider(() => read.promise);
+		views.isViewVisible = () => trigger === 'visible';
+		instance.startAutoRefresh(views);
+		if (trigger === 'revealed') views.container.fire({ id: 'workbench.view.scm', visible: true });
+		const userAction =
+			trigger === 'manual' ? instance.refresh() : trigger === 'preflight' ? instance.ensureInitialStatus() : undefined;
+		expect(calls.tracked).toEqual([1]);
+		expect(calls.busy).toBe(1);
+		const shared = instance.refresh('poll');
+		expect(instance.refresh('poll')).toBe(shared);
+		if (trigger === 'manual') expect(userAction).toBe(shared);
+		read.resolve(snapshot());
+		await Promise.all([shared, userAction]);
+		expect(calls.busy).toBe(0);
+		await instance.refresh('poll');
+		expect(calls.tracked).toEqual([1]);
+		instance.dispose();
+	}
 });

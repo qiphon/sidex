@@ -1,3 +1,4 @@
+import { workspaceStartup } from '../../src/vs/platform/files/browser/workspaceStartup.ts';
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { transform } from 'esbuild';
@@ -119,13 +120,13 @@ async function createBridge(start, listen) {
     .replaceAll("import('@tauri-apps/api/core')", 'Promise.resolve(tauri)')
     .replaceAll("import('@tauri-apps/api/event')", 'Promise.resolve(tauri)'), { loader: 'ts' });
   const stopped = [], sent = [];
-  const Bridge = new Function('tauri', 'getCurrentWindow', `${code}\nreturn Bridge;`)({
+  const Bridge = new Function('tauri', 'getCurrentWindow', 'workspaceStartup', `${code}\nreturn Bridge;`)({
     listen,
     invoke(command, params) {
       if (command === 'watch_start') return start(params);
       if (command === 'watch_stop') stopped.push(params.id);
     }
-  }, () => ({ label: 'workspace-2' }));
+  }, () => ({ label: 'workspace-2' }), workspaceStartup);
   return Object.assign(new Bridge(), {
     _ws: {}, _connected: true, _store: { isDisposed: false }, _nextId: () => 1,
     _send: message => sent.push(message), logService: { info() {}, warn() {} }, stopped, sent,

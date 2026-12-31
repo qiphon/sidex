@@ -1,3 +1,4 @@
+import { workspaceStartup } from '../../../../platform/files/browser/workspaceStartup.js';
 import { runtimeErrors } from '../../../../../runtime-errors.js';
 import { localize } from '../../../../nls.js';
 import { modulePathAtPosition } from '../../../../editor/common/core/modulePathAt.js';
@@ -3766,7 +3767,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 			// Rust applies ignores to every path component, including the watched root itself.
 			const watchGit = paths.every(path => /(?:^|[\\/])\.git(?:[\\/]|$)/.test(path));
-			const tauriWatchId = await invoke<number>('watch_start', {
+			const start = invoke<number>('watch_start', {
 				paths,
 				options: {
 					recursive: recursive !== false,
@@ -3776,6 +3777,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					emit_content: false,
 				},
 			});
+			const tauriWatchId = await (recursive !== false ? workspaceStartup.track(start) : start);
 			if (!isCurrent()) {
 				await invoke('watch_stop', { id: tauriWatchId });
 				return;

@@ -8,7 +8,7 @@ import { IndexRefreshController } from './indexRefreshController.js';
 
 interface IndexTasks {
 	readonly whenReady: Promise<unknown>;
-	idle(callback: () => void): IDisposable;
+	idle(callback: () => Promise<void>): IDisposable;
 	readAutoIndex(): Promise<unknown>;
 	context(root: string): Promise<void>;
 	watch(root: string): void;
@@ -77,7 +77,7 @@ export class WorkspaceIndexScheduler extends Disposable {
 	private defer(workspace: Workspace, task: () => Promise<void>): void {
 		if (this.active !== workspace) { return; }
 		this.pending.value = this.tasks.idle(() => {
-			void this.enabled(workspace).then(async enabled => { if (enabled) { await task(); } }).catch(() => {
+			return this.enabled(workspace).then(async enabled => { if (enabled) { await task(); } }).catch(() => {
 				console.warn('[sidex-index] background indexing unavailable');
 			});
 		});

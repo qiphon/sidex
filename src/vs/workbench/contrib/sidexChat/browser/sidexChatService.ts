@@ -5,7 +5,8 @@
 import { startupSpan } from '../../../../../startup-log.js';
 import { runWhenGlobalIdle, TimeoutTimer } from '../../../../base/common/async.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
-import { Disposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
+import { workspaceStartup } from '../../../../platform/files/browser/workspaceStartup.js';
 import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
@@ -322,7 +323,13 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		// Local search works independently of sign-in and the chat socket.
 		this._indexing = this._register(new WorkspaceIndexScheduler({
 			whenReady: Promise.all([editorGroupsService.whenRestored, lifecycleService.when(LifecyclePhase.Eventually)]),
-			idle: callback => runWhenGlobalIdle(callback, 5000),
+			idle: callback => {
+				const pending = new MutableDisposable();
+				pending.value = runWhenGlobalIdle(() => {
+					pending.value = workspaceStartup.schedule('index', callback);
+				}, 5000);
+				return pending;
+			},
 			readAutoIndex: () => SidexChatService._getTauriInvoke()!('settings_get', { section: 'sidex.indexing.autoIndex' }),
 			context: () => this._indexContext(),
 			watch: () => this._startFileWatcher(),

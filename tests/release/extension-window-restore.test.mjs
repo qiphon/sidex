@@ -1,3 +1,4 @@
+import { workspaceStartup } from '../../src/vs/platform/files/browser/workspaceStartup.ts';
 import { expect, test } from 'bun:test';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -292,7 +293,7 @@ test('a pending native watch from the previous connection cannot suppress its re
     .replaceAll("import('@tauri-apps/api/core')", 'Promise.resolve(tauri)'), { loader: 'ts' });
   const pending = Promise.withResolvers();
   const starts = [], stops = [];
-  const Watches = new Function('Bridge', 'tauri', code + ';return Watches;')(Bridge, {
+  const Watches = new Function('Bridge', 'workspaceStartup', 'tauri', code + ';return Watches;')(Bridge, workspaceStartup, {
     invoke(cmd, params) {
       if (cmd === 'watch_stop') return stops.push(params.id);
       starts.push(params.paths);

@@ -26,6 +26,7 @@ import {
 } from '../../platform/remote/common/remoteAuthorityResolver.js';
 import { IRemoteAgentService } from '../services/remote/common/remoteAgentService.js';
 import { IFileService } from '../../platform/files/common/files.js';
+import { observeStartupDelays, workspaceStartup } from '../../platform/files/browser/workspaceStartup.js';
 import { FileService } from '../../platform/files/common/fileService.js';
 import { Schemas, connectionTokenCookieName } from '../../base/common/network.js';
 import {
@@ -154,6 +155,10 @@ export class BrowserMain extends Disposable {
 	async open(): Promise<IWorkbench> {
 		const { startupEvent, startupSpan } = await import('../../../startup-log.js');
 		const workbenchTrace = startupSpan('workbench');
+		this._register(workspaceStartup);
+		this._register(observeStartupDelays(this.domElement.ownerDocument, ms => {
+			console.info(`[Startup] service=workbench-event-loop delay_ms=${ms}`);
+		}));
 		const servicesTrace = startupSpan('workbench-services');
 		try {
 		// Restore the native scale before the workbench measures its first layout.
@@ -172,6 +177,7 @@ export class BrowserMain extends Disposable {
 		// Startup
 		const instantiationService = workbench.startup();
 		void workbench.whenRestored.then(() => {
+			getWindow(this.domElement).requestAnimationFrame(() => workspaceStartup.restored());
 			startupEvent('workbench-restored', 'ready', performance.now());
 			return import('../../../nls-loader.js').then(loader => loader.refreshLanguagePack());
 		}).catch(() => { /* Gallery availability cannot affect the restored editor. */ });

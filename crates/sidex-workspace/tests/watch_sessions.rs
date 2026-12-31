@@ -141,3 +141,94 @@ async fn burst_is_split_into_bounded_batches_without_losing_unique_paths() {
     .unwrap();
     store.stop(id).unwrap();
 }
+
+#[tokio::test]
+async fn recursive_discovery_leaves_room_for_small_watches_and_cancels_on_reload() {
+    let store = std::sync::Arc::new(WatchStore::new());
+    let first = store.reserve_recursive(true).await.unwrap();
+    let second = store.reserve_recursive(true).await.unwrap();
+    let mut queued = std::pin::pin!(store.reserve_recursive(true));
+    if cfg!(any(target_os = "linux", target_os = "android")) {
+        assert!(first.is_some() && second.is_some());
+        assert!(timeout(Duration::from_millis(50), &mut queued)
+            .await
+            .is_err());
+    } else {
+        // Native subtree backends such as FSEvents don't enumerate on registration.
+        assert!(first.is_none() && second.is_none());
+    }
+    assert!(
+        timeout(Duration::from_secs(1), store.reserve_recursive(false))
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_string_lossy().into_owned();
+    let mut opts = options("kt");
+    opts.recursive = false;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let id = store
+        .start(std::slice::from_ref(&path), opts, move |batch| {
+            let _ = tx.send(batch);
+        })
+        .unwrap();
+    assert!(store.is_active(id).unwrap());
+    let cleanup = store.clone().retire();
+    assert!(timeout(Duration::from_secs(1), &mut queued)
+        .await
+        .unwrap()
+        .is_err());
+    assert!(store.reserve_recursive(false).await.is_err());
+    assert!(store.start(&[path], options("kt"), |_| {}).is_err());
+    std::fs::write(root.path().join("retired.kt"), "retired").unwrap();
+    assert!(timeout(Duration::from_millis(150), rx.recv())
+        .await
+        .is_err());
+    cleanup();
+    assert_eq!(store.list().unwrap(), Vec::<u32>::new());
+    assert_eq!(store.source_count(), 0);
+}
+
+#[tokio::test]
+async fn recursive_watch_covers_renamed_subtrees_and_subsequent_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("android");
+    let module = base.join("outside");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir_all(module.join("src/main")).unwrap();
+    std::fs::write(module.join("src/main/App.kt"), "initial").unwrap();
+    let store = WatchStore::new();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut opts = options("kt");
+    opts.file_extensions = None;
+    let id = store
+        .start(&[root.to_string_lossy().into_owned()], opts, move |batch| {
+            let _ = tx.send(batch);
+        })
+        .unwrap();
+    std::fs::rename(module, root.join("app")).unwrap();
+    timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let target = root.join("app/src/main/App.kt");
+    std::fs::write(&target, "updated").unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let batch = rx.recv().await.unwrap();
+            assert_eq!(batch.watch_id, id);
+            if batch.events.iter().any(|event| {
+                event.path == target.to_string_lossy()
+                    && event.content.as_deref() == Some("updated")
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    store.stop(id).unwrap();
+}

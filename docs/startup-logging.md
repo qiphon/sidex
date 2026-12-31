@@ -31,6 +31,12 @@ Three frontend milestones use elapsed milliseconds since the current WebView nav
 
 The workbench can report `workbench` ready before layout restoration completes. The first text editor milestone observes no keystrokes. For an end-to-end typing check, run `bun test tests/desktop/startup.test.mjs` against a built frontend with Chromium. This test uses a simulated filesystem and a stalled language gallery. It waits for a typed character in the rendered editor.
 
+## Workbench event loop
+
+In the WebView console, filter for `[Startup] service=workbench-event-loop delay_ms=`. A timer runs every 200 ms during the first 15 seconds of workbench startup. A visible window reports a tick that arrives at least 100 ms late, including a delay spanning the last tick. Visibility changes reset the measurement. The number measures timer lateness and can include scheduling delays. It cannot identify which function ran or whether the native application stopped responding.
+
+This diagnostic stays in the local console. It records no path, text or key value. The automatic scan scheduler uses activity events only to restart its quiet period and removes the listeners once its queue empties.
+
 ## First-open syntax highlighting
 
 Search for `service=highlight-` to follow the initial theme and syntax pipeline: `highlight-theme-restore`, `highlight-theme-load`, `highlight-grammar-registration`, `highlight-oniguruma`, `highlight-grammar`, `highlight-palette`, `highlight-first-tokens`, and `highlight-model-tokens`. If asynchronous tokenization is enabled, `highlight-worker` and `highlight-worker-theme` report worker initialization and theme acknowledgment. A model may be initialized again when the final theme is published; this is expected. Workbench logs also include grammar counts, palette size and the first encoded token/foreground counts, without logging source text. A canceled model initialization may report `failed` when superseded by the final theme.

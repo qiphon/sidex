@@ -4,6 +4,7 @@
  *  Rust backend via `invoke()` from @tauri-apps/api/core.
  *--------------------------------------------------------------------------------------------*/
 
+import { workspaceStartup } from './workspaceStartup.js';
 import { runtimeErrors } from '../../../../runtime-errors.js';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
@@ -355,7 +356,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 			if (!this._watches.has(registration)) {
 				return;
 			}
-			const id = await invoke<number>('watch_start', {
+			const start = invoke<number>('watch_start', {
 				paths: [path],
 				options: {
 					recursive: opts.recursive,
@@ -363,6 +364,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 					ignore_patterns: opts.excludes.length > 0 ? opts.excludes : undefined
 				}
 			});
+			const id = await (opts.recursive ? workspaceStartup.track(start) : start);
 			if (!this._watches.has(registration)) {
 				await invoke('watch_stop', { id });
 				return;

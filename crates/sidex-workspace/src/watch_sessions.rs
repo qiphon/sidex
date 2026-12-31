@@ -10,10 +10,11 @@ use std::sync::{
     Arc, Mutex, Weak,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 const BATCH_SIZE: usize = 256;
+const RETIRED: &str = "Watch registration cancelled because the window closed or reloaded";
 // A late batch from a previous page must not match a new subscription on reload.
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
 /// Maximum file size to read content for (100KB)
@@ -99,6 +100,9 @@ impl Source {
         sub: Arc<Subscription>,
     ) -> Result<(), String> {
         let mut native = self.watcher.lock().map_err(|e| e.to_string())?;
+        if sub.registrations.is_closed() {
+            return Err(RETIRED.into());
+        }
         if native.is_none() {
             let subscribers = Arc::clone(&self.subscribers);
             let mut watcher = RecommendedWatcher::new(
@@ -122,6 +126,9 @@ impl Source {
             )
             .map_err(|e| e.to_string())?;
             for path in paths {
+                if sub.registrations.is_closed() {
+                    return Err(RETIRED.into());
+                }
                 watcher
                     .watch(path, mode)
                     .map_err(|e| format!("Failed to watch '{}': {e}", path.display()))?;
@@ -143,6 +150,7 @@ struct Pending {
 }
 
 struct Subscription {
+    registrations: Arc<Semaphore>,
     ignore: Mutex<Option<GlobSet>>,
     extensions: Option<HashSet<String>>,
     pending: Mutex<Pending>,
@@ -151,6 +159,9 @@ struct Subscription {
 
 impl Subscription {
     fn enqueue(&self, event: &Event) {
+        if self.registrations.is_closed() {
+            return;
+        }
         let ignore = self
             .ignore
             .lock()
@@ -216,6 +227,9 @@ impl Subscription {
                 else {
                     return;
                 };
+                if self.registrations.is_closed() {
+                    return;
+                }
                 let millis = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -248,16 +262,63 @@ impl Drop for Session {
     }
 }
 
-#[derive(Default)]
 pub struct WatchStore {
+    registrations: Arc<Semaphore>,
     sessions: Mutex<HashMap<u32, Session>>,
     sources: Mutex<HashMap<Roots, Weak<Source>>>,
+}
+
+impl Default for WatchStore {
+    fn default() -> Self {
+        Self {
+            registrations: Arc::new(Semaphore::new(2)),
+            sessions: Mutex::default(),
+            sources: Mutex::default(),
+        }
+    }
 }
 
 impl WatchStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Inotify walks a tree to register its directories. Limit concurrent walks
+    /// before taking a shared blocking slot, leaving room for cheap file watches.
+    /// Native subtree watchers such as `FSEvents` need no additional limit.
+    pub async fn reserve_recursive(
+        &self,
+        recursive: bool,
+    ) -> Result<Option<OwnedSemaphorePermit>, String> {
+        if self.registrations.is_closed() {
+            return Err(RETIRED.into());
+        }
+        if recursive && cfg!(any(target_os = "linux", target_os = "android")) {
+            return self
+                .registrations
+                .clone()
+                .acquire_owned()
+                .await
+                .map(Some)
+                .map_err(|_| RETIRED.into());
+        }
+        Ok(None)
+    }
+
+    /// Cancel queued starts immediately. The caller runs the returned cleanup
+    /// off the UI thread, even if another start is still inside native `watch()`.
+    pub fn retire(self: Arc<Self>) -> impl FnOnce() + Send + 'static {
+        self.registrations.close();
+        move || {
+            let sessions = std::mem::take(
+                &mut *self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            drop(sessions);
+        }
     }
 
     /// Called on a blocking worker entered into the desktop Tokio runtime.
@@ -267,6 +328,9 @@ impl WatchStore {
         options: WatchOptions,
         emit: impl Fn(WatchEventBatch) + Send + 'static,
     ) -> Result<u32, String> {
+        if self.registrations.is_closed() {
+            return Err(RETIRED.into());
+        }
         let runtime = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
         if paths.is_empty() {
             return Err("At least one path must be provided".into());
@@ -297,6 +361,7 @@ impl WatchStore {
         let content = options.should_emit_content();
         let mode = options.recursive_mode();
         let sub = Arc::new(Subscription {
+            registrations: Arc::clone(&self.registrations),
             ignore: Mutex::new(build_ignore_globset(
                 options.ignore_patterns.as_deref().unwrap_or_default(),
             )?),
@@ -317,10 +382,13 @@ impl WatchStore {
             sub,
             worker,
         };
-        self.sessions
-            .lock()
-            .map_err(|e| e.to_string())?
-            .insert(id, session);
+        let mut sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+        // Retirement can race a long native registration. Never publish a
+        // session after the cleanup worker has drained the registry.
+        if self.registrations.is_closed() {
+            return Err(RETIRED.into());
+        }
+        sessions.insert(id, session);
         Ok(id)
     }
 

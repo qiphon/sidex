@@ -4,8 +4,8 @@
  *  instead of the VS Code extension host protocol.
  *--------------------------------------------------------------------------------------------*/
 
-import { Disposable } from '../../../../base/common/lifecycle.js';
-import { RunOnceScheduler, timeout } from '../../../../base/common/async.js';
+import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
+import { IntervalTimer, RunOnceScheduler, timeout } from '../../../../base/common/async.js';
 import type { IDisposable } from '../../../../base/common/lifecycle.js';
 import { Emitter } from '../../../../base/common/event.js';
 import { autorun, observableValue } from '../../../../base/common/observable.js';
@@ -24,7 +24,9 @@ import {
 	ISCMResource,
 	ISCMResourceGroup,
 	ISCMResourceDecorations,
-	ISCMActionButtonDescriptor
+	ISCMActionButtonDescriptor,
+	VIEWLET_ID,
+	VIEW_PANE_ID
 } from '../common/scm.js';
 import type {
 	ISCMHistoryProvider,
@@ -36,6 +38,8 @@ import type {
 } from '../common/history.js';
 import type { CancellationToken } from '../../../../base/common/cancellation.js';
 import type { ISCMArtifactProvider } from '../common/artifact.js';
+import { IViewsService } from '../../../services/views/common/viewsService.js';
+import { workspaceStartup } from '../../../../platform/files/browser/workspaceStartup.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
 import { IModelService } from '../../../../editor/common/services/model.js';
 import { ILanguageService } from '../../../../editor/common/languages/language.js';
@@ -1067,6 +1071,8 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 	private readonly _onDidChangeResources = new Emitter<void>();
 	readonly onDidChangeResources: Event<void> = this._onDidChangeResources.event;
 
+	private _initialRefresh?: DisposableStore;
+	private readonly _fileRefresh = this._register(new RunOnceScheduler(() => this.refreshInBackground('file'), 300));
 	private _refreshId = 0;
 	private _refreshing: Promise<void> | undefined;
 	private _queuedRefresh: Promise<void> | undefined;
@@ -1126,8 +1132,77 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 		return URI.from({ scheme: GIT_ORIGINAL_SCHEME, path: `/${relPath}` });
 	}
 
+	startAutoRefresh(views: IViewsService): void {
+		if (this._store.isDisposed || this._initialRefresh || this._refreshId) { return; }
+		const initial = this._initialRefresh = this._register(new DisposableStore());
+		const start = () => this._initialRefresh === initial ? this.refreshInBackground('poll') : Promise.resolve();
+		if (views.isViewContainerVisible(VIEWLET_ID) || views.isViewVisible(VIEW_PANE_ID)) {
+			void start();
+			return;
+		}
+
+		// A moved Changes pane can be visible outside the SCM container.
+		initial.add(views.onDidChangeViewContainerVisibility(e => {
+			if (e.visible && e.id === VIEWLET_ID) { void start(); }
+		}));
+		initial.add(views.onDidChangeViewVisibility(e => {
+			if (e.visible && e.id === VIEW_PANE_ID) { void start(); }
+		}));
+		initial.add(workspaceStartup.schedule('git', start));
+
+		// Keep checkout available without enumerating the entire worktree.
+		void invokeGit<string>('git_run', { path: this.rootUri.fsPath, args: ['branch', '--show-current'] }).then(branch => {
+			if (!initial.isDisposed && branch !== undefined) {
+				this._statusBarCommands.set([this._branchCommand(branch.trim() || 'HEAD')], undefined);
+			}
+		}).catch(err => this.logService.warn('[TauriGit] Cannot read current branch', err));
+	}
+
+	private _branchCommand(branch: string, modified = false): Command {
+		return {
+			id: 'git.checkoutTo',
+			title: `$(git-branch) ${branch}${modified ? '*' : ''}`,
+			tooltip: `Branch: ${branch}${modified ? ' (modified)' : ''}`
+		};
+	}
+
+	async ensureInitialStatus(): Promise<void> {
+		if (!this._lastChanges) {
+			let request = this._queuedRefresh ?? this.refresh('poll');
+			while (!this._lastChanges) {
+				await request;
+				// A mutation may supersede the first read. Follow its replacement
+				// without starting any retries when Git itself failed.
+				const next = this._queuedRefresh ?? this._refreshing;
+				if (!next || next === request || this._store.isDisposed) { break; }
+				request = next;
+			}
+		}
+		if (this._store.isDisposed || !this._lastChanges) {
+			throw new Error(localize('git.statusUnavailable', 'Could not read repository status. Refresh Source Control and try again.'));
+		}
+	}
+
+	onFileOperation(): void {
+		if (!this._initialRefresh && !this._store.isDisposed) {
+			this._fileRefresh.schedule();
+		}
+	}
+
+	private refreshInBackground(source: 'poll' | 'file'): Promise<void> {
+		return this.refresh(source).catch(err => this.logService.warn('[TauriGit] Background refresh failed', err));
+	}
+
 	refresh(source: 'poll' | 'file' | 'command' = 'command'): Promise<void> {
 		if (this._store.isDisposed) { return Promise.resolve(); }
+		const initial = this._initialRefresh;
+		if (initial) {
+			// The pending scan will include these file operations. An explicit
+			// command or opening SCM takes ownership of that scan immediately.
+			if (source === 'file') { return Promise.resolve(); }
+			this._initialRefresh = undefined;
+			initial.dispose();
+		}
 		if (this._refreshing) {
 			// A poll can share the current result. Mutations need one fresh result
 			// after it. Continuous saves must not starve an expensive status read.
@@ -1139,7 +1214,14 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 			};
 			return this._queuedRefresh ??= this._refreshing.then(runQueued, runQueued);
 		}
-		this._refreshing = this._refreshOnce(++this._refreshId).finally(() => { this._refreshing = undefined; });
+		// Explicit requests start at once, but indexing must still see that Git is busy.
+		const request = this._refreshOnce(++this._refreshId);
+		this._refreshing = (initial ? workspaceStartup.track(request) : request).finally(() => {
+			this._refreshing = undefined;
+			if (initial && !this._store.isDisposed) {
+				this._register(new IntervalTimer()).cancelAndSet(() => this.refreshInBackground('poll'), 10000);
+			}
+		});
 		return this._refreshing;
 	}
 
@@ -1199,11 +1281,7 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 
 		this._statusBarCommands.set(
 			[
-				{
-					id: 'git.checkoutTo',
-					title: `$(git-branch) ${branch}${total > 0 ? '*' : ''}`,
-					tooltip: `Branch: ${branch}${total > 0 ? ' (modified)' : ''}`
-				},
+				this._branchCommand(branch, total > 0),
 				{
 					id: 'git.sync',
 					title: ahead > 0 || behind > 0 ? `$(sync) ${behind}$(arrow-down) ${ahead}$(arrow-up)` : '$(sync)',
@@ -1479,10 +1557,9 @@ const resolveFirst = localize('git.resolveFirst', 'Resolve the conflicts and mar
 class TauriGitContribution extends Disposable implements IWorkbenchContribution {
 	static readonly ID = 'workbench.contrib.tauriGit';
 
-	private _pollHandle: ReturnType<typeof setInterval> | undefined;
-
 	constructor(
 		@ISCMService private readonly scmService: ISCMService,
+		@IViewsService private readonly viewsService: IViewsService,
 		@IWorkspaceContextService private readonly workspaceContextService: IWorkspaceContextService,
 		@IModelService private readonly modelService: IModelService,
 		@ILanguageService private readonly languageService: ILanguageService,
@@ -1557,6 +1634,7 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 			this.logService.warn('[TauriGit] git_find_repos unavailable or failed, falling back to checking root directory', err);
 		}
 
+		if (this._store.isDisposed) { return; }
 		let isRepo: boolean = false;
 		const finalRepoPath = selectedRepoPath || rootPath;
 		const originalProvider = new TauriGitOriginalFileProvider(finalRepoPath);
@@ -1576,6 +1654,7 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 			return;
 		}
 
+		if (this._store.isDisposed) { return; }
 		if (!isRepo) {
 			this.logService.info('[TauriGit] No git repositories found, skipping Git initialization');
 			return;
@@ -1616,30 +1695,18 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 			}
 		}));
 
-		const refresh = this._register(new RunOnceScheduler(() => provider.refresh('file'), 300));
 		this._register(this.fileService.onDidRunOperation(e => {
 			const movedIn = (e.isOperation(FileOperation.MOVE) || e.isOperation(FileOperation.COPY)) &&
 				isEqualOrParent(e.target.resource, finalRepoUri);
 			if (movedIn || isEqualOrParent(e.resource, finalRepoUri)) {
-				refresh.schedule();
+				provider.onFileOperation();
 			}
 		}));
 
 		// Register git file decoration provider (letter badges: M, D, A, U, R)
 		this._register(this.decorationsService.registerDecorationsProvider(provider.decorations));
 
-		await provider.refresh();
-
-		if (this._store.isDisposed) { return; }
-		this._pollHandle = setInterval(() => provider.refresh('poll'), 10000);
-		this._register({
-			dispose: () => {
-				if (this._pollHandle !== undefined) {
-					clearInterval(this._pollHandle);
-					this._pollHandle = undefined;
-				}
-			}
-		});
+		provider.startAutoRefresh(this.viewsService);
 	}
 
 	private _registerDiffCommands(provider: TauriGitSCMProvider): void {
@@ -1765,6 +1832,7 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 			await invokeGit('git_push', { path });
 		});
 		register('git.push', async () => {
+			await provider.ensureInitialStatus();
 			const target = provider.unpublishedBranch;
 			if (!target) {
 				return invokeGit('git_push', { path });
@@ -1782,6 +1850,7 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 
 	private _registerCommitCommand(provider: TauriGitSCMProvider, rootPath: string): void {
 		const commit = async (stageAll: boolean) => {
+			await provider.ensureInitialStatus();
 			if (provider.mergeGroup.resources.length) {
 				this.notifications.warn(resolveFirst);
 				return;
@@ -1808,6 +1877,7 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 
 		this._register(
 			CommandsRegistry.registerCommand('git.stageAll', async () => {
+				await provider.ensureInitialStatus();
 				if (provider.mergeGroup.resources.length) {
 					this.notifications.warn(resolveFirst);
 					return;
@@ -1850,6 +1920,7 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 
 		this._register(
 			CommandsRegistry.registerCommand('git.openAllChanges', async (_accessor, group?: ISCMResourceGroup) => {
+				await provider.ensureInitialStatus();
 				for (const current of provider.groups) {
 					if (group && group.id !== current.id) {
 						continue;
@@ -1894,6 +1965,7 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 					const resource = args[0];
 					const uri = resource?.sourceUri ?? resource;
 					if (uri?.fsPath) {
+						await provider.ensureInitialStatus();
 						if (provider.mergeGroup.resources.some(r => this.uriIdentityService.extUri.isEqual(r.sourceUri, uri)) &&
 							!await this._saveResolution(uri)) {
 							return;

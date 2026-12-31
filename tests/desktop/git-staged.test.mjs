@@ -239,7 +239,8 @@ test('SCM folder discard confirms the scope and keeps staged, ignored and unrela
     // The model refresh finishes before the tree has rendered the second index.json row.
     await rows.filter({ hasText: 'index.json' }).nth(1).waitFor({ timeout: 5000 });
     await compact.last().click({ button: 'right' });
-    await page.getByRole('menuitem', { name: /Discard Changes/ }).click({ timeout: 3000 });
+    // MenuActionViewItem intentionally ignores mouse-up for 100 ms after it opens.
+    await page.getByRole('menuitem', { name: /Discard Changes/ }).click({ delay: 150, timeout: 3000 });
     await dialog.waitFor({ timeout: 3000 });
     expect(await dialog.innerText()).toContain(extra);
     expect(await dialog.innerText()).toContain(partial);

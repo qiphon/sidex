@@ -27,7 +27,7 @@ impl WatchStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(label);
         if let Some(sessions) = removed {
-            tauri::async_runtime::spawn_blocking(move || drop(sessions));
+            tauri::async_runtime::spawn_blocking(sessions.retire());
         }
     }
 }
@@ -42,11 +42,12 @@ pub async fn watch_start(
     // Independent large directory trees must not saturate the whole blocking pool.
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let state = state.sessions_for(window.label())?;
+    let recursive = state.reserve_recursive(options.recursive).await?;
     let channel = format!("watch-batch:{}", window.label());
     let app = window.app_handle().clone();
     let slot = SLOTS.acquire().await.map_err(|e| e.to_string())?;
     tokio::task::spawn_blocking(move || {
-        let _slot = slot;
+        let _slots = (slot, recursive);
         state.start(&paths, options, move |batch| {
             let _ = app.emit(&channel, batch);
         })

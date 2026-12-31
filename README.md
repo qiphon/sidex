@@ -85,6 +85,10 @@ SideX 沿用 VS Code 的服务接口和依赖注入机制。[通用工作台入�
 
 [Git 工作台入口](src/vs/workbench/contrib/scm/browser/git.contribution.ts)调用 `git_find_repos`，按完整扫描的排序找到首个仓库后停止下探，并向源代码管理服务（SCM）注册提供器。刷新时，[`git_status`](src-tauri/src/commands/git.rs)调用 [`sidex-git`](crates/sidex-git/src/status.rs) 解析 `git status --porcelain=v2 -z -uall` 的输出。同一仓库的重叠刷新请求会合并，文件标记只对变化的路径分批更新。
 
+[启动调度器](src/vs/platform/files/browser/workspaceStartup.ts)在每个窗口协调首次自动 Git 状态查询、递归监听和自动索引。监听立即开始注册。源代码管理视图隐藏时，工作台先读取当前分支，通常等首屏恢复、递归监听注册结束且用户停止操作 600 毫秒再查询状态。打开源代码管理、手动刷新或执行依赖仓库状态的操作会立即触发或复用查询。自动 Git 查询最多排队 4.5 秒，自动索引每次进入调度器最多排队 12 秒。这些时限只约束调度等待，扫描耗时另计。
+
+Linux 和 Android 系统上的递归监听需要遍历目录，每个窗口最多并行注册两个递归监听。所有窗口仍共用四个注册名额。macOS 保留系统的 FSEvents 递归监听方式。窗口关闭或重载后，旧页面的待注册请求失效，已进入系统调用的注册在返回后释放。
+
 例如，先暂存 `说明.md`，再编辑并保存它。解析器分别读取索引相对 `HEAD` 的变化、工作区相对索引的变化，因此同一路径会同时出现在 **Staged Changes** 和 **Changes**。`-z` 用空字符分隔记录，中文路径和含空格的文件名可直接读取。
 
 ### 扩展、代码导航与格式化
