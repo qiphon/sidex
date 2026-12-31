@@ -2,7 +2,9 @@
 
 ## Project skills (mandatory)
 
-At the beginning of every SideX task, read `.agents/skills/sidex-development/SKILL.md` in full before editing. It is the canonical project workflow for TDD, Bun-only verification, automatic commit and push, post-push CI monitoring and repair. Apply relevant nested instructions as well. The legacy `.ai-skills/` files refer to this canonical skill; do not follow outdated commands that conflict with it. Finish verified modifications by committing and pushing automatically, including changes to project skills. Do not require a separate push request.
+At the beginning of every SideX task, read `.agents/skills/sidex-development/SKILL.md` in full. It is the canonical project workflow for collaboration, TDD, Bun-only verification, automatic commit and push, post-push CI monitoring and repair. Apply relevant nested instructions as well. Follow this workflow wherever legacy instructions in `.ai-skills/` or `.monkeycode/` conflict with it.
+
+**Multi-agent collaboration is mandatory for every SideX request**, including small changes, documentation, questions and read-only investigations. The lead must start or reuse at least one real subagent for each request and incorporate its work before delivery. Subagents follow their assigned scope and report to the lead. The lead alone runs the branch and delivery procedures below, including automatic commit and push for verified changes to project skills.
 
 ## Key Commands
 

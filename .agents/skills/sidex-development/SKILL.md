@@ -1,9 +1,20 @@
 ---
 name: sidex-development
-description: Follow SideX's latest release branch selection, test-first verification, Bun-only build, automatic commit and push, GitHub Actions monitoring and failed-build repair workflow. Read for every SideX code, test, configuration or documentation modification and for explicit commit/push requests.
+description: Use mandatory multi-agent collaboration for every SideX request, including questions and small changes. Covers release branch selection, TDD, Bun verification, automatic commit and push, and GitHub Actions monitoring and repair.
 ---
 
 # SideX development and delivery
+
+## Mandatory multi-agent collaboration
+
+For every top-level SideX request, the lead must start or reuse at least one real subagent. Delegate a concrete part of the current request early and work in parallel where possible. Task size never waives this requirement.
+
+- For questions, read-only investigations and small changes, have a subagent independently check evidence, reproduce the issue or review the proposed answer or diff. Keep read-only work read-only.
+- For larger changes, split independent work by module or responsibility and assign an independent review. Give each subagent a goal, scope, acceptance checks and expected output. Use one writer per file at a time. Coordinate shared interfaces and handoffs through the lead.
+- Subagents must not spawn other agents. Work in the lead's selected worktree, respect the test-first sequence below, preserve others' changes and report findings, edited paths, checks and unresolved risks. Only the lead may switch branches, stage, commit, push or manage Actions checks.
+- The lead collects and verifies the results, resolves disagreements, integrates changes and runs the applicable delivery checks. If a subagent fails, retry or reassign its work. If delegation is technically unavailable, disclose the limitation and identify any unreviewed work. Never present a self-review as a second agent's work.
+
+The lead applies the project-wide procedures below once per request. Subagents follow the relevant editing and verification rules within their assignments.
 
 ## Before editing
 
