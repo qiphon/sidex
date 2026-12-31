@@ -95,11 +95,17 @@ pub fn write_file_bytes(path: String, content: Vec<u8>) -> Result<(), String> {
     ws::write_file_bytes(Path::new(&path), &content).map_err(|e| io_err(&path, &e))
 }
 
-#[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
-pub fn read_dir(path: String) -> Result<Vec<DirEntry>, String> {
+pub async fn read_dir(path: String) -> Result<Vec<DirEntry>, String> {
     validate_path(&path)?;
-    let entries = ws::read_dir(Path::new(&path)).map_err(|e| io_err(&path, &e))?;
+    // Listing a large folder also reads metadata for each child.
+    tokio::task::spawn_blocking(move || list_directory(&path))
+        .await
+        .map_err(|err| format!("Directory worker failed: {err}"))?
+}
+
+fn list_directory(path: &str) -> Result<Vec<DirEntry>, String> {
+    let entries = ws::read_dir(Path::new(path)).map_err(|e| io_err(path, &e))?;
 
     Ok(entries
         .into_iter()

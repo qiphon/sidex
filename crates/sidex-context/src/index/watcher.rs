@@ -16,18 +16,6 @@ pub struct FileWatcher {
     receiver: mpsc::Receiver<IndexEvent>,
 }
 
-const SKIP_SEGMENTS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    "__pycache__",
-    ".venv",
-    "vendor",
-    ".next",
-];
-
 const INDEXABLE_EXTENSIONS: &[&str] = &[
     "rs", "py", "pyi", "js", "jsx", "mjs", "cjs", "ts", "tsx", "go", "c", "h", "cpp", "cc", "cxx",
     "hpp", "java", "rb", "rake", "sh", "bash", "json", "toml", "html", "htm", "css", "md", "yaml",
@@ -38,7 +26,7 @@ const INDEXABLE_EXTENSIONS: &[&str] = &[
 fn should_skip_path(path: &Path) -> bool {
     for component in path.components() {
         let s = component.as_os_str().to_string_lossy();
-        if SKIP_SEGMENTS.iter().any(|skip| *skip == s.as_ref()) {
+        if super::SKIP_DIRS.contains(&s.as_ref()) {
             return true;
         }
         if s.starts_with('.') && s.len() > 1 {
@@ -156,6 +144,7 @@ mod tests {
     #[test]
     fn test_skip_path() {
         assert!(should_skip_path(Path::new("node_modules/foo/bar.js")));
+        assert!(should_skip_path(Path::new("out/soong/Generated.java")));
         assert!(should_skip_path(Path::new(".git/HEAD")));
         assert!(should_skip_path(Path::new("src/.hidden/foo.rs")));
         assert!(!should_skip_path(Path::new("src/main.rs")));

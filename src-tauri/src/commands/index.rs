@@ -6,6 +6,7 @@
 //! - Incremental updates for file changes
 //! - Multi-threaded indexing with Rayon
 
+use super::settings::SettingsStore;
 use dashmap::DashMap;
 use rayon::prelude::*;
 use regex::Regex;
@@ -42,6 +43,12 @@ impl Default for IndexOptions {
                 "target".to_string(),
                 "dist".to_string(),
                 "build".to_string(),
+                "out".to_string(),
+                ".gradle".to_string(),
+                ".kotlin".to_string(),
+                ".cxx".to_string(),
+                ".externalNativeBuild".to_string(),
+                ".repo".to_string(),
                 "__pycache__".to_string(),
                 ".next".to_string(),
             ]),
@@ -209,7 +216,13 @@ impl InvertedIndex {
         content.hash(&mut hasher);
         let fingerprint = hasher.finish();
         if let Some(id) = self.path_to_id.get(&path_str) {
-            if self.files.get(id.value()).is_some_and(|file| file.fingerprint == fingerprint) { return Ok(()); }
+            if self
+                .files
+                .get(id.value())
+                .is_some_and(|file| file.fingerprint == fingerprint)
+            {
+                return Ok(());
+            }
         }
 
         let Ok(text) = String::from_utf8(content) else {
@@ -620,15 +633,16 @@ fn get_line_at(path: &str, line_number: usize) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Collect all files to index in a directory
-#[allow(clippy::unnecessary_wraps)]
-fn collect_files(root: &Path, options: &IndexOptions) -> Result<Vec<std::path::PathBuf>, String> {
-    let max_file_size = options.max_file_size.unwrap_or(DEFAULT_MAX_FILE_SIZE);
+/// Prune generated trees during traversal. File size is checked once in `index_file`.
+fn collect_files(
+    root: &Path,
+    options: &IndexOptions,
+    respect_gitignore: bool,
+) -> Vec<std::path::PathBuf> {
     let exclude_dirs: HashSet<String> = options
         .exclude_dirs
         .as_ref()
-        .map(|v| v.iter().cloned().collect())
-        .unwrap_or_default();
+        .map_or_else(HashSet::new, |v| v.iter().cloned().collect());
 
     let extensions: HashSet<String> = options
         .file_extensions
@@ -638,20 +652,22 @@ fn collect_files(root: &Path, options: &IndexOptions) -> Result<Vec<std::path::P
 
     let mut files = Vec::new();
 
-    for entry in walkdir::WalkDir::new(root)
+    let walker = ignore::WalkBuilder::new(root)
+        .standard_filters(false)
+        .git_ignore(respect_gitignore)
+        .git_exclude(respect_gitignore)
+        .require_git(false)
         .follow_links(false)
-        .max_depth(50)
-        .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !exclude_dirs.contains(name.as_ref())
+        .max_depth(Some(50))
+        .filter_entry(move |entry| {
+            entry.depth() == 0
+                || !entry.file_type().is_some_and(|kind| kind.is_dir())
+                || !exclude_dirs.contains(entry.file_name().to_string_lossy().as_ref())
         })
-    {
-        let Ok(entry) = entry else {
-            continue;
-        };
+        .build();
 
-        if !entry.file_type().is_file() {
+    for entry in walker.flatten() {
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
 
@@ -668,85 +684,123 @@ fn collect_files(root: &Path, options: &IndexOptions) -> Result<Vec<std::path::P
             }
         }
 
-        // Check file size
-        if let Ok(metadata) = entry.metadata() {
-            if metadata.len() > max_file_size {
-                continue;
-            }
-        }
-
-        files.push(entry.path().to_path_buf());
+        files.push(entry.into_path());
     }
 
-    Ok(files)
+    files
 }
 
-/// Shared index store for Tauri state
+/// Serialize operations before scheduling blocking work. Waiting behind a
+/// large build must not occupy the window thread or an async executor thread.
 pub struct IndexStore {
-    index: InvertedIndex,
-    mutation: std::sync::Mutex<()>,
+    index: Arc<tokio::sync::Mutex<InvertedIndex>>,
 }
 
 impl IndexStore {
     pub fn new(enable_trigram: bool) -> Self {
         Self {
-            index: InvertedIndex::new(enable_trigram),
-            mutation: std::sync::Mutex::new(()),
+            index: Arc::new(tokio::sync::Mutex::new(InvertedIndex::new(enable_trigram))),
         }
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&InvertedIndex) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let index = Arc::clone(&self.index).lock_owned().await;
+        tokio::task::spawn_blocking(move || operation(&index))
+            .await
+            .map_err(|err| format!("Index worker failed: {err}"))?
     }
 }
 
-/// Build index for a directory
+impl InvertedIndex {
+    fn sync(
+        &self,
+        root: &str,
+        options: &IndexOptions,
+        respect_gitignore: bool,
+        rebuild: bool,
+    ) -> Result<IndexStats, String> {
+        let root_path = Path::new(root);
+        if !root_path.is_dir() {
+            return Err(format!("Index root is not a directory: {root}"));
+        }
+
+        let files = collect_files(root_path, options, respect_gitignore);
+        let max_file_size = options.max_file_size.unwrap_or(DEFAULT_MAX_FILE_SIZE);
+        if rebuild || self.get_root() != root {
+            // Reserve CPU for the workbench and language services. Avoid
+            // launching a global Rayon worker per logical core on startup.
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(2)))
+                .build()
+                .map_err(|err| err.to_string())?;
+            self.clear();
+            self.set_root(root.to_owned());
+            pool.install(|| {
+                files.par_iter().for_each(|path| {
+                    let _ = self.index_file(path, max_file_size);
+                });
+            });
+        } else {
+            let current: HashSet<_> = files.iter().map(|file| file.to_string_lossy()).collect();
+            let deleted: Vec<_> = self
+                .path_to_id
+                .iter()
+                .filter(|entry| !current.contains(entry.key().as_str()))
+                .map(|entry| entry.key().clone())
+                .collect();
+            for path in deleted {
+                self.remove_file(&path);
+            }
+            // Keep removals serial to avoid racing the last posting for a word.
+            for file in &files {
+                let _ = self.index_file(file, max_file_size);
+            }
+        }
+        Ok(self.stats())
+    }
+}
+
+fn respect_gitignore(settings: &SettingsStore) -> bool {
+    // Older settings panels persisted the toggle as a string.
+    settings.inner.read().map_or(true, |settings| {
+        settings
+            .get_raw("sidex.indexing.respectGitignore")
+            .is_none_or(|value| value != false && value != "false")
+    })
+}
+
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn index_build(
+pub async fn index_build(
     state: State<'_, Arc<IndexStore>>,
+    settings: State<'_, Arc<SettingsStore>>,
     root: String,
     options: Option<IndexOptions>,
 ) -> Result<IndexStats, String> {
-    let _mutation = state.mutation.lock().map_err(|_| "index mutation unavailable")?;
-    let options = options.unwrap_or_default();
-    let root_path = Path::new(&root);
-
-    if !root_path.exists() {
-        return Err(format!("Root path does not exist: {root}"));
-    }
-
-    // Clear existing index and set new root
-    state.index.clear();
-    state.index.set_root(root.clone());
-
-    // Collect files to index
-    let files = collect_files(root_path, &options)?;
-
-    // Index files in parallel using Rayon
-    let max_file_size = options.max_file_size.unwrap_or(DEFAULT_MAX_FILE_SIZE);
-
-    files.par_iter().for_each(|file_path| {
-        let _ = state.index.index_file(file_path, max_file_size);
-    });
-
-    Ok(state.index.stats())
+    let respect = respect_gitignore(&settings);
+    state
+        .run(move |index| index.sync(&root, &options.unwrap_or_default(), respect, true))
+        .await
 }
 
 #[tauri::command]
-pub fn index_refresh(state: State<'_, Arc<IndexStore>>, root: String, options: Option<IndexOptions>) -> Result<IndexStats, String> {
-    let _mutation = state.mutation.lock().map_err(|_| "index mutation unavailable")?;
-    let options = options.unwrap_or_default();
-    let files = collect_files(Path::new(&root), &options)?;
-    if state.index.get_root() != root { state.index.clear(); state.index.set_root(root); }
-    let current: HashSet<_> = files.iter().map(|file| file.to_string_lossy().into_owned()).collect();
-    let deleted: Vec<_> = state.index.path_to_id.iter().filter(|entry| !current.contains(entry.key())).map(|entry| entry.key().clone()).collect();
-    for path in deleted { state.index.remove_file(&path); }
-    // Keep mutations serial: avoid races removing the last posting for a word.
-    for file in files { let _ = state.index.index_file(&file, options.max_file_size.unwrap_or(DEFAULT_MAX_FILE_SIZE)); }
-    Ok(state.index.stats())
+pub async fn index_refresh(
+    state: State<'_, Arc<IndexStore>>,
+    settings: State<'_, Arc<SettingsStore>>,
+    root: String,
+    options: Option<IndexOptions>,
+) -> Result<IndexStats, String> {
+    let respect = respect_gitignore(&settings);
+    state
+        .run(move |index| index.sync(&root, &options.unwrap_or_default(), respect, false))
+        .await
 }
 
 /// Search the index
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn index_search(
+pub async fn index_search(
     state: State<'_, Arc<IndexStore>>,
     query: String,
     options: Option<SearchOptions>,
@@ -754,66 +808,163 @@ pub fn index_search(
     if query.is_empty() {
         return Ok(Vec::new());
     }
-
-    let options = options.unwrap_or_default();
-
-    if options.regex {
-        state.index.search_regex(&query, &options)
-    } else if options.whole_word {
-        Ok(state.index.search_exact(&query, &options))
-    } else {
-        // Default to fuzzy search for partial matches
-        Ok(state.index.search_fuzzy(&query, &options))
-    }
+    state
+        .run(move |index| {
+            let options = options.unwrap_or_default();
+            if options.regex {
+                index.search_regex(&query, &options)
+            } else if options.whole_word {
+                Ok(index.search_exact(&query, &options))
+            } else {
+                Ok(index.search_fuzzy(&query, &options))
+            }
+        })
+        .await
 }
 
 /// Update index for changed files
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn index_update(
+pub async fn index_update(
     state: State<'_, Arc<IndexStore>>,
     changes: Vec<FileChange>,
 ) -> Result<(), String> {
-    let _mutation = state.mutation.lock().map_err(|_| "index mutation unavailable")?;
-    let max_file_size = DEFAULT_MAX_FILE_SIZE;
-
-    for change in changes {
-        match change.change_type.as_str() {
-            "created" | "modified" => {
-                let path = Path::new(&change.path);
-                if path.exists() {
-                    state.index.index_file(path, max_file_size)?;
+    state
+        .run(move |index| {
+            for change in changes {
+                match change.change_type.as_str() {
+                    "created" | "modified" => {
+                        let path = Path::new(&change.path);
+                        if path.exists() {
+                            index.index_file(path, DEFAULT_MAX_FILE_SIZE)?;
+                        }
+                    }
+                    "deleted" => index.remove_file(&change.path),
+                    _ => {}
                 }
             }
-            "deleted" => {
-                state.index.remove_file(&change.path);
-            }
-            _ => {}
-        }
-    }
-
-    Ok(())
+            Ok(())
+        })
+        .await
 }
 
-/// Get index statistics
 #[tauri::command]
-#[allow(clippy::unnecessary_wraps, clippy::needless_pass_by_value)]
-pub fn index_stats(state: State<'_, Arc<IndexStore>>) -> Result<IndexStats, String> {
-    Ok(state.index.stats())
+pub async fn index_stats(state: State<'_, Arc<IndexStore>>) -> Result<IndexStats, String> {
+    state.run(|index| Ok(index.stats())).await
 }
 
-/// Clear the index
 #[tauri::command]
-#[allow(clippy::unnecessary_wraps, clippy::needless_pass_by_value)]
-pub fn index_clear(state: State<'_, Arc<IndexStore>>) -> Result<(), String> {
-    let _mutation = state.mutation.lock().map_err(|_| "index mutation unavailable")?;
-    state.index.clear();
-    Ok(())
+pub async fn index_clear(state: State<'_, Arc<IndexStore>>) -> Result<(), String> {
+    state
+        .run(|index| {
+            index.clear();
+            Ok(())
+        })
+        .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn index_work_leaves_the_event_loop_free_and_serializes_mutations() {
+        let store = IndexStore::new(false);
+        let caller = std::thread::current().id();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let worker = store.run(move |index| {
+            assert_ne!(std::thread::current().id(), caller);
+            started.send(()).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            index.set_root("complete".into());
+            Ok(())
+        });
+        let next = async {
+            ready.await.unwrap();
+            // A window event must be able to run during indexing.
+            resume.send(()).unwrap();
+            store.run(|index| Ok(index.stats())).await
+        };
+        let (first, second) = tokio::join!(worker, next);
+        first.unwrap();
+        assert_eq!(second.unwrap().root_path, "complete");
+    }
+
+    #[test]
+    fn android_index_skips_generated_trees_and_refreshes_ignore_rules() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let root = dir.join("build"); // The selected root itself must not be filtered.
+        for path in [
+            "app/src/main/Main.kt",
+            "lib/src/Lib.java",
+            "settings.gradle.kts",
+            "app/src/main/AndroidManifest.xml",
+            "app/build/classes/Generated.java",
+            ".gradle/8/cache.kt",
+            ".kotlin/sessions/file.kt",
+            "app/.cxx/debug/temp.kt",
+            "app/.externalNativeBuild/file.kt",
+            ".repo/projects/tmp.kt",
+            "out/soong/temp.kt",
+            "app/generated/file.kt",
+            "lib/generated/file.kt",
+        ] {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "class MainActivity").unwrap();
+        }
+        fs::write(root.join("app/.gitignore"), "generated/\n").unwrap();
+        let root = root.to_str().unwrap();
+        let options = IndexOptions {
+            file_extensions: vec!["kt".into(), "java".into(), "kts".into(), "xml".into()],
+            ..IndexOptions::default()
+        };
+        let index = InvertedIndex::new(false);
+        let stats = index.sync(root, &options, true, true).unwrap();
+        assert_eq!(stats.total_files, 5);
+        assert_eq!(
+            index
+                .search_exact("MainActivity", &SearchOptions::default())
+                .len(),
+            5
+        );
+        fs::write(dir.join("build/.gitignore"), "lib/generated/\n").unwrap();
+        let refreshed = index.sync(root, &options, true, false).unwrap();
+        assert_eq!(refreshed.total_files, 4);
+        assert_eq!(
+            index
+                .search_exact("MainActivity", &SearchOptions::default())
+                .len(),
+            4
+        );
+        assert_eq!(
+            index
+                .sync(root, &options, false, false)
+                .unwrap()
+                .total_files,
+            6
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ignore_preference_accepts_boolean_and_persisted_text() {
+        let settings = SettingsStore::new();
+        assert!(respect_gitignore(&settings));
+        for (raw, expected) in [
+            (serde_json::json!(false), false),
+            (serde_json::json!("false"), false),
+            (serde_json::json!(true), true),
+        ] {
+            settings
+                .inner
+                .write()
+                .unwrap()
+                .set("sidex.indexing.respectGitignore", raw);
+            assert_eq!(respect_gitignore(&settings), expected);
+        }
+    }
 
     #[test]
     fn test_calculate_score() {

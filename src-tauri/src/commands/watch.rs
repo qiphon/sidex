@@ -415,13 +415,25 @@ fn spawn_debounce_task(
 }
 
 /// Start watching multiple paths with advanced options
-#[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub async fn watch_start(
     app: AppHandle,
     state: State<'_, Arc<WatchStore>>,
     paths: Vec<String>,
     options: WatchOptions,
+) -> Result<u32, String> {
+    // Registering a recursive watch can walk every directory on disk.
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || start_watch(app, &state, &paths, &options))
+        .await
+        .map_err(|err| format!("File watcher worker failed: {err}"))?
+}
+
+fn start_watch(
+    app: AppHandle,
+    state: &WatchStore,
+    paths: &[String],
+    options: &WatchOptions,
 ) -> Result<u32, String> {
     // Validate paths
     if paths.is_empty() {
@@ -450,7 +462,6 @@ pub async fn watch_start(
         build_ignore_globset(&options.ignore_patterns.clone().unwrap_or_default())?;
 
     // Clone values for the watcher closure
-    let app_clone = app.clone();
     let ignore_clone = ignore_globset.clone();
 
     // Build file extension set
@@ -462,7 +473,7 @@ pub async fn watch_start(
 
     // Spawn debounce task
     let (event_sender, debounce_task) =
-        spawn_debounce_task(watch_id, app_clone, debounce_duration, emit_content);
+        spawn_debounce_task(watch_id, app, debounce_duration, emit_content);
 
     let sender_clone = event_sender.clone();
 
@@ -525,19 +536,20 @@ pub async fn watch_start(
 }
 
 /// Stop a watch session and clean up resources
-#[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
-pub fn watch_stop(state: State<'_, Arc<WatchStore>>, id: u32) -> Result<(), String> {
-    let mut sessions = state.sessions.lock().map_err(|e| e.to_string())?;
-
-    if let Some(session) = sessions.remove(&id) {
-        // Abort the debounce task
-        session.debounce_task.stop();
-        // The watcher and other resources are dropped automatically
-        Ok(())
-    } else {
-        Err(format!("Watch session {id} not found"))
-    }
+pub async fn watch_stop(state: State<'_, Arc<WatchStore>>, id: u32) -> Result<(), String> {
+    let session = state
+        .sessions
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&id)
+        .ok_or_else(|| format!("Watch session {id} not found"))?;
+    session.debounce_task.stop();
+    // Native teardown may join the watcher thread. Release the sessions
+    // lock before waiting so new watches can still be registered.
+    tokio::task::spawn_blocking(move || drop(session))
+        .await
+        .map_err(|err| format!("File watcher shutdown failed: {err}"))
 }
 
 /// Update ignore patterns for an existing watch session

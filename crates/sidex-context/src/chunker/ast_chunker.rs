@@ -416,20 +416,16 @@ fn collect_chunks(
 // Chunk a directory recursively
 // ---------------------------------------------------------------------------
 
-const SKIP_DIRS: &[&str] = &[
-    "node_modules",
-    ".git",
-    "target",
-    "dist",
-    "build",
-    "__pycache__",
-    ".venv",
-    "vendor",
-    ".next",
-];
-
 /// Recursively chunk all supported files under `dir`, respecting `.gitignore`.
 pub fn chunk_directory(dir: &Path, workspace_root: &Path) -> Result<Vec<Chunk>> {
+    Ok(chunk_directory_limited(dir, workspace_root, usize::MAX))
+}
+
+pub(crate) fn chunk_directory_limited(
+    dir: &Path,
+    workspace_root: &Path,
+    limit: usize,
+) -> Vec<Chunk> {
     let walker = WalkBuilder::new(dir)
         .hidden(true)
         .git_ignore(true)
@@ -437,7 +433,7 @@ pub fn chunk_directory(dir: &Path, workspace_root: &Path) -> Result<Vec<Chunk>> 
         .git_exclude(true)
         .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
-            !SKIP_DIRS.iter().any(|s| name == *s)
+            entry.depth() == 0 || !crate::index::SKIP_DIRS.contains(&name.as_ref())
         })
         .build();
 
@@ -464,11 +460,14 @@ pub fn chunk_directory(dir: &Path, workspace_root: &Path) -> Result<Vec<Chunk>> 
         }
 
         if let Ok(chunks) = chunk_file(path, workspace_root) {
-            all_chunks.extend(chunks);
+            all_chunks.extend(chunks.into_iter().take(limit - all_chunks.len()));
+            if all_chunks.len() == limit {
+                break;
+            }
         }
     }
 
-    Ok(all_chunks)
+    all_chunks
 }
 
 // ---------------------------------------------------------------------------
@@ -656,6 +655,45 @@ const PI = 3.14159;
             chunks_a[0].content_hash, chunks_b[0].content_hash,
             "different content should produce different hashes"
         );
+    }
+
+    #[test]
+    fn android_sources_skip_generated_output_during_parsing_and_hashing() {
+        use crate::index::merkle::{build_tree, flatten};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for folder in [
+            "out/soong",
+            "app/build",
+            ".gradle/cache",
+            "app/src/main/java",
+        ] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("App.java"), "class App {}").unwrap();
+        }
+        let chunks = chunk_directory(root, root).unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(
+            Path::new(&chunks[0].file_path),
+            Path::new("app/src/main/java/App.java")
+        );
+        assert_eq!(flatten(&build_tree(root).unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn startup_chunk_limit_preserves_the_first_chunks_of_a_large_java_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("App.java"),
+            "class App { void one() {} void two() {} }",
+        )
+        .unwrap();
+        let full = chunk_directory(root, root).unwrap();
+        assert!(full.len() > 1);
+        let limited = chunk_directory_limited(root, root, 1);
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].id, full[0].id);
     }
 
     #[test]

@@ -42,15 +42,14 @@ impl IncrementalIndexer {
     }
 
     pub fn full_index(&mut self) -> Result<IndexStats> {
-        let start = Instant::now();
-
-        let mut chunks = chunker::chunk_directory(&self.workspace_root, &self.workspace_root)?;
-
-        // Cap total chunks to avoid memory blowup on huge repos
+        // Stop parsing at the existing limit to bound startup memory on large projects.
         const MAX_TOTAL_CHUNKS: usize = 50_000;
-        if chunks.len() > MAX_TOTAL_CHUNKS {
-            chunks.truncate(MAX_TOTAL_CHUNKS);
-        }
+        let start = Instant::now();
+        let chunks = chunker::ast_chunker::chunk_directory_limited(
+            &self.workspace_root,
+            &self.workspace_root,
+            MAX_TOTAL_CHUNKS,
+        );
 
         let mut files = std::collections::HashSet::new();
         for c in &chunks {

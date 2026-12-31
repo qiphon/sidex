@@ -220,19 +220,7 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 }
 
 fn should_skip(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | "node_modules"
-            | "target"
-            | "dist"
-            | "build"
-            | "__pycache__"
-            | ".venv"
-            | "vendor"
-            | ".next"
-            | ".DS_Store"
-    ) || name.starts_with('.')
+    name.starts_with('.') || super::SKIP_DIRS.contains(&name)
 }
 
 fn is_indexable_ext(ext: &str) -> bool {
