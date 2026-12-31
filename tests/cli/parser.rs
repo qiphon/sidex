@@ -63,3 +63,11 @@ fn requests_an_independent_window_with_optional_path() {
         assert!(parse([flag, "missing-project-directory"], &cwd).is_err());
     }
 }
+
+#[test]
+fn updated_binary_starts_locally_without_requesting_an_empty_workspace() {
+    let cwd = std::env::current_dir().unwrap();
+    let restart = parse(["--sidex-update-restart"], &cwd).unwrap();
+    assert!(restart.opens_new_window());
+    assert_ne!(restart, Action::NewWindow(None));
+}

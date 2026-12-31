@@ -36,6 +36,7 @@ fn image_path() -> UpdateResult<PathBuf> {
 
 pub(super) fn relaunch(_: &Path) -> UpdateResult<()> {
     Command::new(image_path()?)
+        .args(super::RESTART_ARGS)
         .env_remove("APPIMAGE")
         .env_remove("APPDIR")
         .spawn()?;

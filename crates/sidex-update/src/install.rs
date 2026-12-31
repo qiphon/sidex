@@ -9,6 +9,10 @@ use std::path::Path;
 
 use crate::UpdateResult;
 
+// Launch the new workbench directly, with normal session restoration.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const RESTART_ARGS: [&str; 2] = ["--sidex-desktop-child", "--sidex-update-restart"];
+
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]

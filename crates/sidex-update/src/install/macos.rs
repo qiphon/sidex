@@ -57,6 +57,8 @@ pub(super) fn relaunch(install_root: &Path) -> UpdateResult<()> {
     Command::new("/usr/bin/open")
         .arg("-n")
         .arg(bundle)
+        .arg("--args")
+        .args(super::RESTART_ARGS)
         .spawn()
         .map_err(|e| UpdateError::InstallFailed(format!("open -n spawn: {e}")))?;
     Ok(())

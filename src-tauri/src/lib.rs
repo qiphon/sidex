@@ -697,7 +697,19 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             state_db.ready();
 
             let updater = startup::StartupScope::start("updater");
-            if commands::updater::initialize(app.handle()).is_ok() { updater.ready(); } else { updater.failed(); }
+            match commands::updater::initialize(app.handle()) {
+                Ok(()) => updater.ready(),
+                Err(sidex_update::UpdateError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    // Another workbench is replacing this executable. Do not start an old copy.
+                    updater.failed();
+                    app.handle().exit(0);
+                    return Ok(());
+                }
+                Err(err) => {
+                    log::warn!("could not initialize updater: {err}");
+                    updater.failed();
+                }
+            }
             let profiles = startup::StartupScope::start("profiles");
             if commands::profiles::initialize(app.handle()).is_ok() { profiles.ready(); } else { profiles.failed(); }
             let secrets = startup::StartupScope::start("secrets");
@@ -865,6 +877,7 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             commands::update_cancel,
             commands::update_state,
             commands::update_cleanup,
+            commands::update_window_ready,
             commands::update_quit_and_install,
             commands::profiles_load,
             commands::profiles_save,

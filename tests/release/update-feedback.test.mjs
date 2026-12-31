@@ -11,27 +11,34 @@ const { outputText } = ts.transpileModule(source, { compilerOptions: {
 const types = ['uninitialized', 'idle', 'disabled', 'checking for updates', 'available for download',
   'downloading', 'downloaded', 'updating', 'ready', 'overwriting', 'restarting'];
 const StateType = Object.fromEntries(types.map(t => [t.replace(/(^| )\w/g, s => s.trim().toUpperCase()), t]));
-function harness(check, missing = false, storage, channel) {
+function harness(check, missing = false, storage, channel, workbench = {}) {
+  const handlers = new Map();
+  const responses = [];
   const messages = [];
   const diagnostics = [];
   const runtimeErrors = new RuntimeErrors(data => diagnostics.push(data));
   let emit;
   const record = message => { messages.push(message); return { close() {} }; };
   const fake = {
+    Severity: { Warning: 2 }, IWorkingCopyService() {}, IStorageService() {}, WillSaveStateReason: { SHUTDOWN: 1 },
     getVersion: async () => '2.0.0',
     Emitter: class { fire() {} }, INotificationService() {}, IConfigurationService() {}, registerSingleton() {}, InstantiationType: {},
     StateType, State: { Uninitialized: { type: 'uninitialized' }, Idle: () => ({ type: 'idle' }) }, UpdateType: {},
-    listen: async (_, handler) => { emit = state => handler({ payload: state }); },
-    invoke: async (cmd, args) => cmd === 'update_state' ? { type: 'idle' } : check(emit, args)
+    listen: async (name, handler) => {
+      handlers.set(name, handler);
+      if (name === 'sidex://update/state-change') emit = state => handler({ payload: state });
+    },
+    invoke: async (cmd, args) => cmd === 'update_window_ready' ? responses.push(args) : cmd === 'update_state' ? { type: 'idle' } : check(emit, args)
   };
   const exports = {};
-  new Function('exports', 'globalThis', 'require', outputText)(exports, { localStorage: storage }, id => {
+  new Function('exports', 'globalThis', 'require', outputText)(exports, { localStorage: storage, document: workbench.document }, id => {
     if (missing && id.startsWith('@tauri-apps')) { throw Error('missing'); }
     return id.endsWith("runtime-errors.js") ? { runtimeErrors } : fake;
   });
-  const service = new exports.SidexUpdateService({ status: record, info: record, error: record, warn: record },
-    { getValue: key => key === 'update.downloadChannel' ? channel : undefined });
-  return { service, messages, diagnostics };
+  const service = new exports.SidexUpdateService({ status: record, prompt: (_, message) => record(message), info: record, error: record, warn: record },
+    { getValue: key => key === 'update.downloadChannel' ? channel : undefined }, workbench, workbench);
+  const prepare = payload => handlers.get('sidex://update/prepare')({ payload });
+  return { service, messages, diagnostics, prepare, responses };
 }
 for (const explicit of [false, true]) {
   test('check shows start and every result, explicit=' + explicit, async () => {
@@ -175,4 +182,34 @@ test('Actions failures are classified without passing the download URL to diagno
   const { service, diagnostics } = harness(() => { throw Error('HTTP 403 https://example.org/?token=secret'); });
   await service.checkForUpdates(true, 'actions');
   expect(diagnostics).toEqual([{ operation: 'update.actions', reason: 'forbidden' }]);
+});
+
+test('restart protects unsaved files, flushes workspace state and releases cancelled windows', async () => {
+  for (const mode of ['clean', 'dirty', 'edited-during-flush', 'storage-error']) {
+    let blocked = false;
+    let flushed = false;
+    const workbench = {
+      document: {
+        body: { append() {} },
+        createElement: () => ({
+          showModal() { blocked = true; }, remove() { blocked = false; }, addEventListener() {},
+        }),
+      },
+      hasDirty: mode === 'dirty',
+      async flush(reason) {
+        expect(reason).toBe(1);
+        flushed = true;
+        if (mode === 'edited-during-flush') this.hasDirty = true;
+        if (mode === 'storage-error') throw Error('flush failed');
+      },
+    };
+    const { prepare, responses } = harness(undefined, false, undefined, undefined, workbench);
+    await Bun.sleep(0);
+    await prepare('run-one');
+    expect(flushed).toBe(mode !== 'dirty');
+    expect(responses).toEqual([{ id: 'run-one', ready: mode === 'clean' }]);
+    expect(blocked).toBe(mode === 'clean');
+    await prepare(null);
+    expect(blocked).toBe(false);
+  }
 });

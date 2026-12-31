@@ -132,6 +132,21 @@ pub fn start_or_forward(
     Ok(primary)
 }
 
+/// The new executable may run before the old one releases its mailbox.
+/// Wait briefly for ownership, but never forward the restart to the old process.
+pub fn start_after_update(
+    home: &Path,
+    receive: fn(Vec<u8>) -> bool,
+) -> std::io::Result<Option<Primary>> {
+    for _ in 0..50 {
+        if let Some(primary) = try_start(home, receive)? {
+            return Ok(Some(primary));
+        }
+        thread::sleep(POLL);
+    }
+    Ok(None)
+}
+
 /// Claim the mailbox if available, leaving any running window untouched.
 pub fn try_start(
     home: &Path,

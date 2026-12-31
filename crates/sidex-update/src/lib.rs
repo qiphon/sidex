@@ -34,6 +34,7 @@ pub mod manager;
 pub mod manifest;
 pub mod signature;
 pub mod state;
+pub mod windows;
 
 pub use manager::{UpdateConfig, UpdateManager, UpdateObserver};
 pub use manifest::{Platform, ReleaseManifest, UpdateInfo};

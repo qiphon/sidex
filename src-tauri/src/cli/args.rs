@@ -11,6 +11,7 @@ pub struct Target {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Start,
+    UpdateRestart,
     NewWindow(Option<Target>),
     Help,
     Version,
@@ -26,7 +27,7 @@ impl Action {
         // --goto also produces Open, but targets the running editor.
         matches!(
             self,
-            Self::NewWindow(_) | Self::Open(Target { line: None, .. })
+            Self::UpdateRestart | Self::NewWindow(_) | Self::Open(Target { line: None, .. })
         )
     }
 }
@@ -39,6 +40,7 @@ where
     let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
     let (path, line, column) = match args.as_slice() {
         [] => return Ok(Action::Start),
+        [flag] if flag == "--sidex-update-restart" => return Ok(Action::UpdateRestart),
         [flag] if flag == "--help" || flag == "-h" => return Ok(Action::Help),
         [flag] if flag == "--version" || flag == "-v" => return Ok(Action::Version),
         [flag] if flag == "--install-shell-command" => return Ok(Action::InstallShellCommand),

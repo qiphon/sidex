@@ -188,7 +188,7 @@ export class SidexUpdateContribution extends Disposable {
 					{
 						id: 'sidex.update.restart',
 						label: 'Restart to Update',
-						tooltip: 'Relaunch SideX to apply the update',
+						tooltip: 'Save your work first. SideX will close all windows and restart to apply the update.',
 						class: undefined,
 						enabled: true,
 						run: () => {

@@ -76,6 +76,8 @@ pub struct InstanceGuard {
 pub fn start_or_forward(action: args::Action) -> Result<Option<InstanceGuard>, String> {
     #[cfg(unix)]
     let new_window = action.opens_new_window();
+    #[cfg(unix)]
+    let restarting = matches!(action, args::Action::UpdateRestart);
     let request = match action {
         args::Action::NewWindow(target) => {
             // Each desktop process owns its workbench, workspace services and CLI queue.
@@ -92,7 +94,7 @@ pub fn start_or_forward(action: args::Action) -> Result<Option<InstanceGuard>, S
             Some(launch(target, false)?)
         }
         args::Action::Add(target) => Some(launch(target, true)?),
-        args::Action::Start => None,
+        args::Action::Start | args::Action::UpdateRestart => None,
         _ => return Err("not a launch action".into()),
     };
     #[cfg(unix)]
@@ -110,7 +112,12 @@ pub fn start_or_forward(action: args::Action) -> Result<Option<InstanceGuard>, S
         if new_window {
             // The first `sidex PATH` can receive --add, --goto and --reuse-window.
             // Later paths launch locally even when another window owns the mailbox.
-            let primary = instance::try_start(&home, receive).map_err(|e| e.to_string())?;
+            let primary = if restarting {
+                instance::start_after_update(&home, receive)
+            } else {
+                instance::try_start(&home, receive)
+            }
+            .map_err(|e| e.to_string())?;
             return Ok(Some(InstanceGuard { _primary: primary }));
         }
         let primary =

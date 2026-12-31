@@ -6,14 +6,17 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use sidex_update::{
-    DisablementReason, State, UpdateConfig, UpdateManager, UpdateObserver, UpdateResult, UpdateType,
+    windows::Window, DisablementReason, State, UpdateConfig, UpdateManager, UpdateObserver,
+    UpdateResult, UpdateType,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
 /// Tauri event name carrying the latest [`State`] payload.
 pub const STATE_EVENT: &str = "sidex://update/state-change";
+const PREPARE_EVENT: &str = "sidex://update/prepare";
 
 /// Runtime opt-in for the update feed. `tauri.conf.json` intentionally ships
 /// with no `endpoints` entry under `plugins.updater` — a build from source
@@ -26,6 +29,7 @@ const UPDATE_ENDPOINT_ENV: &str = "SIDEX_UPDATE_ENDPOINT";
 /// App-state wrapper so Tauri can hold a single [`UpdateManager`] instance.
 pub struct UpdateManagerState {
     manager: OnceLock<UpdateManager>,
+    window: OnceLock<Window>,
     /// Whether an update endpoint was found at startup (env var or a static
     /// `endpoints` array in `tauri.conf.json`). `false` in the common
     /// from-source case, in which every update command below short-circuits
@@ -44,6 +48,7 @@ impl UpdateManagerState {
     pub const fn new() -> Self {
         Self {
             manager: OnceLock::new(),
+            window: OnceLock::new(),
             configured: OnceLock::new(),
         }
     }
@@ -54,6 +59,12 @@ impl UpdateManagerState {
 
     pub fn get(&self) -> Option<&UpdateManager> {
         self.manager.get()
+    }
+
+    fn window(&self) -> Result<&Window, String> {
+        self.window
+            .get()
+            .ok_or_else(|| "更新窗口服务未就绪。".to_string())
     }
 
     fn set_configured(&self, configured: bool) {
@@ -89,15 +100,73 @@ impl UpdateObserver for EventEmitter {
 /// stock build ends up unconfigured and every update command below becomes
 /// a no-op — see [`UpdateManagerState::is_configured`].
 pub fn initialize(app: &AppHandle) -> UpdateResult<()> {
+    let state = app.state::<UpdateManagerState>();
+    let executable = std::env::current_exe()?;
+    // AppImage processes mount the same file at different temporary paths.
+    #[cfg(target_os = "linux")]
+    let executable = std::env::var_os("APPIMAGE").map_or(executable, PathBuf::from);
+    let executable = executable.canonicalize()?;
+    let window = Window::register(&crate::app_dirs::app_data_dir(), &executable)?;
+    if state.window.set(window).is_ok() {
+        tauri::async_runtime::spawn(watch_restart(app.clone()));
+    }
+
     let config = read_config(app);
     let configured = !config.endpoints.is_empty();
     let manager = UpdateManager::new(config)?;
     manager.set_observer(Arc::new(EventEmitter { app: app.clone() }));
 
-    let state = app.state::<UpdateManagerState>();
     state.set(manager);
     state.set_configured(configured);
     Ok(())
+}
+
+// Native polling also reaches minimized workbenches whose JS timers are suspended.
+async fn watch_restart(app: AppHandle) {
+    let state = app.state::<UpdateManagerState>();
+    let Some(window) = state.window.get() else {
+        return;
+    };
+    let mut preparing = false;
+    loop {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        match window.pending() {
+            Ok(Some(request)) if request.close => {
+                app.exit(0);
+                return;
+            }
+            Ok(Some(request)) if !request.answered => {
+                // Repeat until acknowledged, including windows still loading the workbench.
+                preparing = true;
+                let _ = app.emit(PREPARE_EVENT, request.id);
+            }
+            Ok(None) if preparing => {
+                preparing = false;
+                let _ = app.emit(PREPARE_EVENT, Option::<String>::None);
+            }
+            Err(err) if preparing => {
+                log::warn!("could not read restart request: {err}");
+                // Fail closed until the owner cancels or the request can be read again.
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn update_window_ready(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, UpdateManagerState>,
+    id: String,
+    ready: bool,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("只有主工作台可以确认重启。".into());
+    }
+    state
+        .window()?
+        .respond(&id, ready)
+        .map_err(|e| e.to_string())
 }
 
 fn read_config(app: &AppHandle) -> UpdateConfig {
@@ -228,6 +297,10 @@ pub async fn update_download(
 #[tauri::command]
 pub async fn update_apply(state: tauri::State<'_, UpdateManagerState>) -> Result<State, String> {
     let manager = require_manager(&state)?.clone();
+    let _guard = state
+        .window()?
+        .single_window_install()
+        .map_err(|e| e.to_string())?;
     manager.apply_update().await.map_err(|e| e.to_string())?;
     Ok(manager.state())
 }
@@ -262,7 +335,20 @@ pub async fn update_quit_and_install(
     let manager = require_manager(&state)?.clone();
     #[cfg(not(target_os = "windows"))]
     let install_root = std::env::current_exe().map_err(|e| e.to_string())?;
+    if !matches!(
+        manager.state(),
+        State::Ready { .. } | State::Downloaded { .. }
+    ) {
+        return Err("请先下载更新再重启。".into());
+    }
+    let install = state.window()?.begin().map_err(|e| e.to_string())?;
+    install
+        .wait_for_windows(Duration::from_secs(20))
+        .await
+        .map_err(|e| e.to_string())?;
     manager.apply_update().await.map_err(|e| e.to_string())?;
+    // Registration must be open before the replacement enters Tauri setup.
+    drop(install);
     // NSIS relaunches the new executable after replacing the running one.
     #[cfg(not(target_os = "windows"))]
     sidex_update::install::relaunch(&install_root).map_err(|e| e.to_string())?;

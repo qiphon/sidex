@@ -6,7 +6,7 @@
  *  native `sidex-update` crate; this class is a thin bridge that:
  *
  *    1. invokes Rust Tauri commands for each VS Code lifecycle method
- *    2. subscribes to a single `sidex://update/state-change` Tauri event
+ *    2. subscribes to the `sidex://update/state-change` Tauri event
  *       and re-dispatches it through the workbench `onStateChange` emitter
  *--------------------------------------------------------------------------------------------*/
 
@@ -18,7 +18,9 @@ import { runtimeErrors } from '../../../../../runtime-errors.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
-import { INotificationService } from '../../../../platform/notification/common/notification.js';
+import { INotificationService, Severity } from '../../../../platform/notification/common/notification.js';
+import { IStorageService, WillSaveStateReason } from '../../../../platform/storage/common/storage.js';
+import { IWorkingCopyService } from '../../workingCopy/common/workingCopyService.js';
 import { IUpdateService, State, StateType, UpdateDownloadChannel, UpdateType } from '../../../../platform/update/common/update.js';
 
 const STATE_EVENT = 'sidex://update/state-change';
@@ -54,6 +56,8 @@ export class SidexUpdateService implements IUpdateService {
 	constructor(
 		@INotificationService private readonly notificationService: INotificationService,
 		@IConfigurationService private readonly configurationService: IConfigurationService,
+		@IWorkingCopyService private readonly workingCopies: IWorkingCopyService,
+		@IStorageService private readonly storage: IStorageService,
 	) {
 		this._tauriReady = loadTauri();
 		this._bootstrap();
@@ -92,6 +96,7 @@ export class SidexUpdateService implements IUpdateService {
 					this.setState(payload);
 				}
 			});
+			await tauri.event.listen('sidex://update/prepare', ({ payload }) => this.prepareWindow(tauri.core, payload));
 			const current = await tauri.core.invoke<unknown>('update_state');
 			// A live event or explicit check can finish before the initial snapshot.
 			if (this._state.type !== StateType.Uninitialized) { return; }
@@ -103,6 +108,41 @@ export class SidexUpdateService implements IUpdateService {
 		} catch (err) {
 			runtimeErrors.record('update.bootstrap', err);
 			this.setState(State.Idle(UpdateType.Archive));
+		}
+	}
+
+	private preparation?: { id: string; dialog: HTMLDialogElement };
+
+	// Freeze input between approving the restart and the native all-window decision.
+	// A cancelled attempt must leave this workbench usable, including any dirty editors.
+	private async prepareWindow(core: TauriCore, id: unknown): Promise<void> {
+		if (id === this.preparation?.id) { return; }
+		this.preparation?.dialog.remove();
+		this.preparation = undefined;
+		if (typeof id !== 'string') { return; }
+
+		const dialog = globalThis.document.createElement('dialog');
+		this.preparation = { id, dialog };
+		let ready = false;
+		try {
+			if (!this.workingCopies.hasDirty) {
+				dialog.textContent = '正在准备更新，等待所有 SideX 窗口安全退出…';
+				dialog.addEventListener('cancel', event => event.preventDefault());
+				globalThis.document.body.append(dialog);
+				dialog.showModal();
+				await this.storage.flush(WillSaveStateReason.SHUTDOWN);
+				ready = !this.workingCopies.hasDirty;
+			}
+		} catch (err) {
+			runtimeErrors.record('update.install', err);
+		}
+		if (this.preparation?.id !== id) { return; }
+		if (!ready) { dialog.remove(); }
+		try {
+			await core.invoke('update_window_ready', { id, ready });
+		} catch (err) {
+			dialog.remove();
+			runtimeErrors.record('update.install', err);
 		}
 	}
 
@@ -196,7 +236,14 @@ export class SidexUpdateService implements IUpdateService {
 			await tauri.core.invoke('update_quit_and_install');
 		} catch (err) {
 			try { globalThis.localStorage?.removeItem(pendingVersionKey); } catch { /* Storage may be disabled. */ }
-			this.showStatus(`SideX 安装更新失败，应用仍在运行。${String(err)}`);
+			const message = `SideX 安装更新失败，应用仍在运行。${String(err)}`;
+			if (this.state.type === StateType.Ready) {
+				this.notificationService.prompt(Severity.Warning, message, [
+					{ label: '重试安装', run: () => this.quitAndInstall() }
+				], { sticky: true });
+			} else {
+				this.showStatus(message);
+			}
 			runtimeErrors.record('update.install', err);
 		}
 	}
