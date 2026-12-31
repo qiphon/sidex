@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { IProfileExtension } from './desktopExtensionCatalog.js';
 
 // ---------------------------------------------------------------------------
 // Platform bootstrap / lifecycle
@@ -69,16 +70,16 @@ export interface IExtensionPlatformStatus {
   totalCrashes: number;
 }
 
-export async function bootstrapExtensionPlatform(): Promise<IExtensionPlatformBootstrap> {
-  return invoke<IExtensionPlatformBootstrap>('extension_platform_bootstrap');
+export async function bootstrapExtensionPlatform(enabledExtensions: IProfileExtension[]): Promise<IExtensionPlatformBootstrap> {
+  return invoke<IExtensionPlatformBootstrap>('extension_platform_bootstrap', { enabledExtensions });
 }
 
 export async function getExtensionPlatformStatus(): Promise<IExtensionPlatformStatus> {
   return invoke<IExtensionPlatformStatus>('extension_platform_status');
 }
 
-export async function restartExtensionPlatform(): Promise<IExtensionPlatformStatus> {
-  return invoke<IExtensionPlatformStatus>('extension_platform_restart');
+export async function restartExtensionPlatform(enabledExtensions: IProfileExtension[]): Promise<IExtensionPlatformStatus> {
+  return invoke<IExtensionPlatformStatus>('extension_platform_restart', { enabledExtensions });
 }
 
 export async function stopExtensionPlatform(): Promise<void> {
@@ -224,10 +225,6 @@ export async function getExtensionBisectState(): Promise<IBisectState> {
 // ---------------------------------------------------------------------------
 // WASM extension management
 // ---------------------------------------------------------------------------
-
-export async function loadWasmExtension(extensionId: string, wasmPath: string): Promise<void> {
-  return invoke<void>('wasm_load_extension', { extensionId, wasmPath });
-}
 
 export async function unloadWasmExtension(extensionId: string): Promise<void> {
   return invoke<void>('wasm_unload_extension', { extensionId });

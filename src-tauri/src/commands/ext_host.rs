@@ -3,6 +3,7 @@ use crate::commands::extension_platform::{
     ExtensionKind, ExtensionManifest, NodeRuntimeInfo, ResolvedNode,
 };
 use serde::{Deserialize, Serialize};
+use sidex_extensions::registry::{ProfileExtension, ProfileHost, ProfileHosts};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -32,6 +33,7 @@ struct ExtHostSession {
     session_id: String,
     started_at: Instant,
     restart_count: u32,
+    extension_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -42,7 +44,56 @@ pub struct ExtensionPlatformRuntimeState {
     pub session_id: Option<String>,
     pub uptime_secs: Option<u64>,
     pub restart_count: u32,
+    pub extension_count: usize,
     pub total_crashes: u32,
+}
+
+pub type DesktopHost = Arc<ProfileHost<ExtensionPlatformSupervisor>>;
+
+#[derive(Default)]
+pub struct ExtensionHostPool(Mutex<ProfileHosts<ExtensionPlatformSupervisor>>);
+
+impl ExtensionHostPool {
+    pub fn bind(&self, label: &str, catalog: Vec<ProfileExtension>) -> Result<DesktopHost, String> {
+        let mut windows = self.0.lock().map_err(|e| e.to_string())?;
+        // Release the last reference to a superseded worker outside the map lock.
+        let previous = windows.get(label);
+        let host = windows.bind(label, catalog, ExtensionPlatformSupervisor::new);
+        drop(windows);
+        drop(previous);
+        Ok(host)
+    }
+
+    pub fn get(&self, label: &str) -> Result<Option<DesktopHost>, String> {
+        Ok(self.0.lock().map_err(|e| e.to_string())?.get(label))
+    }
+
+    pub fn labels(&self, host: &DesktopHost) -> Result<Vec<String>, String> {
+        Ok(self.0.lock().map_err(|e| e.to_string())?.labels(host))
+    }
+
+    pub fn close_window(&self, label: &str) {
+        if let Ok(mut windows) = self.0.lock() {
+            if let Some(host) = windows.remove(label) {
+                // Window destruction runs on the UI thread. Graceful shutdown may wait.
+                tauri::async_runtime::spawn_blocking(move || drop(host));
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        if let Ok(mut windows) = self.0.lock() {
+            let hosts = std::mem::take(&mut *windows);
+            drop(windows);
+            drop(hosts);
+        }
+    }
+}
+
+impl Drop for ExtensionPlatformSupervisor {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
 }
 
 /// The extension platform supervisor. Owns the session registry and all
@@ -91,6 +142,7 @@ impl ExtensionPlatformSupervisor {
             session_id: started.session_id,
             started_at: Instant::now(),
             restart_count: 1,
+            extension_count: started.extension_count,
         });
         Ok(port)
     }
@@ -124,6 +176,7 @@ impl ExtensionPlatformSupervisor {
                 session_id: Some(s.session_id.clone()),
                 uptime_secs: Some(s.started_at.elapsed().as_secs()),
                 restart_count: s.restart_count,
+                extension_count: s.extension_count,
                 total_crashes: guard.total_crashes,
             }),
             None => Ok(ExtensionPlatformRuntimeState {
@@ -132,6 +185,7 @@ impl ExtensionPlatformSupervisor {
                 session_id: None,
                 uptime_secs: None,
                 restart_count: 0,
+                extension_count: 0,
                 total_crashes: guard.total_crashes,
             }),
         }
@@ -200,10 +254,13 @@ pub struct ExtensionManifestSummary {
 #[derive(Deserialize)]
 struct PortMessage {
     port: u16,
+    #[serde(default, rename = "extensionCount")]
+    extension_count: usize,
 }
 
 struct StartedSession {
     port: u16,
+    extension_count: usize,
     session_id: String,
     child: Child,
 }
@@ -313,7 +370,7 @@ fn spawn_host_process(
         let result = match reader.read_line(&mut line) {
             Ok(0) => Err("extension host exited before sending port message".to_string()),
             Ok(_) => serde_json::from_str::<PortMessage>(line.trim())
-                .map(|msg| msg.port)
+                .map(|msg| (msg.port, msg.extension_count))
                 .map_err(|error| format!("bad port message: {error}")),
             Err(error) => Err(format!("failed to read extension host port: {error}")),
         };
@@ -323,7 +380,7 @@ fn spawn_host_process(
         Ok(result) => result,
         Err(error) => Err(format!("extension host port wait failed: {error}")),
     };
-    let port = match port {
+    let (port, extension_count) = match port {
         Ok(port) => port,
         Err(error) => {
             log::warn!(target: "sidex_navigation", "[ExtPlatform] JS host did not report a valid port");
@@ -338,6 +395,7 @@ fn spawn_host_process(
 
     Ok(StartedSession {
         port,
+        extension_count,
         session_id,
         child,
     })

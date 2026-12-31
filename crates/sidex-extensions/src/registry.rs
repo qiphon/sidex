@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Result;
 use walkdir::WalkDir;
@@ -16,6 +17,79 @@ use crate::manifest::{
     is_version_greater, read_node_manifest, read_wasm_manifest, ExtensionKind, ExtensionManifest,
 };
 use crate::paths;
+
+/// An enabled installation from the workbench profile. Only system entries
+/// have no filesystem path and may resolve against the packaged catalog.
+#[derive(Clone, Debug, serde::Deserialize, PartialEq, Eq)]
+pub struct ProfileExtension {
+    pub id: String,
+    pub version: String,
+    pub path: Option<PathBuf>,
+}
+
+impl ProfileExtension {
+    pub fn matches(&self, id: &str, version: &str, path: Option<&Path>) -> bool {
+        self.id.eq_ignore_ascii_case(id) && self.version == version && self.path.as_deref() == path
+    }
+}
+
+/// A worker owns global registrations, so two windows may only reuse it
+/// when their enabled installation lists are identical.
+pub struct ProfileHost<T> {
+    pub extensions: Vec<ProfileExtension>,
+    pub host: T,
+}
+
+pub struct ProfileHosts<T>(HashMap<String, Arc<ProfileHost<T>>>);
+
+impl<T> ProfileHosts<T> {
+    pub fn new() -> Self {
+        Self(HashMap::new())
+    }
+
+    pub fn bind(
+        &mut self,
+        label: &str,
+        extensions: Vec<ProfileExtension>,
+        create: impl FnOnce() -> T,
+    ) -> Arc<ProfileHost<T>> {
+        let host = self
+            .0
+            .values()
+            .find(|h| h.extensions == extensions)
+            .cloned()
+            .unwrap_or_else(|| {
+                Arc::new(ProfileHost {
+                    extensions,
+                    host: create(),
+                })
+            });
+        self.0.insert(label.to_owned(), host.clone());
+        host
+    }
+
+    pub fn get(&self, label: &str) -> Option<Arc<ProfileHost<T>>> {
+        self.0.get(label).cloned()
+    }
+
+    pub fn labels(&self, host: &Arc<ProfileHost<T>>) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|(_, h)| Arc::ptr_eq(h, host))
+            .map(|(label, _)| label.clone())
+            .collect()
+    }
+
+    pub fn remove(&mut self, label: &str) -> Option<Arc<ProfileHost<T>>> {
+        self.0.remove(label)
+    }
+}
+
+impl<T> Default for ProfileHosts<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Registry of installed extensions.
 #[derive(Debug)]
@@ -64,39 +138,7 @@ impl ExtensionRegistry {
 
     /// Returns the default extension search paths.
     pub fn default_search_paths() -> Vec<PathBuf> {
-        let mut candidates = vec![paths::user_extensions_dir()];
-
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        candidates.push(home.join(".vscode").join("extensions"));
-        candidates.push(home.join(".cursor").join("extensions"));
-
-        if cfg!(target_os = "macos") {
-            candidates.push(PathBuf::from(
-                "/Applications/Cursor.app/Contents/Resources/app/extensions",
-            ));
-            candidates.push(PathBuf::from(
-                "/Applications/Visual Studio Code.app/Contents/Resources/app/extensions",
-            ));
-        }
-
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("extensions"));
-            candidates.push(cwd.join("dist").join("extensions"));
-        }
-
-        // De-duplicate
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for c in candidates {
-            if c.as_os_str().is_empty() {
-                continue;
-            }
-            let normalized = c.canonicalize().unwrap_or_else(|_| c.clone());
-            if seen.insert(normalized.clone()) {
-                out.push(normalized);
-            }
-        }
-        out
+        vec![paths::user_extensions_dir()]
     }
 
     /// Scans multiple directories, deduplicating and keeping the highest
@@ -344,6 +386,51 @@ mod tests {
         let json =
             format!(r#"{{ "name": "{name}", "publisher": "{publisher}", "version": "1.0.0" }}"#);
         parse_manifest_str(&json).unwrap()
+    }
+
+    #[test]
+    fn windows_only_share_hosts_while_their_enabled_installations_match() {
+        let enabled = vec![ProfileExtension {
+            id: "example.tool".into(),
+            version: "1.0.0".into(),
+            path: Some("extensions/tool".into()),
+        }];
+        let mut windows = ProfileHosts::new();
+        let first = windows.bind("first", enabled.clone(), || 1);
+        let second = windows.bind("second", enabled, || 2);
+        assert!(Arc::ptr_eq(&first, &second));
+        let disabled = windows.bind("second", vec![], || 3);
+        assert!(!Arc::ptr_eq(&first, &disabled));
+        assert_eq!(windows.labels(&first), ["first"]);
+        assert!(windows.get("second").unwrap().extensions.is_empty());
+        windows.remove("first");
+        assert!(windows.labels(&first).is_empty());
+    }
+
+    #[test]
+    fn profile_matches_only_the_listed_installation() {
+        let mut entry = ProfileExtension {
+            id: "Example.Tool".into(),
+            version: "1.0.0".into(),
+            path: Some("extensions/tool".into()),
+        };
+        let installed = Some(Path::new("extensions/tool"));
+        assert!(entry.matches("example.tool", "1.0.0", installed));
+        assert!(!entry.matches("example.hidden", "1.0.0", installed));
+        assert!(!entry.matches("example.tool", "2.0.0", installed));
+        assert!(!entry.matches("example.tool", "1.0.0", Some(Path::new("duplicate"))));
+        assert!(!entry.matches("example.tool", "1.0.0", None));
+        entry.path = None;
+        assert!(entry.matches("example.tool", "1.0.0", None));
+        assert!(!entry.matches("example.tool", "1.0.0", installed));
+    }
+
+    #[test]
+    fn default_discovery_does_not_include_other_editors_or_the_working_directory() {
+        assert_eq!(
+            ExtensionRegistry::default_search_paths(),
+            [paths::user_extensions_dir()]
+        );
     }
 
     #[test]

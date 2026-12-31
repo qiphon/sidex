@@ -2561,41 +2561,6 @@ pub async fn wasm_provide_formatting(
 }
 
 #[tauri::command]
-pub async fn wasm_load_extension(
-    extension_id: String,
-    wasm_path: String,
-    state: State<'_, Arc<WasmExtensionRuntime>>,
-) -> Result<(), String> {
-    let manifest = ExtensionManifest {
-        id: extension_id.clone(),
-        publisher: String::new(),
-        name: extension_id.clone(),
-        display_name: extension_id.clone(),
-        version: "0.0.0".to_string(),
-        path: std::path::Path::new(&wasm_path)
-            .parent()
-            .unwrap_or(std::path::Path::new("."))
-            .to_string_lossy()
-            .to_string(),
-        kind: crate::commands::extension_platform::ExtensionKind::Wasm,
-        main: None,
-        browser: None,
-        wasm_binary: Some(
-            std::path::Path::new(&wasm_path)
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string(),
-        ),
-        source: "user".to_string(),
-        builtin: false,
-        activation_events: Vec::new(),
-        contributes_keys: Vec::new(),
-    };
-    state.load_extension(&manifest)
-}
-
-#[tauri::command]
 pub async fn wasm_unload_extension(
     extension_id: String,
     state: State<'_, Arc<WasmExtensionRuntime>>,

@@ -7,7 +7,7 @@ mod startup;
 use commands::auth::AuthState;
 use commands::db_state::SidexDbState;
 use commands::debug::{DapClientStore, DebugAdapterStore};
-use commands::ext_host::ExtensionPlatformSupervisor;
+use commands::ext_host::ExtensionHostPool;
 use commands::extension_diagnostics::ExtensionDiagnosticsStore;
 use commands::extension_wasm::WasmExtensionRuntime;
 use commands::index::IndexStore;
@@ -487,6 +487,7 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
         .manage(startup::managed("marketplace", || Arc::new(commands::extensions::MarketplaceClientState::new())))
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<ExtensionHostPool>().close_window(window.label());
                 window.state::<Arc<TerminalStore>>().close_window(window.label());
                 window.state::<Arc<LspState>>().close_window(window.label().to_owned());
             }
@@ -505,7 +506,7 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
         .manage(startup::managed("checkpoints", commands::next_gen_tools::CheckpointStore::new))
         .manage(startup::managed("workspace-index", || Arc::new(IndexStore::new(false))))
         .manage(startup::managed("content-tracing", commands::content_tracing::TraceStore::new))
-        .manage(startup::managed("extension-supervisor", ExtensionPlatformSupervisor::new))
+        .manage(startup::managed("extension-supervisor", ExtensionHostPool::default))
         .manage(startup::managed("extension-diagnostics", ExtensionDiagnosticsStore::new))
         .manage(startup::managed("settings-state", || Arc::new(SettingsStore::new())))
         .manage(startup::managed("command-registry", || Arc::new(sidex_extension_api::CommandRegistry::new())))
@@ -1055,7 +1056,6 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             commands::extension_get_contributions,
             commands::install_extension_from_marketplace,
             // WASM extensions
-            commands::wasm_load_extension,
             commands::wasm_unload_extension,
             commands::wasm_list_extensions,
             commands::wasm_sync_document,
@@ -1230,8 +1230,8 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
                 if let Some(store) = app_handle.try_state::<Arc<DebugAdapterStore>>() {
                     store.kill_all();
                 }
-                if let Some(supervisor) = app_handle.try_state::<ExtensionPlatformSupervisor>() {
-                    let _ = supervisor.stop();
+                if let Some(supervisor) = app_handle.try_state::<ExtensionHostPool>() {
+                    supervisor.stop();
                 }
                 // Every other child-process owner is stopped explicitly here
                 // rather than left to Drop; the agent server needs the same

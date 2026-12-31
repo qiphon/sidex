@@ -1,4 +1,6 @@
+use super::ext_host::{DesktopHost, ExtensionHostPool};
 use serde::{Deserialize, Serialize};
+use sidex_extensions::registry::ProfileExtension;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -311,15 +313,10 @@ pub fn resolve_builtin_extensions_dir(app: &AppHandle) -> PathBuf {
         .resolve("extensions", tauri::path::BaseDirectory::Resource)
         .ok();
 
-    if let Some(ref p) = resource_extensions {
-        if p.exists() {
-            return p.clone();
-        }
+    if cfg!(debug_assertions) && !resource_extensions.as_ref().is_some_and(|p| p.exists()) {
+        return PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("extensions");
     }
-
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("extensions")
+    resource_extensions.unwrap_or_default()
 }
 
 /// Resource target is the installed executable's target, not the CI build host.
@@ -471,38 +468,13 @@ fn bundled_wasm_dir(app: &AppHandle) -> Option<PathBuf> {
     app.path().resolve("extension-host/wasm-extensions", tauri::path::BaseDirectory::Resource).ok()
 }
 
-pub fn extension_search_paths(app: &AppHandle) -> Vec<PathBuf> {
-    let builtin_ext = resolve_builtin_extensions_dir(app);
-    // NOTE: we intentionally do NOT scan other editors' extension dirs
-    // (~/.vscode/extensions, ~/.cursor/extensions, or their app bundles).
-    // Loading foreign user extensions pulls in incompatible/platform-native
-    // extensions and can mutate the user's other-editor runtimes.
-    let dist_ext = std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("dist")
-        .join("extensions");
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-
-    let rust_ext = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("extensions-rust");
-
-    let candidates = vec![
-        user_extensions_dir(),
-        // Legacy layout (~/.sidex/extensions) from releases before the XDG
-        // migration; keep scanning it so pre-migration installs keep working
-        // even if the migration was skipped or partially failed.
-        dirs::home_dir()
-            .map(|h| h.join(".sidex").join("extensions"))
-            .unwrap_or_default(),
-        builtin_ext,
+fn extension_search_paths(app: &AppHandle) -> Vec<PathBuf> {
+    // Never infer an install from a project directory or another editor.
+    let candidates = [
+        resolve_builtin_extensions_dir(app),
         bundled_wasm_dir(app).unwrap_or_default(),
-        rust_ext,
-        dist_ext,
-        cwd.join("extensions"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("extensions"),
+        #[cfg(debug_assertions)]
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("extensions-rust"),
     ];
 
     let mut seen = HashSet::new();
@@ -527,12 +499,34 @@ pub fn extension_search_paths(app: &AppHandle) -> Vec<PathBuf> {
     out
 }
 
-pub fn scan_extensions(app: &AppHandle, paths: &[PathBuf]) -> Vec<ExtensionManifest> {
-    let disable_ids = sidex_extensions::ExtensionRegistry::disabled_extension_ids();
+fn scan_extensions(app: &AppHandle, paths: &[PathBuf], enabled: &[ProfileExtension]) -> Vec<ExtensionManifest> {
+    let system = resolve_builtin_extensions_dir(app);
+    let system = system.canonicalize().unwrap_or(system);
+    let system = dunce::simplified(&system);
+    let disable_ids: HashSet<_> = sidex_extensions::ExtensionRegistry::disabled_extension_ids()
+        .into_iter().map(|id| id.to_ascii_lowercase()).collect();
     let disable_prefixes = ["anysphere.cursor", "cursor."];
 
     let mut by_id: HashMap<String, ExtensionManifest> = HashMap::new();
+    // Resolve user and workspace extensions at their recorded paths. A
+    // sibling installation (including a newer version) is never a candidate.
+    for item in enabled {
+        let Some(path) = &item.path else { continue };
+        if !path.is_absolute() || !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let Ok(manifest) = read_extension_manifest(app, path) else { continue };
+        let key = manifest.id.to_ascii_lowercase();
+        if item.matches(&manifest.id, &manifest.version, Some(Path::new(&manifest.path)))
+            && !disable_ids.contains(&key)
+            && !disable_prefixes.iter().any(|p| key.starts_with(p))
+        {
+            by_id.insert(key, manifest);
+        }
+    }
+
     for search_path in paths {
+        let is_system = search_path == system;
         let Ok(entries) = fs::read_dir(search_path) else {
             if search_path.exists() {
                 log::warn!("extension search path unreadable: {}", search_path.display());
@@ -551,10 +545,12 @@ pub fn scan_extensions(app: &AppHandle, paths: &[PathBuf]) -> Vec<ExtensionManif
             }
 
             let ext_dir = entry.path();
-            let manifest = match if ext_dir.join("sidex.toml").exists() {
-                read_wasm_extension_manifest(app, &ext_dir)
-            } else {
+            // The packaged WASM language engines are application components.
+            // A sidex.toml in a user directory cannot opt into this path.
+            let mut manifest = match if is_system {
                 read_extension_manifest(app, &ext_dir)
+            } else {
+                read_wasm_extension_manifest(app, &ext_dir)
             } {
                 Ok(manifest) => manifest,
                 Err(reason) => {
@@ -563,18 +559,21 @@ pub fn scan_extensions(app: &AppHandle, paths: &[PathBuf]) -> Vec<ExtensionManif
                 }
             };
 
-            if disable_ids.contains(&manifest.id)
-                || disable_prefixes.iter().any(|p| manifest.id.starts_with(p))
-            {
+            if is_system && !enabled.iter().any(|item| item.matches(&manifest.id, &manifest.version, None)) {
                 continue;
             }
-
-            let replace = match by_id.get(&manifest.id) {
-                Some(existing) => is_version_greater(&manifest.version, &existing.version),
+            manifest.builtin = true;
+            manifest.source = "builtin".into();
+            let key = manifest.id.to_ascii_lowercase();
+            if disable_ids.contains(&key) || disable_prefixes.iter().any(|p| key.starts_with(p)) {
+                continue;
+            }
+            let replace = match by_id.get(&key) {
+                Some(existing) => existing.builtin && is_version_greater(&manifest.version, &existing.version),
                 None => true,
             };
             if replace {
-                by_id.insert(manifest.id.clone(), manifest);
+                by_id.insert(key, manifest);
             }
         }
     }
@@ -721,22 +720,31 @@ pub fn build_init_data(
 }
 
 #[tauri::command]
-pub async fn list_available_extensions(app: AppHandle) -> Result<Vec<ExtensionManifest>, String> {
-    let paths = extension_search_paths(&app);
-    Ok(scan_extensions(&app, &paths))
+pub async fn list_available_extensions(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    pool: tauri::State<'_, ExtensionHostPool>,
+) -> Result<Vec<ExtensionManifest>, String> {
+    let host = pool.get(window.label())?;
+    let enabled = host.as_ref().map_or(&[][..], |host| host.extensions.as_slice());
+    Ok(scan_extensions(&app, &extension_search_paths(&app), enabled))
 }
 
 #[tauri::command]
 pub async fn extension_platform_bootstrap(
     app: AppHandle,
-    supervisor: tauri::State<'_, crate::commands::ext_host::ExtensionPlatformSupervisor>,
+    window: tauri::WebviewWindow,
+    enabled_extensions: Vec<ProfileExtension>,
+    pool: tauri::State<'_, ExtensionHostPool>,
     wasm_runtime: tauri::State<
         '_,
         std::sync::Arc<crate::commands::extension_wasm::WasmExtensionRuntime>,
     >,
 ) -> Result<serde_json::Value, String> {
     let started = std::time::Instant::now();
-    // Multiple desktop windows share a single supervisor and WASM runtime.
+    let host = pool.bind(window.label(), enabled_extensions)?;
+    let supervisor = &host.host;
+    // Only windows with the same enabled catalog share a supervisor.
     // Only callers which overlapped the current bootstrap reuse its snapshot.
     let mut bootstrap_result = supervisor.bootstrap_result.lock().await;
     if let Some((completed_at, result)) = bootstrap_result.as_ref() {
@@ -747,7 +755,7 @@ pub async fn extension_platform_bootstrap(
     log::info!(target: "sidex_navigation", "[ExtPlatform] bootstrap received");
     log::info!(target: "sidex_navigation", "[ExtPlatform] catalog scan started");
     let paths = extension_search_paths(&app);
-    let manifests = scan_extensions(&app, &paths);
+    let manifests = scan_extensions(&app, &paths, &host.extensions);
     log::info!(target: "sidex_navigation", "[ExtPlatform] catalog scan complete locations={} extensions={} elapsed_ms={}", paths.len(), manifests.len(), started.elapsed().as_millis());
     let native_binary = resolve_native_tsrs(&app);
     let backend = selected_typescript_backend(&manifests, native_binary.as_deref());
@@ -892,19 +900,23 @@ pub async fn extension_platform_bootstrap(
 
 #[tauri::command]
 pub async fn extension_platform_status(
-    app: AppHandle,
-    supervisor: tauri::State<'_, crate::commands::ext_host::ExtensionPlatformSupervisor>,
+    window: tauri::WebviewWindow,
+    pool: tauri::State<'_, ExtensionHostPool>,
 ) -> Result<serde_json::Value, String> {
-    let snapshot = supervisor.snapshot()?;
-    let paths = extension_search_paths(&app);
-    #[allow(clippy::cast_possible_truncation)]
-    let ext_count = scan_extensions(&app, &paths).len() as u32;
+    let Some(host) = pool.get(window.label())? else {
+        return Ok(serde_json::json!({ "running": false, "extensionCount": 0, "totalCrashes": 0 }));
+    };
+    host_status(&host)
+}
+
+fn host_status(host: &DesktopHost) -> Result<serde_json::Value, String> {
+    let snapshot = host.host.snapshot()?;
     Ok(serde_json::json!({
         "running": snapshot.running,
         "port": snapshot.port,
         "sessionId": snapshot.session_id,
         "uptimeSecs": snapshot.uptime_secs,
-        "extensionCount": ext_count,
+        "extensionCount": snapshot.extension_count,
         "restartCount": snapshot.restart_count,
         "totalCrashes": snapshot.total_crashes,
     }))
@@ -913,43 +925,61 @@ pub async fn extension_platform_status(
 #[tauri::command]
 pub async fn extension_platform_restart(
     app: AppHandle,
-    supervisor: tauri::State<'_, crate::commands::ext_host::ExtensionPlatformSupervisor>,
+    window: tauri::WebviewWindow,
+    enabled_extensions: Vec<ProfileExtension>,
+    pool: tauri::State<'_, ExtensionHostPool>,
 ) -> Result<serde_json::Value, String> {
     use tauri::Emitter;
 
+    let previous = pool.get(window.label())?;
+    let host = pool.bind(window.label(), enabled_extensions)?;
+    let restart = previous.as_ref().is_some_and(|old| std::sync::Arc::ptr_eq(old, &host));
+    drop(previous);
+    let supervisor = &host.host;
     let mut bootstrap_result = supervisor.bootstrap_result.lock().await;
     *bootstrap_result = None;
     let paths = extension_search_paths(&app);
-    let manifests = scan_extensions(&app, &paths);
+    let manifests = scan_extensions(&app, &paths, &host.extensions);
     let descriptions = build_extension_descriptions(&app, &manifests);
     let init_data = build_init_data(&descriptions, &[]);
     let init_data_json = serde_json::to_string(&init_data).map_err(|e| e.to_string())?;
-    let search_paths: Vec<String> = paths
-        .iter()
-        .map(|p| p.to_string_lossy().to_string())
-        .collect();
+    let search_paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
     let runtime = resolve_extension_runtime(&app)?;
-    let _ = supervisor.restart(&app, &runtime, &init_data_json, &search_paths)?;
-    drop(bootstrap_result);
-
-    let status = extension_platform_status(app.clone(), supervisor).await?;
-    if let Err(error) = app.emit("sidex-js-extension-host-restarted", &status) {
-        log::warn!("[ExtPlatform] Could not broadcast extension host restart: {error}");
+    if restart {
+        supervisor.restart(&app, &runtime, &init_data_json, &search_paths)?;
+    } else {
+        // A profile change can join an existing host without interrupting its windows.
+        supervisor.ensure_started(&app, &runtime, &init_data_json, &search_paths)?;
+    }
+    let status = host_status(&host)?;
+    if restart {
+        for label in pool.labels(&host)? {
+            if let Err(error) = app.emit_to(label.as_str(), "sidex-js-extension-host-restarted", &status) {
+                log::warn!("[ExtPlatform] Could not notify window of extension host restart: {error}");
+            }
+        }
     }
     Ok(status)
 }
 
 #[tauri::command]
 pub async fn extension_platform_stop(
-    supervisor: tauri::State<'_, crate::commands::ext_host::ExtensionPlatformSupervisor>,
+    window: tauri::WebviewWindow,
+    pool: tauri::State<'_, ExtensionHostPool>,
 ) -> Result<(), String> {
-    supervisor.stop()
+    if let Some(host) = pool.get(window.label())? {
+        host.host.stop()?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn extension_platform_init_data(app: AppHandle) -> Result<String, String> {
-    let paths = extension_search_paths(&app);
-    let manifests = scan_extensions(&app, &paths);
+pub async fn extension_platform_init_data(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    pool: tauri::State<'_, ExtensionHostPool>,
+) -> Result<String, String> {
+    let manifests = list_available_extensions(app.clone(), window, pool).await?;
     let descriptions = build_extension_descriptions(&app, &manifests);
     let init_data = build_init_data(&descriptions, &[]);
     serde_json::to_string(&init_data).map_err(|e| e.to_string())

@@ -616,6 +616,12 @@ export class ExtensionEnablementService extends Disposable implements IWorkbench
 	}
 
 	private _isDisabledByExtensionKind(extension: IExtension): boolean {
+		// SideX uses the web management server, but local main entries run in
+		// the desktop Bun host. Keep all other enablement and trust checks.
+		if ((globalThis as any).__SIDEX_TAURI__ === true && extension.manifest.main &&
+			(extension.location.scheme === 'file' || extension.type === ExtensionType.System)) {
+			return false;
+		}
 		if (
 			this.extensionManagementServerService.remoteExtensionManagementServer ||
 			this.extensionManagementServerService.webExtensionManagementServer

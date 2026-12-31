@@ -452,6 +452,11 @@ class ExtensionHost extends EventEmitter {
   }
 
   _handleDiscoverExtensions(id, params) {
+    if (this._catalogLocked) {
+      return { id, result: Array.from(this._extensions.values(), ({ manifest, extensionPath }) => ({
+        id: manifest.id, name: manifest.name, path: extensionPath, activationEvents: manifest.activationEvents,
+      })) };
+    }
     const searchPaths = (params && params.paths) || this._extensionPaths;
     const discovered = [];
     for (const searchPath of searchPaths) {
@@ -488,6 +493,12 @@ class ExtensionHost extends EventEmitter {
     const key = manifest.id.toLowerCase();
     const id = this._extensionIds.get(key) ?? manifest.id;
     const existing = this._extensions.get(id);
+    // A running desktop worker cannot widen its catalog via loadExtension.
+    // Installation and profile changes establish a fresh worker first.
+    if (this._catalogLocked && (!existing || existing.extensionPath !== extensionPath ||
+        existing.manifest.version !== manifest.version || existing.manifest.main !== manifest.main)) {
+      throw new Error('Extension is not in the enabled profile catalog');
+    }
     if (existing?.activated || this._activationPromises.has(id)) return existing;
     this._registerConfigurationDefaults(manifest);
     this._extensionIds.set(key, id);
@@ -6069,6 +6080,14 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
       if (!extPath) continue;
       try {
         const manifest = host._readManifest(extPath);
+        const expectedId = ext.identifier?.id;
+        const expected = ext.packageJson ?? ext.packageJSON;
+        if ((expectedId && expectedId.toLowerCase() !== manifest.id.toLowerCase()) ||
+            (expected?.version && expected.version !== manifest.version) ||
+            (process.env.SIDEX_SESSION_ID && (!expectedId || !expected?.version ||
+              (expected.main || expected.browser) !== manifest.main))) {
+          throw new Error('Installed manifest no longer matches the enabled profile catalog');
+        }
         if (skipPrefixes.some(p => manifest.id.startsWith(p))) continue;
         host._registerExtension(manifest, extPath);
         const activationEvents = manifest.activationEvents || [];
@@ -6083,6 +6102,7 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
       }
     }
   }
+  host._catalogLocked = true;
 
   let initialActivationsScheduled = false;
   const scheduleInitialActivations = () => {

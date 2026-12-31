@@ -103,6 +103,9 @@ const GLOBAL_STORAGE_DIR = process.env.SIDEX_GLOBAL_STORAGE_DIR || path.join(USE
 
 // ── Init data: prefer Rust-provided, fallback to self-built ─────────────
 
+// Only a standalone host with explicitly supplied search paths can discover
+// extensions. A missing or corrupt desktop catalog must never grant access.
+const supervised = !!(process.env.SIDEX_SESSION_ID || process.env.SIDEX_INIT_DATA_FILE || process.env.SIDEX_INIT_DATA);
 let rustInitData = null;
 try {
   if (process.env.SIDEX_INIT_DATA_FILE) {
@@ -118,7 +121,12 @@ try {
   log(`failed to parse init data: ${e.message}`);
 }
 
-// ── Extension search paths (from Rust) ──────────────────────────────────
+if (supervised && !Array.isArray(rustInitData?.extensions)) {
+  log('desktop extension catalog unavailable; starting without extensions');
+  rustInitData = { extensions: [] };
+}
+
+// ── Standalone extension search paths ──────────────────────────────────
 
 function getExtensionSearchPaths() {
   if (process.env.SIDEX_EXTENSION_SEARCH_PATHS) {
@@ -132,34 +140,7 @@ function getExtensionSearchPaths() {
     }
   }
 
-  const builtinExt = process.env.SIDEX_BUILTIN_EXTENSIONS_DIR;
-  // NOTE: do NOT scan ~/.vscode or ~/.cursor extension dirs — loading foreign
-  // user extensions pulls in incompatible/platform-specific extensions and
-  // can mutate the user's other-editor runtimes (e.g. redhat.java touching a
-  // VS Code-managed JDK). SideX only loads its own extension dirs.
-  const candidates = [
-    EXTENSIONS_DIR,
-    builtinExt,
-    path.resolve(process.cwd(), 'dist', 'extensions'),
-    path.join(process.cwd(), 'extensions'),
-    path.resolve(__dirname, '..', 'extensions'),
-    path.resolve(__dirname, '..', '..', 'extensions'),
-  ];
-
-  const seen = new Set();
-  const paths = [];
-  for (const candidate of candidates) {
-    if (!candidate) {
-      continue;
-    }
-    const normalized = path.resolve(candidate);
-    if (seen.has(normalized)) {
-      continue;
-    }
-    seen.add(normalized);
-    paths.push(normalized);
-  }
-  return paths;
+  return [];
 }
 
 // ── Extension Host Process Management ───────────────────────────────────
@@ -730,7 +711,7 @@ async function main() {
   server.listen(0, '127.0.0.1', () => {
     const port = server.address().port;
     log(`[Startup] service=extension-websocket state=ready elapsed_ms=${Math.max(0, Date.now() - started)}`);
-    process.stdout.write(JSON.stringify({ port }) + '\n');
+    process.stdout.write(JSON.stringify({ port, extensionCount: rustInitData?.extensions?.length ?? 0 }) + '\n');
     log(`listening on 127.0.0.1:${port} (session=${process.env.SIDEX_SESSION_ID || 'unknown'})`);
   });
 

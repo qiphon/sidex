@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { selectInstalledExtensions } from './desktopExtensionCatalog.js';
 import * as nls from '../../../../nls.js';
 import * as semver from '../../../../base/common/semver/semver.js';
 import { Event, Emitter } from '../../../../base/common/event.js';
@@ -816,30 +817,7 @@ class Extensions extends Disposable {
 			all.push(...await this.workbenchExtensionManagementService.getInstalledWorkspaceExtensions(true));
 		}
 
-		// dedup workspace, user and system extensions by giving priority to workspace first and then to user extension.
-		const installed = groupByExtension(all, r => r.identifier).reduce((result, extensions) => {
-			if (extensions.length === 1) {
-				result.push(extensions[0]);
-			} else {
-				let workspaceExtension: ILocalExtension | undefined,
-					userExtension: ILocalExtension | undefined,
-					systemExtension: ILocalExtension | undefined;
-				for (const extension of extensions) {
-					if (extension.isWorkspaceScoped) {
-						workspaceExtension = extension;
-					} else if (extension.type === ExtensionType.User) {
-						userExtension = extension;
-					} else {
-						systemExtension = extension;
-					}
-				}
-				const extension = workspaceExtension ?? userExtension ?? systemExtension;
-				if (extension) {
-					result.push(extension);
-				}
-			}
-			return result;
-		}, []);
+		const installed = selectInstalledExtensions(all);
 
 		const byId = index(this.installed, e => e.local ? e.local.identifier.id : e.identifier.id);
 		this.installed = installed.map(local => {

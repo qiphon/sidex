@@ -96,7 +96,8 @@ import {
 } from './extensionPlatformClient.js';
 import { ProviderRequestQueue } from './providerRequestQueue.js';
 import { DocumentSyncQueue } from './documentSyncQueue.js';
-import { listen } from '@tauri-apps/api/event';
+import { emit, listen } from '@tauri-apps/api/event';
+import { readEnabledExtensions, type IProfileExtension } from './desktopExtensionCatalog.js';
 import { ITerminalService, ITerminalGroupService, type ITerminalInstance } from '../../terminal/browser/terminal.js';
 import { INotificationService, NotificationPriority, Severity as _Severity } from '../../../../platform/notification/common/notification.js';
 import { IProgressService, ProgressLocation } from '../../../../platform/progress/common/progress.js';
@@ -111,7 +112,7 @@ import { Registry } from '../../../../platform/registry/common/platform.js';
 import { Extensions as ViewExtensions, type IViewsRegistry, type ITreeViewDescriptor, type ITreeViewDataProvider as _ITreeViewDataProvider, type ITreeItem as _ITreeItem } from '../../../common/views.js';
 import { TreeView, TreeViewPane } from '../../../browser/parts/views/treeView.js';
 import { SyncDescriptor } from '../../../../platform/instantiation/common/descriptors.js';
-import { IWorkbenchExtensionManagementService } from '../../../services/extensionManagement/common/extensionManagement.js';
+import { IWorkbenchExtensionEnablementService, IWorkbenchExtensionManagementService } from '../../../services/extensionManagement/common/extensionManagement.js';
 import type { DidUninstallExtensionEvent, InstallExtensionResult, IGalleryExtension } from '../../../../platform/extensionManagement/common/extensionManagement.js';
 import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
@@ -219,6 +220,10 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _desktopRestart: Promise<void> | undefined;
 	private _restartedSessionId: string | undefined;
 	private _restartWorkerReady: DeferredPromise<boolean> | undefined;
+	private readonly _catalogQueue = new Sequencer();
+	private _profileExtensions: IProfileExtension[] = [];
+	private _catalogRefreshFailed = false;
+	private _switchingCatalog = false;
 	private readonly _pendingInstalledExtensions = new Map<string, InstallExtensionResult>();
 	private _handshakeTimer: ReturnType<typeof setTimeout> | undefined;
 	private readonly _virtualRefreshes = new WeakMap<ITextModel, object>();
@@ -279,6 +284,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		@IWebviewWorkbenchService private readonly webviewWorkbenchService: IWebviewWorkbenchService,
 		@IInstantiationService private readonly instantiationService: IInstantiationService,
 		@ICommandService private readonly commandService: ICommandService,
+		@IWorkbenchExtensionEnablementService private readonly extensionEnablementService: IWorkbenchExtensionEnablementService,
 		@IWorkbenchExtensionManagementService private readonly extensionManagementService: IWorkbenchExtensionManagementService,
 		@IWebviewViewService private readonly webviewViewService: IWebviewViewService,
 		@IWebviewService private readonly webviewService: IWebviewService,
@@ -286,6 +292,53 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	) {
 		super();
 		this._init();
+	}
+
+	private async _readProfileExtensions(): Promise<IProfileExtension[]> {
+		try {
+			return await readEnabledExtensions(this.extensionManagementService, this.extensionEnablementService);
+		} catch (error) {
+			this.logService.error('[ExtHost] Cannot read enabled extensions, leaving desktop extensions inactive', error);
+			return [];
+		}
+	}
+
+	private async _bootstrapCurrentProfile(): Promise<IExtensionPlatformBootstrap> {
+		this._profileExtensions = await this._readProfileExtensions();
+		return bootstrapExtensionPlatform(this._profileExtensions);
+	}
+
+	private _refreshCatalog(force = false): Promise<void> {
+		return this._catalogQueue.queue(async () => {
+			const next = await this._readProfileExtensions();
+			const changed = JSON.stringify(next) !== JSON.stringify(this._profileExtensions);
+			if (this._store.isDisposed || (!force && !changed && !this._catalogRefreshFailed)) {
+				return;
+			}
+			if (changed) {
+				// Another window may still need the old worker. Detach this
+				// window before waiting for a replacement, including on failure.
+				this._replaceHostConnection();
+				this._restartedSessionId = undefined;
+				this._profileExtensions = next;
+				for (const [key, result] of this._pendingInstalledExtensions) {
+					if (!next.some(entry => entry.id === key && entry.version === result.local?.manifest.version &&
+						entry.path === result.local?.location.fsPath)) {
+						this._pendingInstalledExtensions.delete(key);
+					}
+				}
+			}
+			this._switchingCatalog = changed;
+			try {
+				await this._restartDesktopHost();
+				this._catalogRefreshFailed = false;
+			} catch (error) {
+				this._catalogRefreshFailed = true;
+				throw error;
+			} finally {
+				this._switchingCatalog = false;
+			}
+		});
 	}
 
 	private async _init(): Promise<void> {
@@ -319,7 +372,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			this.progressService.withProgress({
 				location: ProgressLocation.Window,
 				title: localize('restartSideXExtensionHost', 'Restarting Extension Host…'),
-			}, () => this._restartDesktopHost())));
+			}, () => this._refreshCatalog(true))));
 		const closeOnUnload = () => {
 			const socket = this._ws;
 			this._ws = undefined;
@@ -328,22 +381,41 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		window.addEventListener('beforeunload', closeOnUnload, { once: true });
 		this._register(toDisposable(() => window.removeEventListener('beforeunload', closeOnUnload)));
 		void listen<IExtensionPlatformStatus>('sidex-js-extension-host-restarted', ({ payload }) => {
-			this._acceptRestartedHost(payload);
+			if (!this._switchingCatalog) { this._acceptRestartedHost(payload); }
 		}).then(unlisten => this._register(toDisposable(unlisten)), error => {
 			this.logService.warn('[ExtHost] Could not listen for shared host restarts', error);
 		});
 		this._register(CommandsRegistry.registerCommand('_sidex.extHost.executeTreeItem', (_accessor, viewId: string, handle: string) =>
 			this._request('executeTreeItem', { viewId, handle })));
-		this._register(this.extensionManagementService.onDidInstallExtensions((results) => {
-			for (const result of results) {
-				if (result.local && !result.error) {
-					this._hotLoadInstalledExtension(result);
+		// Each window re-reads its own profile. Never trust an install event
+		// from a different profile as permission to execute an extension.
+		const refresh = () => this._refreshCatalog().catch(error => {
+			this.logService.error('[ExtHost] Could not refresh the enabled extension catalog', error);
+		});
+		const origin = generateUuid();
+		const changed = () => {
+			void emit('sidex-extension-catalog-changed', origin).catch(error => this.logService.warn('[ExtHost] Catalog notification failed', error));
+			return refresh();
+		};
+		void listen<string>('sidex-extension-catalog-changed', ({ payload }) => { if (payload !== origin) { void refresh(); } })
+			.then(unlisten => this._register(toDisposable(unlisten)), error => this.logService.warn('[ExtHost] Catalog listener failed', error));
+		this._register(this.extensionEnablementService.onEnablementChanged(() => void changed()));
+		this._register(this.extensionManagementService.onDidChangeProfile(() => void refresh()));
+		this._register(this.extensionManagementService.onDidInstallExtensions(results => {
+			void changed().then(() => {
+				for (const result of results) {
+					const local = result.local;
+					if (local?.location.scheme === 'file' && !result.error && this._profileExtensions.some(entry =>
+						entry.id === result.identifier.id.toLowerCase() && entry.version === local.manifest.version && entry.path === local.location.fsPath)) {
+						void this._hotLoadInstalledExtension(result);
+					}
 				}
-			}
+			});
 		}));
-		this._register(this.extensionManagementService.onDidUninstallExtension((event) => {
+		this._register(this.extensionManagementService.onDidUninstallExtension(event => {
 			if (!event.error) {
-				this._removeUninstalledExtension(event);
+				void changed();
+				void this._removeUninstalledExtension(event);
 			}
 		}));
 		const started = Date.now();
@@ -360,6 +432,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			this._registerWasmProviders();
 			stage = 'native-bootstrap';
 			this.logService.info('[ExtHost] requesting native bootstrap');
+			const bootstrapExtensionPlatform = () => this._catalogQueue.queue(() => this._bootstrapCurrentProfile());
 			const bootstrap = await bootstrapExtensionPlatform();
 			this.logService.info(`[ExtHost] platform bootstrap complete js_transport=${bootstrap.transport.kind} elapsed_ms=${Date.now() - started}`);
 			stage = 'apply-bootstrap';
@@ -389,7 +462,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this.logService.warn('[ExtHost] No endpoint from Bun, retrying native bootstrap once');
 		// Bootstrap reuses a live supervisor. A forced restart would disrupt other windows.
 		try {
-			const { transport } = await bootstrapExtensionPlatform();
+			const { transport } = await bootstrapExtensionPlatform(this._profileExtensions);
 			if (this._store.isDisposed || this._restartedSessionId) { return; }
 			if (transport.endpoint) {
 				this._connect(transport.endpoint);
@@ -1039,7 +1112,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _restartDesktopHost(): Promise<void> {
 		if (!this._desktopRestart) {
 			this._desktopRestart = (async () => {
-				const status = await restartExtensionPlatform();
+				const status = await restartExtensionPlatform(this._profileExtensions);
 				if (!this._acceptRestartedHost(status)) {
 					throw new Error('SideX could not start the JavaScript extension host.');
 				}
@@ -1070,7 +1143,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		return true;
 	}
 
-	private _replaceHostConnection(port: number): void {
+	private _replaceHostConnection(port?: number): void {
+		this._port = port;
 		clearTimeout(this._reconnectTimer);
 		this._reconnectTimer = undefined;
 		clearTimeout(this._handshakeTimer);
@@ -1084,7 +1158,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._rejectPending('extension host restarted');
 		this._extensionMessageRequests.clear();
 		this._clearWorkerState();
-		this._connect(`ws://127.0.0.1:${port}/`);
+		if (port) { this._connect(`ws://127.0.0.1:${port}/`); }
 	}
 
 	private _clearWorkerState(): void {
