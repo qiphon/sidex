@@ -69,6 +69,8 @@ SideX 沿用 VS Code 的服务接口和依赖注入机制。[通用工作台入�
 3. [工作台初始化](src/vs/workbench/browser/web.main.ts)注册文件系统、存储等服务。工作台按工作区恢复编辑器布局和标签。显式新建空窗口会跳过上次的编辑器列表。
 4. [扩展平台](src-tauri/src/commands/extension_platform.rs)通过 `extension_platform_bootstrap` 收集扩展清单、选择 TypeScript 后端，并把 JS 宿主连接地址和 WASM 组件状态交给工作台。
 
+[生产构建](vite.config.ts)按入口的静态依赖拆包，提前请求工作台模块和样式。语言包就绪后才执行工作台模块。编辑器和扩展宿主的 Worker 只与主窗口共享双方都需要的依赖。Vue 和 JSX 辅助功能用到的 TypeScript 编译器按需加载。图标样式由主题服务统一生成，快捷键配置的命令列表首次读取时才生成。
+
 ## 关键功能的技术实现
 
 ### 文件读写、搜索与终端
@@ -95,6 +97,7 @@ Linux 和 Android 系统上的递归监听需要遍历目录，每个窗口最�
 
 - **语法高亮**由 TextMate 语法、Oniguruma 和主题决定。`bun run setup` 从扩展清单生成工作台可读取的元数据。如果已有颜色却无法跳转定义，应排查语言服务的启动和文档同步。参见[高亮验证说明](docs/TS_VUE_HIGHLIGHTING.md)。
 - **JavaScript 扩展**由 Bun 运行。[Rust 宿主管理器](src-tauri/src/commands/ext_host.rs)启动 [`server.cjs`](src-tauri/extension-host/server.cjs)，后者在回环地址监听连接，并监督 [`host.cjs`](src-tauri/extension-host/host.cjs) 工作进程。工作进程提供 `vscode` 兼容 API，按激活事件加载扩展。处理 `workspaceContains` 时先检查固定路径，同一根目录的相同查询复用正在执行的任务，每个宿主最多同时运行两个通配查询。[工作台桥接层](src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts)完成握手后等待工作进程就绪，再注册命令和语言能力。
+- **多扩展启动**时，宿主按语言、命令、视图等激活事件查找匹配的扩展。自动启动队列每轮启动一个扩展，用户命令可以优先加载目标扩展和依赖。扩展更新或停用时，之前的目录扫描结果不能触发旧请求。工作台按能力类型增量更新提供器，保留顺序和内容均未改变的格式化器。单个扩展长时间执行同步代码仍会阻塞自己的宿主进程。
 - **WASM 语言扩展**在独立的 [`extensions-rust` 工作区](extensions-rust/)中编译，目标为 `wasm32-wasip2`。组件通过 [SDK 的 WIT 接口](sidex-extension-sdk/)调用 [Rust 宿主](src-tauri/src/commands/extension_wasm.rs)。[文档同步队列](src/vs/workbench/contrib/extensions/browser/documentSyncQueue.ts)按 URI 串行处理打开、修改和关闭。打开时传完整文本，编辑时合并带版本号的增量，拒绝过期批次。
 - **TypeScript 导航**在自动模式下优先使用原生 [TSRS](crates/sidex-lsp/src/tsrs.rs)，通过标准语言服务器协议（LSP）通信。缺少原生程序或 TypeScript WASM 组件时选择 [tsserver](crates/sidex-lsp/src/tsserver.rs)。可设置 `SIDEX_TS_BACKEND=tsserver` 单独验证这条路径。
 - **Oxc** 将格式化和诊断分开。[格式化提供器](src/vs/workbench/contrib/format/browser/oxfmt.contribution.ts)把当前缓冲区交给 `oxfmt_format`，[Oxfmt 适配器](crates/sidex-lsp/src/oxfmt.rs)通过标准输入传入文本。工作台把返回值应用为编辑操作，保留撤销能力。[Oxlint](src/vs/workbench/contrib/extensions/browser/oxlint.contribution.ts)通过 [LSP 命令](src-tauri/src/commands/lsp.rs)提供诊断和快速修复。

@@ -255,6 +255,175 @@ test('startup waits for matching language or command and respects the initial ed
   `);
 });
 
+test('activation and command routing leave unrelated manifests untouched after catalog initialization', () => {
+  runHost(`
+    let reads = 0;
+    for (let n = 0; n < 1000; n++) {
+      host._registerExtension({
+        id: 'filler.' + n, commandIds: ['filler.' + n],
+        get activationEvents() { reads++; return ['onLanguage:filler' + n, 'onCommand:filler.' + n]; },
+      }, 'unused');
+    }
+    const lang = load('lang', 'exports.activate = () => 1;', { contributes: { languages: [{ id: 'foo' }] } });
+    const any = load('any', 'exports.activate = () => 2;', { activationEvents: ['onLanguage'] });
+    const view = load('view', 'exports.activate = () => 3;', { contributes: { views: { sidebar: [{ id: 'box' }] } } });
+    const command = load('command', 'exports.activate = () => require("vscode").commands.registerCommand("run", () => 4);',
+      { activationEvents: ['onCommand:run'] });
+    send('activateByEvent', { event: 'warmup' });
+    reads = 0;
+    for (let n = 0; n < 12; n++) {
+      send('documentOpened', { uri: 'file:///' + n + '.foo', languageId: 'foo', version: 1 });
+    }
+    send('viewOpened', { viewId: 'box' });
+    assert.equal((await send('executeCommand', { command: 'run' })).result, 4);
+    assert.match((await send('executeCommand', { command: 'missing' })).error, /unknown command/);
+    await tick();
+    assert.ok([lang, any, view, command].every(ext => ext.isActive));
+    assert.equal(reads, 0);
+  `);
+});
+
+test('language-specific and generic activation preserve catalog order and deduplicate overlapping matches', () => {
+  runHost(`
+    globalThis.entered = [];
+    for (const [name, activationEvents] of [
+      ['any', ['onLanguage']],
+      ['specific', ['onLanguage:typescript']],
+      ['both', ['onLanguage', 'onLanguage:typescript']],
+      ['unrelated', ['onLanguage:java']],
+      ['last', ['onLanguage']],
+    ]) {
+      load(name, 'exports.activate = () => entered.push("' + name + '");', { activationEvents });
+    }
+    send('documentOpened', { uri: 'file:///app.ts', languageId: 'typescript', version: 1 });
+    await tick();
+    assert.deepEqual(entered, ['any', 'specific', 'both', 'last']);
+  `);
+});
+
+test('replacing an inactive manifest retires old activation events and keeps command owner order', () => {
+  runHost(`
+    const old = load('Owner', 'exports.activate = () => 1;', { activationEvents: ['onLanguage:old', 'onCommand:old'] });
+    const code = value => 'exports.activate = () => require("vscode").commands.registerCommand("run", () => ' + value + ');';
+    const contributes = { commands: [{command:'run'}] };
+    const other = load('other', code(2), { contributes });
+    send('activateByEvent', { event: 'warmup' });
+    load('owner', code(3), { contributes, version: '2.0.0' });
+    send('documentOpened', { uri: 'file:///app.old', languageId: 'old', version: 1 });
+    await tick();
+    assert.equal(old.isActive, false);
+    assert.match((await send('executeCommand', { command: 'old' })).error, /unknown command/);
+    assert.equal(await vs.commands.executeCommand('run'), 3);
+    assert.equal(other.isActive, false);
+  `);
+});
+
+test('startup and wildcard activations yield to commands and dependencies without losing requests', () => {
+  runHost(`
+    globalThis.entered = [];
+    const make = (name, events, extra) => load(name, 'exports.activate = () => entered.push("' + name + '");',
+      { activationEvents: events, ...extra });
+    const startup = Array.from({length: 16}, (_, n) => make('start' + n, ['onStartupFinished']));
+    const dependency = make('dep', ['onStartupFinished']);
+    const command = load('command', 'exports.activate = () => require("vscode").commands.registerCommand("fast", () => entered.slice());',
+      { activationEvents: ['onStartupFinished'], extensionDependencies: ['fixture.dep'], contributes: { commands: [{ command:'fast' }] } });
+    await Promise.all([...startup, dependency, command].map(ext => start(ext.id)));
+    const wild = Array.from({length: 16}, (_, n) => make('wild' + n, ['*']));
+    send('editorsDelta', { addedEditors: [] });
+    const work = wild.map(ext => start(ext.id));
+    send('documentOpened', { uri: 'file:///app.foo', languageId: 'foo', version: 1 });
+    send('activateByEvent', { event: 'onStartupFinished' });
+    const seen = await vs.commands.executeCommand('fast');
+    assert.ok(seen.includes('dep'));
+    assert.ok(seen.length < 10, 'unrelated startup modules ran before the command: ' + seen.length);
+    const all = [...startup, ...wild, dependency];
+    for (let n = 0; n < 100 && entered.length < all.length; n++) await tick();
+    assert.equal(entered.length, all.length);
+    assert.equal(new Set(entered).size, all.length);
+    assert.ok((await Promise.all(work)).every(reply => reply.result.activated));
+    assert.ok(all.every(ext => ext.isActive));
+  `);
+});
+
+test('a cancelled startup never runs a stale module after deactivation or replacement', () => {
+  runHost(`
+    globalThis.entered = [];
+    const plugin = name => load(name, 'exports.activate = () => entered.push("' + name + '");',
+      { activationEvents: ['onStartupFinished'] });
+    const plugins = ['early', 'keep', 'cancel', 'replace'].map(plugin);
+    send('activateByEvent', { event: 'onStartupFinished' });
+    const stopped = send('deactivateExtension', { extensionId: 'fixture.cancel' });
+    load('replace', 'exports.activate = () => entered.push("new");', { activationEvents: ['onLanguage:new'] });
+    await stopped;
+    for (let n = 0; n < 8; n++) await tick();
+    assert.deepEqual(entered, ['early', 'keep']);
+    send('documentOpened', { uri: 'file:///app.new', languageId: 'new', version: 1 });
+    await tick();
+    assert.deepEqual(entered, ['early', 'keep', 'new']);
+    assert.equal(plugins[2].isActive, false);
+  `);
+});
+
+test('duplicate hot-loads preserve submitted startup and one stalled activation cannot block the queue', () => {
+  runHost(`
+    globalThis.release = Promise.withResolvers();
+    const stalled = load('stalled', 'exports.activate = () => release.promise;');
+    const plugin = load('requested', 'exports.activate = () => 42;');
+    const slow = start(stalled.id);
+    const pending = start(plugin.id);
+    const same = send('loadExtension', { extensionPath: plugin.extensionPath });
+    assert.equal(same.error, undefined);
+    assert.equal((await pending).result.activated, true);
+    assert.equal(plugin.exports, 42);
+    assert.equal(stalled.isActive, false);
+    release.resolve();
+    assert.equal((await slow).result.activated, true);
+  `);
+});
+
+test('shutdown cancels background requests even when startup events are replayed during cleanup', () => {
+  runHost(`
+    globalThis.entered = [];
+    const plugin = load('background', 'exports.activate = () => entered.push("startup");', { activationEvents: ['*'] });
+    const active = load('active', 'exports.activate = () => {}; exports.deactivate = () => Bun.sleep(35);');
+    await active.activate();
+    const pending = start(plugin.id);
+    const shutdown = host.shutdown();
+    send('activateByEvent', { event: 'onStartupFinished' });
+    await shutdown;
+    assert.match((await pending).error, /cancel/i);
+    assert.deepEqual(entered, []);
+  `);
+});
+
+for (const match of [true, false]) {
+  test('shared workspace ' + (match ? 'hit' : 'miss') + ' cannot activate a replaced or deactivated extension', () => {
+    runHost(`
+      globalThis.entered = [];
+      const plugin = name => load(name, 'exports.activate = () => entered.push("' + name + '");',
+        { activationEvents: ['workspaceContains:gradle.properties', 'onStartupFinished'] });
+      const plugins = ['replace', 'stop', 'keep'].map(plugin);
+      const marker = Promise.withResolvers();
+      let checks = 0;
+      host._workspaceContains = () => { checks++; return marker.promise; };
+      send('initialize', { workspaceFolders: [process.env.SIDEX_BUN_SHIM_DIR] });
+      send('editorsDelta', { addedEditors: [] });
+      const pending = plugins.map(ext => start(ext.id));
+      load('replace', 'exports.activate = () => entered.push("new");', { activationEvents: ['onLanguage:new'] });
+      await send('deactivateExtension', { extensionId: 'fixture.stop' });
+      marker.resolve(${match});
+      const results = await Promise.all(pending);
+      await tick();
+      assert.equal(checks, 1);
+      assert.deepEqual(entered, ['keep']);
+      assert.equal(results[2].result.activated, true);
+      send('documentOpened', { uri: 'file:///file.new', languageId: 'new', version: 1 });
+      await tick();
+      assert.deepEqual(entered, ['keep', 'new']);
+    `);
+  });
+}
+
 test('workspace activation shares a live scan across initialization and startup, then rechecks after a miss', () => {
   runHost(`
     const root = fs.mkdtempSync(path.join(process.env.SIDEX_BUN_SHIM_DIR, 'android-'));

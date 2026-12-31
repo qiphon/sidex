@@ -245,7 +245,6 @@ export class WorkbenchKeybindingService extends AbstractKeybindingService {
 		this.isComposingGlobalContextKey = contextKeyService.createKey(EditorContextKeys.isComposing.key, false);
 
 		this.kbsJsonSchema = new KeybindingsJsonSchema();
-		this.updateKeybindingsJsonSchema();
 
 		this._keyboardMapper = this.keyboardLayoutService.getKeyboardMapper();
 		this._register(
@@ -1093,14 +1092,35 @@ class KeybindingsJsonSchema {
 
 	private readonly schemaRegistry = Registry.as<IJSONContributionRegistry>(Extensions.JSONContribution);
 
+	private requested = false;
+	private additions: readonly IJSONSchema[] = [];
+
 	constructor() {
-		this.schemaRegistry.registerSchema(KeybindingsJsonSchema.schemaId, this.schema);
+		// Extension registration can invalidate this schema several times before
+		// anyone has opened keybindings.json. Build it on first access, then keep
+		// updating the same arrays in case a consumer retains references to them.
+		const readDefinitions = () => {
+			if (!this.requested) {
+				this.rebuildSchema();
+				this.requested = true;
+			}
+			return this.schema.definitions;
+		};
+		this.schemaRegistry.registerSchema(KeybindingsJsonSchema.schemaId, {
+			...this.schema,
+			get definitions() { return readDefinitions(); }
+		});
 	}
 
-	// TODO@ulugbekna: can updates happen incrementally rather than rebuilding; concerns:
-	// - is just appending additional schemas enough for the registry to pick them up?
-	// - can `CommandsRegistry.getCommands` and `MenuRegistry.getCommands` return different values at different times? ie would just pushing new schemas from `additionalContributions` not be enough?
 	updateSchema(additionalContributions: readonly IJSONSchema[]) {
+		this.additions = additionalContributions;
+		if (this.requested) {
+			this.rebuildSchema();
+		}
+		this.schemaRegistry.notifySchemaChanged(KeybindingsJsonSchema.schemaId);
+	}
+
+	private rebuildSchema(): void {
 		this.commandsSchemas.length = 0;
 		this.commandsEnum.length = 0;
 		this.removalCommandsEnum.length = 0;
@@ -1170,8 +1190,7 @@ class KeybindingsJsonSchema {
 			addKnownCommand(commandId);
 		}
 
-		this.commandsSchemas.push(...additionalContributions);
-		this.schemaRegistry.notifySchemaChanged(KeybindingsJsonSchema.schemaId);
+		this.commandsSchemas.push(...this.additions);
 	}
 }
 

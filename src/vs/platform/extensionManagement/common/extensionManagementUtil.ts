@@ -101,20 +101,28 @@ export function getGalleryExtensionId(publisher: string | undefined, name: strin
 
 export function groupByExtension<T>(extensions: T[], getExtensionIdentifier: (t: T) => IExtensionIdentifier): T[][] {
 	const byExtension: T[][] = [];
-	const findGroup = (extension: T) => {
-		for (const group of byExtension) {
-			if (group.some(e => areSameExtensions(getExtensionIdentifier(e), getExtensionIdentifier(extension)))) {
-				return group;
-			}
-		}
-		return null;
-	};
+	// As in areSameExtensions, only match by id if either side lacks a UUID.
+	// A renamed extension or an entry without a UUID can match multiple groups.
+	// Keep the earliest matching group, including for aliases added later.
+	const byUuid = new Map<string, number>();
+	const byId = new Map<string, number>();
+	const withoutUuid = new Map<string, number>();
 	for (const extension of extensions) {
-		const group = findGroup(extension);
-		if (group) {
-			group.push(extension);
+		const { id, uuid } = getExtensionIdentifier(extension);
+		const key = ExtensionIdentifier.toKey(id);
+		const first = byId.get(key) ?? byExtension.length;
+		const index = uuid
+			? Math.min(byUuid.get(uuid) ?? byExtension.length, withoutUuid.get(key) ?? byExtension.length)
+			: first;
+		if (index === byExtension.length) {
+			byExtension.push([]);
+		}
+		byExtension[index].push(extension);
+		byId.set(key, Math.min(first, index));
+		if (uuid) {
+			byUuid.set(uuid, index);
 		} else {
-			byExtension.push([extension]);
+			withoutUuid.set(key, index);
 		}
 	}
 	return byExtension;

@@ -8,6 +8,7 @@ const path = require('path');
 const { pathToFileURL } = require('url');
 const { EventEmitter } = require('events');
 const { AsyncLocalStorage } = require('node:async_hooks');
+const { isDeepStrictEqual } = require('node:util');
 const crypto = require('crypto');
 const typescriptPackage = require('./bun-vscode-shim.cjs').findTypeScriptPackage();
 const bundledTsdk = typescriptPackage && path.join(typescriptPackage, 'lib');
@@ -209,6 +210,7 @@ class ExtensionHost extends EventEmitter {
     this._fileWatchers = new Map();
     this._nextWatcherId = 1;
     this._activationPromises = new Map();
+    this._startupQueue = new Map();
     this._failedExtensions = new Map();
   }
 
@@ -218,7 +220,9 @@ class ExtensionHost extends EventEmitter {
   }
 
   async shutdown() {
+    this._shuttingDown = true;
     this._workspaceChecks.clear();
+    for (const id of this._startupQueue.keys()) this._cancelStartup(id);
     const pending = Array.from(this._extensions, ([id, ext]) => this._deactivateExtension(id, ext));
     // A misbehaving extension must not keep the editor or orphan host alive.
     let timer;
@@ -227,6 +231,7 @@ class ExtensionHost extends EventEmitter {
     } finally { clearTimeout(timer); }
     this._extensions.clear();
     this._extensionIds.clear();
+    this._activationIndex = undefined;
     log('host shut down');
   }
 
@@ -425,8 +430,9 @@ class ExtensionHost extends EventEmitter {
       if (added.length || removed.length) this._onWorkspaceFoldersChangeEvent.fire({ added, removed });
       if (added.length) {
         const roots = added.map(folder => this._workspaceFolders[folder.index]);
-        for (const [extId, ext] of this._extensions) {
-          if (ext.activated || !ext.manifest.activationEvents.some(e => e.startsWith('workspaceContains:'))) continue;
+        for (const extId of this._activationOwners().workspace) {
+          const ext = this._extensions.get(extId);
+          if (ext.activated) continue;
           void this._activateForWorkspace(extId, ext, roots).catch(error => log('workspace activation failed: ' + error.message));
         }
       }
@@ -506,6 +512,11 @@ class ExtensionHost extends EventEmitter {
       throw new Error('Extension is not in the enabled profile catalog');
     }
     if (existing?.activated || this._activationPromises.has(id)) return existing;
+    // A repeated load from the same profile must not discard pending startup.
+    if (existing && existing.extensionPath === extensionPath && !this._failedExtensions.has(id) &&
+        isDeepStrictEqual(existing.manifest.packageJSON, manifest.packageJSON)) return existing;
+    if (existing) this._cancelStartup(id);
+    this._activationIndex = undefined;
     this._registerConfigurationDefaults(manifest);
     this._extensionIds.set(key, id);
     if (this._failedExtensions.delete(id) && existing?.extensionPath === extensionPath) {
@@ -514,7 +525,7 @@ class ExtensionHost extends EventEmitter {
       const entry = resolveExtensionEntry(extensionPath, manifest.main);
       if (entry) delete require.cache[entry];
     }
-    const ext = existing ?? {};
+    const ext = existing ?? { catalogOrder: this._extensions.size, startupGeneration: 0 };
     Object.assign(ext, { manifest, extensionPath, module: null, context: null, exports: undefined, activated: false });
     this._extensions.set(id, ext);
     return ext;
@@ -545,14 +556,20 @@ class ExtensionHost extends EventEmitter {
         const { activationEvents: events, commandIds } = ext.manifest;
         // Only defer events the desktop is guaranteed to dispatch. For
         // example, a view currently needs its provider before it can open.
+        const commands = new Set(commandIds);
         const lazy = events.length && events.every(event => event === 'onStartupFinished'
           || event === 'onLanguage' || event.startsWith('onLanguage:') || event.startsWith('workspaceContains:')
-          || (event.startsWith('onCommand:') && commandIds.includes(event.slice('onCommand:'.length))));
+          || (event.startsWith('onCommand:') && commands.has(event.slice('onCommand:'.length))));
         if (lazy && ![...this._textDocuments.values()].some(doc =>
           events.includes('onLanguage') || events.includes(`onLanguage:${doc.languageId}`))) {
-          if (events.some(event => event.startsWith('workspaceContains:')) &&
-              await this._activateForWorkspace(extensionId, ext, this._workspaceFolders)) {
-            return { id, result: { activated: true } };
+          if (events.some(event => event.startsWith('workspaceContains:'))) {
+            const generation = ext.startupGeneration;
+            const active = await this._activateForWorkspace(extensionId, ext, this._workspaceFolders);
+            // A stale miss must not fall through to onStartupFinished either.
+            if (generation !== ext.startupGeneration || this._shuttingDown) {
+              return { id, result: { activated: false } };
+            }
+            if (active) return { id, result: { activated: true } };
           }
           const startup = events.includes('onStartupFinished');
           if (startup && !this._initialEditorsReceived && !this._startupFinished) {
@@ -563,7 +580,11 @@ class ExtensionHost extends EventEmitter {
           }
         }
       }
-      await this._activateExtension(extensionId);
+      if (params.startup && ext && !ext.activated) {
+        await this._queueStartup(extensionId);
+      } else {
+        await this._activateExtension(extensionId);
+      }
       return { id, result: { activated: true } };
     } catch (e) {
       log(`activation error (${params.extensionId}): ${e.message}`);
@@ -573,7 +594,7 @@ class ExtensionHost extends EventEmitter {
 
   async _handleDeactivateExtension(id, { extensionId }) {
     extensionId = this._extensionIds.get(extensionId.toLowerCase()) ?? extensionId;
-    this._deferredStartupActivations?.delete(extensionId);
+    this._cancelStartup(extensionId);
     const ext = this._extensions.get(extensionId);
     if (!ext) return { id, error: `extension not found: ${extensionId}` };
     await this._deactivateExtension(extensionId, ext);
@@ -789,9 +810,7 @@ class ExtensionHost extends EventEmitter {
       const pending = [...this._deferredStartupActivations];
       this._deferredStartupActivations.clear();
       for (const extId of pending) {
-        this._activateExtension(extId).catch((e) =>
-          log(`deferred activation error (${extId}): ${e.message}`)
-        );
+        this._activateFromEvent(extId, true);
       }
     }
 
@@ -1743,8 +1762,7 @@ class ExtensionHost extends EventEmitter {
   async _resolveCommand(command) {
     let contributed = false;
     if (!this._commands.has(command)) {
-      for (const [id, { manifest }] of this._extensions) {
-        if (!manifest.commandIds.includes(command) && !manifest.activationEvents.includes(`onCommand:${command}`)) continue;
+      for (const id of this._activationOwners().events.get(`onCommand:${command}`) ?? []) {
         contributed = true;
         if (this._failedExtensions.has(id)) throw this._failedExtensions.get(id);
         await this._activateExtension(id);
@@ -1793,6 +1811,8 @@ class ExtensionHost extends EventEmitter {
   }
 
   async _activateForWorkspace(id, ext, roots) {
+    const generation = ext.startupGeneration;
+    const current = () => generation === ext.startupGeneration && this._extensions.get(id) === ext && !this._shuttingDown;
     const exact = [], globs = [];
     for (const event of ext.manifest.activationEvents) {
       if (!event.startsWith('workspaceContains:')) continue;
@@ -1805,7 +1825,7 @@ class ExtensionHost extends EventEmitter {
     for (const patterns of [exact, globs]) {
       for (const pattern of patterns) {
         for (const [root, checks] of folders) {
-          if (this._extensions.get(id) !== ext) return false;
+          if (!current()) return false;
           if (ext.activated) return true;
           if (!checks || this._workspaceChecks.get(root) !== checks) continue;
           // Share only in-flight work. A later startup request must be able
@@ -1816,7 +1836,7 @@ class ExtensionHost extends EventEmitter {
               .catch(() => false).finally(() => checks.delete(pattern));
             checks.set(pattern, pending);
           }
-          if (await pending && this._workspaceChecks.get(root) === checks && this._extensions.get(id) === ext) {
+          if (await pending && this._workspaceChecks.get(root) === checks && current()) {
             await this._activateExtension(id);
             return true;
           }
@@ -1826,18 +1846,88 @@ class ExtensionHost extends EventEmitter {
     return false;
   }
 
+  // _readManifest includes implicit command/language/view events. Rebuild on
+  // catalog changes only, preserving owner order even for in-place reloads.
+  _activationOwners() {
+    if (this._activationIndex) return this._activationIndex;
+    const events = new Map(), workspace = [];
+    for (const [id, { manifest }] of this._extensions) {
+      let checksWorkspace = false;
+      for (const event of manifest.activationEvents) {
+        if (event.startsWith('workspaceContains:')) checksWorkspace = true;
+        if (!events.has(event)) events.set(event, []);
+        events.get(event).push(id);
+      }
+      if (checksWorkspace) workspace.push(id);
+    }
+    return this._activationIndex = { events, workspace };
+  }
+
+  // The initial catalog, the editor barrier and the workbench handshake can
+  // all request the same startup module. Start one per turn, without waiting
+  // for its async activate() to finish or blocking a command or dependency.
+  _queueStartup(id) {
+    if (this._shuttingDown) return Promise.reject(new Error(`Startup activation cancelled for ${id}`));
+    const running = this._activationPromises.get(id);
+    if (running) return running;
+    let task = this._startupQueue.get(id);
+    if (!task) {
+      task = Promise.withResolvers();
+      this._startupQueue.set(id, task);
+      this._scheduleStartup();
+    }
+    return task.promise;
+  }
+
+  _scheduleStartup() {
+    if (this._startupScheduled || !this._startupQueue.size) return;
+    this._startupScheduled = true;
+    setImmediate(() => {
+      this._startupScheduled = false;
+      const next = this._startupQueue.entries().next().value;
+      if (!next) return;
+      const [id, task] = next;
+      this._startupQueue.delete(id);
+      task.resolve(this._activateExtension(id, null));
+      this._scheduleStartup();
+    });
+  }
+
+  _cancelStartup(id) {
+    // Reload preserves the public extension object. Invalidate its pending
+    // markers without aborting file checks shared with other extensions.
+    const ext = this._extensions.get(id);
+    if (ext) ext.startupGeneration++;
+    this._deferredStartupActivations?.delete(id);
+    this._startupQueue.get(id)?.reject(new Error(`Startup activation cancelled for ${id}`));
+    this._startupQueue.delete(id);
+  }
+
+  _activateFromEvent(id, background) {
+    if (this._shuttingDown || this._extensions.get(id)?.activated || this._activationPromises.has(id) ||
+        this._failedExtensions.has(id) || (background && this._startupQueue.has(id))) return;
+    const activation = background ? this._queueStartup(id) : this._activateExtension(id);
+    activation.catch(error => log(`activation error (${id}): ${error.message}`));
+  }
+
   _checkActivationEvents(event) {
     if (event === 'onStartupFinished') {
       this._startupFinished = true;
       this._deferredStartupActivations?.clear();
     }
-    for (const [extId, ext] of this._extensions) {
-      if (ext.activated) continue;
-      const events = ext.manifest.activationEvents || [];
-      if (events.includes(event) || events.includes('*') || (event.startsWith('onLanguage:') && events.includes('onLanguage'))) {
-        this._activateExtension(extId).catch((e) => log(`activation error (${extId}): ${e.message}`));
+    const { events } = this._activationOwners();
+    if (event !== '*') {
+      let owners = events.get(event);
+      const generic = event.startsWith('onLanguage:') && events.get('onLanguage');
+      // Generic and language-specific providers can compete. Keep the
+      // catalog order across both lists, even if a plugin declares both.
+      if (generic) {
+        owners = owners ? [...new Set([...owners, ...generic])].sort((a, b) =>
+          this._extensions.get(a).catalogOrder - this._extensions.get(b).catalogOrder) : generic;
       }
+      for (const id of owners ?? []) this._activateFromEvent(id, event === 'onStartupFinished');
     }
+    for (const id of events.get('*') ?? []) this._activateFromEvent(id, true);
   }
 
   _readManifest(extensionPath) {
@@ -1918,6 +2008,10 @@ class ExtensionHost extends EventEmitter {
           delete ext.waitingFor;
         });
         this._activationPromises.set(extensionId, activation);
+        // User demand can overtake the queue. Settle any startup callers with
+        // that very activation, including dependency errors.
+        this._startupQueue.get(extensionId)?.resolve(activation);
+        this._startupQueue.delete(extensionId);
       }
       return await activation;
     } finally {
@@ -6142,15 +6236,7 @@ if (process.env.SIDEX_EXTENSION_HOST === 'true' && process.send) {
   const scheduleInitialActivations = () => {
     if (initialActivationsScheduled) return;
     initialActivationsScheduled = true;
-    // Yield between plugin modules; synchronous plugin loading must not hold
-    // the initial IPC state response behind the entire extension catalog.
-    const runNext = () => {
-      const extensionId = initialActivations.shift();
-      if (!extensionId) return;
-      host._activateExtension(extensionId).catch(e => log(`auto-activate failed ${extensionId}: ${e.message}`));
-      setImmediate(runNext);
-    };
-    setImmediate(runNext);
+    for (const id of initialActivations) host._activateFromEvent(id, true);
   };
   const startupFallback = setTimeout(scheduleInitialActivations, 2000);
   startupFallback.unref?.();

@@ -17,7 +17,7 @@ function writeBuiltinExtensions(descriptors) {
 (function() {
   var meta = document.createElement('meta');
   meta.id = 'vscode-workbench-builtin-extensions';
-  meta.setAttribute('data-settings', JSON.stringify(${JSON.stringify(descriptors)}));
+  meta.setAttribute('data-settings', ${JSON.stringify(JSON.stringify(descriptors))});
   document.head.appendChild(meta);
 })();
 `;

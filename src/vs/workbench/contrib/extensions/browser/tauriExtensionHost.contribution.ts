@@ -230,7 +230,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _handshakeTimer: ReturnType<typeof setTimeout> | undefined;
 	private readonly _virtualRefreshes = new WeakMap<ITextModel, object>();
 	private readonly _virtualDocuments = this._register(new DisposableMap<string>());
-	private _providerRegistrations: IDisposable[] = [];
+	private _providerRegistrations = new Map<string, IDisposable[]>();
 	private readonly _providerRequestQueue = new ProviderRequestQueue();
 	private _documentsSyncInitialized = false;
 	private _activeEditorSyncInitialized = false;
@@ -1169,8 +1169,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._registeredCommands.forEach(registration => registration.dispose());
 		this._registeredCommands.clear();
 		this._typeOverrideInstalled = false;
-		this._providerRegistrations.forEach(registration => registration.dispose());
-		this._providerRegistrations = [];
+		this._providerRegistrations.forEach(group => group.forEach(registration => registration.dispose()));
+		this._providerRegistrations = new Map();
+		this._providerSnapshot = undefined;
 		this._virtualDocuments.clearAndDisposeAll();
 		this._decorationTypes.forEach(registration => registration.dispose());
 		this._decorationTypes.clear();
@@ -1298,7 +1299,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._handshakeSeen = false;
 		this._extensionMessageRequests.clear();
 		this._rejectPending('disposed');
-		this._providerRegistrations.forEach(d => d.dispose());
+		this._providerRegistrations.forEach(group => group.forEach(registration => registration.dispose()));
 		this._wasmProviderRegistrations.forEach(d => d.dispose());
 		this._langConfigDisposables.forEach(d => d.dispose());
 		this._statusBarItems.forEach(a => a.dispose());
@@ -1399,7 +1400,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	private _extensionCount = 0;
 	private _activatedCount = 0;
-	private _providerSnapshot: string | undefined;
+	private _providerSnapshot: Map<string, string[]> | undefined;
 	private _capabilitiesQueried = false;
 	private _capabilityRetryTimer: ReturnType<typeof setTimeout> | undefined;
 	private _capabilityRetryCount = 0;
@@ -2220,11 +2221,24 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _acceptProviderSnapshot(caps: ProviderCapabilities): void {
 		// Empty snapshots are authoritative too, including after a reconnect
 		// where the previous worker may have disposed its last provider.
-		const snapshot = JSON.stringify(caps);
-		if (this._providerSnapshot === snapshot) { return; }
+		const snapshot = new Map<string, string[]>();
+		const updates = new Map<string, number>();
+		for (const [kind, entries] of Object.entries(caps)) {
+			// Most kinds share a selector across providers. Each formatter has
+			// its own handle and priority, so preserve their ordered prefix.
+			const keys = Array.isArray(entries) && (kind === 'formatting' || kind === 'rangeFormatting')
+				? entries.map(entry => JSON.stringify(entry))
+				: [JSON.stringify(entries)];
+			snapshot.set(kind, keys);
+			const previous = this._providerSnapshot?.get(kind);
+			let keep = 0;
+			while (keep < keys.length && previous?.[keep] === keys[keep]) { keep++; }
+			if (keep !== keys.length || keep !== previous?.length) { updates.set(kind, keep); }
+		}
+		if (!updates.size && snapshot.size === this._providerSnapshot?.size) { return; }
 		const trace = startupSpan('extension-providers');
 		try {
-			this._registerProviders(caps);
+			this._registerProviders(caps, updates);
 			this._providerSnapshot = snapshot;
 			this._capabilitiesQueried = true;
 			clearTimeout(this._capabilityRetryTimer);
@@ -2258,7 +2272,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			if (this._providerSnapshot !== undefined) { trace.ready(); return; }
 			this.logService.info(`[SideX-JS] provider capabilities kinds=${Object.keys(caps ?? {}).length} elapsed_ms=${Date.now() - started}`);
 			if (!caps || Object.keys(caps).length === 0) {
-				if (caps && this._providerRegistrations.length) { this._registerProviders(caps); }
+				if (caps && this._providerRegistrations.size) { this._registerProviders(caps); }
 				trace.failed();
 				if (!this._capabilitiesQueried && this._connected && this._capabilityRetryCount < 5) {
 					this._capabilityRetryCount++;
@@ -2292,10 +2306,29 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 	}
 
-	private _registerProviders(caps: ProviderCapabilities): void {
-		this._providerRegistrations.forEach(d => d.dispose());
-		this._providerRegistrations = [];
+	private _registerProviders(
+		caps: ProviderCapabilities,
+		updates: Map<string, number> = new Map(Object.keys(caps).map(kind => [kind, 0])),
+	): void {
+		for (const [kind, registrations] of this._providerRegistrations) {
+			if (!Object.prototype.hasOwnProperty.call(caps, kind)) {
+				registrations.forEach(d => d.dispose());
+				this._providerRegistrations.delete(kind);
+			}
+		}
+		for (const [kind, keep] of updates) {
+			const registrations = this._providerRegistrations.get(kind) ?? [];
+			registrations.splice(keep).forEach(d => d.dispose());
+			this._providerRegistrations.set(kind, registrations);
+			const entries = caps[kind];
+			if (Array.isArray(entries) && keep < entries.length) {
+				this._registerProviderKind({ [kind]: keep ? entries.slice(keep) : entries }, registrations);
+			}
+		}
+		this.logService.info(`[ExtHost] Registered providers for: ${Object.keys(caps).join(', ')}`);
+	}
 
+	private _registerProviderKind(caps: ProviderCapabilities, registrations: IDisposable[]): void {
 		// SideX: New capability format — `{selector, extensionId, displayName}[]`.
 		// Old format was just `selector[][]` (arrays of selectors). Normalize.
 		const normalizeProviders = (raw: unknown): ProviderRegistration[] => {
@@ -2316,7 +2349,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 		if (caps.completion) {
 			const triggers = caps.completion.flatMap((entry: any) => entry?.triggerCharacters ?? []);
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.completionProvider.register(selectors(caps.completion), {
 					triggerCharacters: [...new Set<string>(triggers)],
 					_debugDisplayName: 'tauriExtHost',
@@ -2332,7 +2365,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			for (const documentWide of [true, false]) {
 				const group = caps.hover.filter(entry => (!Array.isArray(entry) && !!entry.documentWide) === documentWide);
 				if (group.length) {
-					this._providerRegistrations.push(
+					registrations.push(
 						this.languageFeatures.hoverProvider.register(selectors(group), {
 							provideHover: (model, position) => this._provideHover(model, position, documentWide),
 						})
@@ -2342,7 +2375,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.definition) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.definitionProvider.register(selectors(caps.definition), {
 					provideDefinition: (model, position, _token) =>
 						this._provideDefinition(model, position),
@@ -2351,7 +2384,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.typeDefinition) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.typeDefinitionProvider.register(selectors(caps.typeDefinition), {
 					provideTypeDefinition: (model, position, _token) =>
 						this._provideGenericLocations('provideTypeDefinition', model, position),
@@ -2360,7 +2393,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.implementation) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.implementationProvider.register(selectors(caps.implementation), {
 					provideImplementation: (model, position, _token) =>
 						this._provideGenericLocations('provideImplementation', model, position),
@@ -2369,7 +2402,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.declaration) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.declarationProvider.register(selectors(caps.declaration), {
 					provideDeclaration: (model, position, _token) =>
 						this._provideGenericLocations('provideDeclaration', model, position),
@@ -2378,7 +2411,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.references) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.referenceProvider.register(selectors(caps.references), {
 					provideReferences: (model, position, _context, _token) =>
 						this._provideReferences(model, position),
@@ -2387,7 +2420,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.documentSymbol) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.documentSymbolProvider.register(selectors(caps.documentSymbol), {
 					provideDocumentSymbols: (model, _token) =>
 						this._provideDocumentSymbols(model),
@@ -2396,7 +2429,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.codeAction) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.codeActionProvider.register(selectors(caps.codeAction), {
 					provideCodeActions: (model, rangeOrSelection, context, _token) =>
 						this._provideCodeActions(model, rangeOrSelection, context),
@@ -2405,7 +2438,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.codeLens) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.codeLensProvider.register(selectors(caps.codeLens), {
 					provideCodeLenses: (model, _token) =>
 						this._provideCodeLenses(model),
@@ -2416,7 +2449,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		if (caps.formatting) {
 			const formatters = normalizeProviders(caps.formatting);
 			for (const f of formatters) {
-				this._providerRegistrations.push(
+				registrations.push(
 					this.languageFeatures.documentFormattingEditProvider.register(selectors([f]), {
 						extensionId: f.extensionId ? new ExtensionIdentifier(f.extensionId) : undefined,
 						displayName: f.displayName,
@@ -2430,7 +2463,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		if (caps.rangeFormatting) {
 			const formatters = normalizeProviders(caps.rangeFormatting);
 			for (const f of formatters) {
-				this._providerRegistrations.push(
+				registrations.push(
 					this.languageFeatures.documentRangeFormattingEditProvider.register(selectors([f]), {
 						extensionId: f.extensionId ? new ExtensionIdentifier(f.extensionId) : undefined,
 						displayName: f.displayName,
@@ -2442,7 +2475,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.signatureHelp) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.signatureHelpProvider.register(selectors(caps.signatureHelp), {
 					signatureHelpTriggerCharacters: ['(', ','],
 					signatureHelpRetriggerCharacters: [','],
@@ -2453,7 +2486,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.documentHighlight) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.documentHighlightProvider.register(selectors(caps.documentHighlight), {
 					provideDocumentHighlights: (model, position, _token) =>
 						this._provideDocumentHighlights(model, position),
@@ -2462,7 +2495,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.rename) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.renameProvider.register(selectors(caps.rename), {
 					provideRenameEdits: (model, position, newName, _token) =>
 						this._provideRenameEdits(model, position, newName),
@@ -2473,7 +2506,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.documentLink) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.linkProvider.register(selectors(caps.documentLink), {
 					provideLinks: (model, _token) =>
 						this._provideDocumentLinks(model),
@@ -2482,7 +2515,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.foldingRange) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.foldingRangeProvider.register(selectors(caps.foldingRange), {
 					provideFoldingRanges: (model, _context, _token) =>
 						this._provideFoldingRanges(model),
@@ -2491,7 +2524,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.inlayHint) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.inlayHintsProvider.register(selectors(caps.inlayHint), {
 					provideInlayHints: (model, range, _token) =>
 						this._provideInlayHints(model, range),
@@ -2500,7 +2533,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.selectionRange) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.selectionRangeProvider.register(selectors(caps.selectionRange), {
 					provideSelectionRanges: (model, positions, _token) =>
 						this._provideSelectionRanges(model, positions),
@@ -2509,7 +2542,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.semanticTokens) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.documentSemanticTokensProvider.register(selectors(caps.semanticTokens), {
 					getLegend: () => this._semanticTokensLegend,
 					provideDocumentSemanticTokens: (model, _lastResultId, _token) =>
@@ -2520,7 +2553,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 
 		if (caps.color) {
-			this._providerRegistrations.push(
+			registrations.push(
 				this.languageFeatures.colorProvider.register(selectors(caps.color), {
 					provideDocumentColors: (model, _token) =>
 						this._provideDocumentColors(model),
@@ -2529,8 +2562,6 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				})
 			);
 		}
-
-		this.logService.info(`[ExtHost] Registered providers for: ${Object.keys(caps).join(', ')}`);
 	}
 
 

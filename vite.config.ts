@@ -34,20 +34,76 @@ function preloadWorkbench(): import('vite').Plugin {
   return {
     name: 'sidex-preload-workbench',
     apply: 'build',
-    transformIndexHtml(_html, { bundle }) {
-      if (!bundle) return;
+    transformIndexHtml(html, { bundle }) {
+      if (!bundle) { return; }
       const tags: import('vite').HtmlTagDescriptor[] = [];
+      const seen = new Set([...html.matchAll(/<link [^>]*href="\/([^"]+)"/g)].map(match => match[1]));
+      function preload(fileName: string) {
+        const chunk = bundle?.[fileName];
+        if (chunk?.type !== 'chunk' || seen.has(fileName)) { return; }
+        seen.add(fileName);
+        tags.push({
+          tag: 'link', attrs: { rel: 'modulepreload', crossorigin: true, href: '/' + fileName },
+          injectTo: 'head',
+        });
+        for (const css of chunk.viteMetadata?.importedCss ?? []) {
+          if (seen.has(css)) { continue; }
+          seen.add(css);
+          tags.push({
+            tag: 'link', attrs: { rel: 'preload', as: 'style', crossorigin: true, href: '/' + css },
+            injectTo: 'head',
+          });
+        }
+        chunk.imports.forEach(preload);
+      }
       for (const chunk of Object.values(bundle)) {
         if (chunk.type === 'chunk' && chunk.isDynamicEntry &&
             (chunk.name === 'workbench.common.main' || chunk.name === 'workbench.web.main')) {
-          tags.push({
-            tag: 'link', attrs: { rel: 'modulepreload', crossorigin: true, href: '/' + chunk.fileName },
-            injectTo: 'head',
-          });
+          preload(chunk.fileName);
         }
       }
       return tags;
     },
+  };
+}
+
+function startupChunks(): import('rollup').GetManualChunk {
+  let groups: Map<string, string> | undefined;
+  return (id, { getModuleIds, getModuleInfo }) => {
+    if (!groups) {
+      groups = new Map();
+      const all = [...getModuleIds()];
+      const closure = (suffix: string) => {
+        const root = all.find(module => module.endsWith(suffix));
+        const deps = new Set<string>();
+        if (root) {
+          deps.add(root);
+          for (const dep of deps) {
+            for (const child of getModuleInfo(dep)?.importedIds ?? []) { deps.add(child); }
+          }
+        }
+        return deps;
+      };
+      const browser = closure('/vs/workbench/workbench.web.main.ts');
+      // Assign only the intersection. In particular the worker registers its
+      // own lifecycle service, which must never run in the workbench.
+      for (const [suffix, name] of [
+        ['/src/main.ts', 'bootstrap'],
+        ['/editorWebWorkerMain.ts', 'editorWorkerShared'],
+        ['/textMateTokenizationWorker.workerMain.ts', 'textMateShared'],
+        ['/extensionHostWorkerMain.ts', 'extensionShared'],
+        ['/outputLinkComputerMain.ts', 'outputShared'],
+        ['/vs/editor/editor.all.ts', 'editor'],
+        ['/vs/workbench/browser/web.main.ts', 'workbench'],
+      ]) {
+        for (const module of closure(suffix)) {
+          if (browser.delete(module) && !getModuleInfo(module)?.isEntry && !module.endsWith(suffix)) {
+            groups.set(module, name);
+          }
+        }
+      }
+    }
+    return groups.get(id) || undefined;
   };
 }
 
@@ -313,6 +369,11 @@ export default defineConfig({
   },
   build: {
     target: ['es2022', 'chrome100', 'safari15'],
+    modulePreload: {
+      // TextMate loads its grammar and Oniguruma modules inside a Worker.
+      // Vite's link-injection helper needs document. Use native import() there.
+      resolveDependencies: (_url, deps, { hostId }) => hostId === 'assets/textMateWorker.js' ? [] : deps,
+    },
     minify: 'esbuild',
     // Full Rollup source maps retain the entire workbench in memory. Release
     // builds omit them; developers can opt in when diagnosing a bundle.
@@ -359,43 +420,11 @@ export default defineConfig({
           }
           return 'assets/[name]-[hash][extname]';
         },
-        manualChunks(id, { getModuleInfo }) {
-          const isWorkerDep = (moduleId: string, visited = new Set<string>()): boolean => {
-            if (visited.has(moduleId)) return false;
-            visited.add(moduleId);
-            const info = getModuleInfo(moduleId);
-            if (!info) return false;
-            if (info.isEntry && (moduleId.includes('WorkerMain') || moduleId.includes('workerMain'))) {
-              return true;
-            }
-            for (const importer of info.importers) {
-              if (isWorkerDep(importer, visited)) return true;
-            }
-            return false;
-          };
-
-          if (isWorkerDep(id)) {
-            return undefined;
-          }
-
-          if (id.endsWith('/vs/nls.ts') || id.endsWith('/vs/nls.js')) {
-            return 'nls';
-          }
-          if (id.endsWith('/vs/nls.mock.js')) {
-            return 'nls';
-          }
-          if (
-            id.includes('/vs/base/') ||
-            id.endsWith('/vs/amdX.ts') || id.endsWith('/vs/amdX.js') ||
-            id.endsWith('/vs/sidex-bridge.ts') || id.endsWith('/vs/sidex-bridge.js') ||
-            // Leave @xterm and its addons at their existing dynamic import boundaries.
-            id.includes('/terminal/') ||
-            (id.includes('/vs/editor/') && !id.includes('/workbench/')) ||
-            id.includes('/vs/platform/')
-          ) {
-            return 'core';
-          }
-        },
+        // Keep the editor and worker graphs out of the bootstrap. Group only
+        // static dependencies; following dynamic imports here would pull in
+        // TypeScript (Vue/JSX), xterm and every optional tool on every launch.
+        onlyExplicitManualChunks: true,
+        manualChunks: startupChunks(),
       },
     },
   },

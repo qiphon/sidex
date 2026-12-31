@@ -171,9 +171,10 @@ test('language-specific config wins and Window logs the resolved path and final 
     expect(log).toContain('result=unchanged');
     expect(log).not.toContain('never-log-this');
     // Both the command and the Output view are registered during startup.
-    await page.waitForFunction(async () => {
+    // Use a synchronous predicate. Playwright treats even a Promise resolving to false as truthy.
+    await page.waitForFunction(() => {
       if (document.querySelector('.panel .view-lines')) return true;
-      await window.__sidex_commandService.executeCommand('workbench.action.showWindowLog').catch(() => {});
+      void window.__sidex_commandService.executeCommand('workbench.action.showWindowLog').catch(() => {});
       return false;
     }, null, { timeout: 8000, polling: 300 });
     // Startup messages can scroll earlier results out of the virtualized view.
