@@ -92,7 +92,8 @@ impl StashAction {
 
 /// Stage files.
 pub fn stage(repo_root: &Path, paths: &[&Path]) -> GitResult<()> {
-    let mut args: Vec<&str> = vec!["add", "--"];
+    // SCM supplies exact paths, including names like app/[id] that Git treats as globs.
+    let mut args: Vec<&str> = vec!["--literal-pathspecs", "add", "--"];
     let strs: Vec<String> = paths
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
@@ -105,7 +106,7 @@ pub fn stage(repo_root: &Path, paths: &[&Path]) -> GitResult<()> {
 
 /// Unstage files (reset HEAD).
 pub fn unstage(repo_root: &Path, paths: &[&Path]) -> GitResult<()> {
-    let mut args: Vec<&str> = vec!["reset", "HEAD", "--"];
+    let mut args: Vec<&str> = vec!["--literal-pathspecs", "reset", "HEAD", "--"];
     let strs: Vec<String> = paths
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
@@ -1020,6 +1021,26 @@ mod tests {
         let message = run_git(root, &["log", "-1", "--format=%B"]).unwrap();
         assert!(message.contains("feature"));
         assert!(!message.contains("# Conflicts"));
+    }
+
+    #[test]
+    fn literal_folder_names_do_not_match_siblings_when_staging_or_unstaging() {
+        let tmp = init_repo_with_commit();
+        let root = tmp.path();
+        let target = root.join("app/[id]/view.ts");
+        let sibling = root.join("app/i/view.ts");
+        for path in [&target, &sibling] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "base").unwrap();
+        }
+
+        let staged = || run_git(root, &["diff", "--cached", "--name-only"]).unwrap();
+        stage(root, &[&target]).unwrap();
+        let after_stage = staged();
+        stage(root, &[Path::new(".")]).unwrap();
+        unstage(root, &[&target]).unwrap();
+        assert_eq!(after_stage.trim(), "app/[id]/view.ts");
+        assert_eq!(staged().trim(), "app/i/view.ts");
     }
 
     #[test]

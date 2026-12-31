@@ -1745,6 +1745,30 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 			})
 		);
 
+		// The SCM action runner expands folders to descendant resources. Use those
+		// exact files so a folder action cannot stage unresolved merge siblings.
+		const registerFolderAction = (id: string, group: 'changes' | 'staged', command: 'git_add' | 'git_reset') => {
+			this._register(CommandsRegistry.registerCommand(id, async (_accessor, ...resources: ISCMResource[]) => {
+				const files = new Set<string>();
+				for (const resource of resources) {
+					if (resource.resourceGroup.provider === provider && resource.resourceGroup.id === group) {
+						files.add(resource.sourceUri.fsPath);
+					}
+				}
+				if (!files.size) {
+					return;
+				}
+				try {
+					await invokeGit(command, { path: rootPath, files: [...files] });
+					await provider.refresh();
+				} catch (err) {
+					this.notifications.error(String(err));
+				}
+			}));
+		};
+		registerFolderAction('git.stageFolder', 'changes', 'git_add');
+		registerFolderAction('git.unstageFolder', 'staged', 'git_reset');
+
 		this._register(
 			CommandsRegistry.registerCommand('git.stageFile', async (_accessor, ...args: any[]) => {
 				try {
@@ -2548,6 +2572,19 @@ MenuRegistry.appendMenuItem(MenuId.SCMResourceGroupContext, {
 	group: 'inline',
 	order: 1,
 	when: ContextKeyExpr.equals('scmResourceGroup', 'staged')
+});
+
+// Both compact paths and ordinary folders use the SCM folder menu.
+MenuRegistry.appendMenuItem(MenuId.SCMResourceFolderContext, {
+	command: { id: 'git.stageFolder', title: localize('git.stageFolder', 'Stage Changes'), icon: ThemeIcon.fromId('add') },
+	group: 'inline',
+	when: ContextKeyExpr.and(ContextKeyExpr.equals('scmProvider', 'git'), ContextKeyExpr.equals('scmResourceGroup', 'changes'))
+});
+
+MenuRegistry.appendMenuItem(MenuId.SCMResourceFolderContext, {
+	command: { id: 'git.unstageFolder', title: localize('git.unstageFolder', 'Unstage Changes'), icon: ThemeIcon.fromId('remove') },
+	group: 'inline',
+	when: ContextKeyExpr.and(ContextKeyExpr.equals('scmProvider', 'git'), ContextKeyExpr.equals('scmResourceGroup', 'staged'))
 });
 
 // Register buttons on individual changed files (stage, discard, open)
