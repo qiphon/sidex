@@ -26,12 +26,22 @@ impl Vault for Memory {
     }
 }
 
+#[derive(PartialEq)]
+enum DeleteFailure {
+    Forbidden,
+    VolumeMultiStatus,
+}
+
 #[derive(Default)]
 struct Disk {
     directories: BTreeSet<String>,
     files: BTreeMap<String, Vec<u8>>,
     writes: Vec<String>,
     fail_upload: bool,
+    fail_index: bool,
+    delete_failure: Option<DeleteFailure>,
+    reads: Vec<String>,
+    deletes: Vec<String>,
 }
 
 fn server() -> (String, Arc<Mutex<Disk>>) {
@@ -86,6 +96,25 @@ fn handle(mut stream: TcpStream, disk: &mut Disk) {
             }
         }
         "PROPFIND" if path != "/test%20drive/" && !disk.directories.contains(path) => (404, vec![]),
+        "DELETE"
+            if disk.delete_failure == Some(DeleteFailure::VolumeMultiStatus)
+                && path.contains("/objects/") =>
+        {
+            (207, vec![])
+        }
+        "DELETE" if disk.delete_failure == Some(DeleteFailure::Forbidden) => (403, vec![]),
+        "DELETE" => {
+            disk.deletes.push(path.to_owned());
+            (
+                if disk.files.remove(path).is_some() {
+                    204
+                } else {
+                    404
+                },
+                vec![],
+            )
+        }
+        "PUT" if disk.fail_index && path.contains("/config/") => (507, vec![]),
         "PUT" if disk.fail_upload => (507, vec![]),
         "PUT" => {
             assert_eq!(headers["if-none-match"], "*");
@@ -95,7 +124,10 @@ fn handle(mut stream: TcpStream, disk: &mut Disk) {
             disk.files.insert(path.to_owned(), body);
             (201, vec![])
         }
-        "GET" => (200, disk.files[path].clone()),
+        "GET" => {
+            disk.reads.push(path.to_owned());
+            (200, disk.files[path].clone())
+        }
         "PROPFIND" => {
             let mut xml = format!(
                 r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{path}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
@@ -285,4 +317,262 @@ fn webdav_history_pages_are_scoped_and_ordered_by_snapshot_time() {
     assert_eq!(next["items"][1]["createdAtMs"], 1);
     assert!(next["cursor"].is_null());
     assert!(r.list(Some("invalid".to_owned())).is_err());
+}
+
+fn connected(root: &std::path::Path, vault: &Memory, url: &str) -> BackupRuntime {
+    let mut r = BackupRuntime::new(root.to_owned(), Box::new(vault.clone()));
+    r.select_provider("webdav").unwrap();
+    r.connect_webdav("webdav", url, "user", "pass").unwrap();
+    r.configure_key("fixture-password").unwrap();
+    fs::create_dir_all(root.join("rules")).unwrap();
+    r
+}
+
+#[test]
+fn increment_reuses_chunks_after_restart_rename_and_revert_and_restores_without_base() {
+    let (url, disk) = server();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let vault = Memory::default();
+    let mut r = connected(root, &vault, &url);
+    let file = root.join("rules/a.md");
+    let renamed = root.join("rules/重命名.md");
+    let chunk = 4 * 1024 * 1024;
+    let mut data = vec![7; chunk + 10];
+    fs::write(&file, &data).unwrap();
+    fs::write(root.join("rules/b.md"), "constant").unwrap();
+    fs::write(root.join("rules/empty"), []).unwrap();
+    r.tick(true).unwrap();
+    fs::rename(&file, &renamed).unwrap();
+    let mut r = BackupRuntime::new(root.to_owned(), Box::new(vault.clone()));
+    assert_eq!(r.tick(true).unwrap()["uploadedVolumes"], 0);
+    data[chunk] = 8;
+    fs::write(&renamed, &data).unwrap();
+    let delta = r.tick(true).unwrap();
+    assert_eq!(delta["reusedBytes"], chunk + 8);
+    assert_eq!(delta["uploadedVolumes"], 1);
+    data[chunk] = 7;
+    fs::write(&renamed, &data).unwrap();
+    assert_eq!(r.tick(true).unwrap()["uploadedVolumes"], 0);
+    let id = r.list(None).unwrap()["items"][0]["snapshotId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    disk.lock()
+        .unwrap()
+        .files
+        .retain(|p, _| !p.contains("/config/") || p.contains(&id));
+    let other = tempfile::tempdir().unwrap();
+    let mut other_r = connected(other.path(), &Memory::default(), &url);
+    let p = other_r.preview_restore(&id).unwrap();
+    other_r
+        .confirm_restore(p["restoreId"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        fs::read(other.path().join("rules/重命名.md")).unwrap(),
+        data
+    );
+    assert_eq!(
+        fs::metadata(other.path().join("rules/empty"))
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn increment_replaces_missing_volumes_and_isolates_other_devices() {
+    let (url, disk) = server();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let mut a = connected(first.path(), &Memory::default(), &url);
+    let mut b = connected(second.path(), &Memory::default(), &url);
+    for root in [first.path(), second.path()] {
+        fs::write(root.join("rules/shared.md"), "same").unwrap();
+    }
+    a.tick(true).unwrap();
+    disk.lock()
+        .unwrap()
+        .files
+        .retain(|p, _| !p.contains("/objects/"));
+    fs::write(first.path().join("rules/new.md"), "new").unwrap();
+    assert_eq!(a.tick(true).unwrap()["reusedBytes"], 0);
+    assert_eq!(b.tick(true).unwrap()["reusedBytes"], 0);
+    let id = a.list(None).unwrap()["items"][1]["snapshotId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p = b.preview_restore(&id).unwrap();
+    b.confirm_restore(p["restoreId"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        fs::read(second.path().join("rules/new.md")).unwrap(),
+        b"new"
+    );
+}
+
+#[test]
+fn increment_prunes_only_unreferenced_volumes_and_retries_failed_cleanup_without_upload() {
+    let (url, disk) = server();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let vault = Memory::default();
+    connected(root, &vault, &url);
+    let state = root.join("backup/state.json");
+    let mut settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    settings["fileOptions"]["retentionCount"] = json!(1);
+    fs::write(state, settings.to_string()).unwrap();
+    let mut r = BackupRuntime::new(root.to_owned(), Box::new(vault.clone()));
+    let file = root.join("rules/a.md");
+    let shared = root.join("rules/shared.md");
+    fs::write(&shared, "constant").unwrap();
+    fs::write(&file, "v1").unwrap();
+    r.tick(true).unwrap();
+    let original = disk.lock().unwrap().writes[0].clone();
+    fs::write(&file, "v2").unwrap();
+    let result = r.tick(true).unwrap();
+    assert_eq!(result["removedVersions"], 1);
+    assert!(disk.lock().unwrap().files.contains_key(&original));
+    let foreign = format!(
+        "/test%20drive/SideX-backups/v2/objects/{:032x}-0.sidexbackup",
+        42
+    );
+    {
+        let mut d = disk.lock().unwrap();
+        d.files.insert(foreign.clone(), vec![9; 70]);
+        d.delete_failure = Some(DeleteFailure::Forbidden);
+    }
+    fs::remove_file(&shared).unwrap();
+    let result = r.tick(true).unwrap();
+    assert_eq!(result["state"], "success");
+    assert_eq!(result["cleanupPending"], true);
+    assert!(disk.lock().unwrap().files.contains_key(&original));
+    disk.lock().unwrap().delete_failure = None;
+    let mut r = BackupRuntime::new(root.to_owned(), Box::new(vault));
+    let done = r.tick(true).unwrap();
+    assert_eq!(done["state"], "unchanged");
+    assert_eq!(done["removedVolumes"], 1);
+    let d = disk.lock().unwrap();
+    assert!(!d.files.contains_key(&original));
+    assert!(d.files.contains_key(&foreign));
+    assert_eq!(d.files.len(), 3);
+    assert_eq!(d.writes.len(), 5);
+    assert!(d.deletes[0].contains("/config/"));
+}
+
+#[test]
+fn increment_abandoned_upload_is_collected_only_after_next_success() {
+    let (url, disk) = server();
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Memory::default();
+    let mut r = connected(tmp.path(), &vault, &url);
+    let file = tmp.path().join("rules/test.md");
+    fs::write(&file, "orphan").unwrap();
+    disk.lock().unwrap().fail_index = true;
+    assert!(r.tick(true).is_err());
+    let orphan = disk.lock().unwrap().writes[0].clone();
+    assert_eq!(disk.lock().unwrap().deletes, Vec::<String>::new());
+    disk.lock().unwrap().fail_index = false;
+    r.configure_key("fixture-password").unwrap();
+    fs::write(&file, "committed").unwrap();
+    r.tick(true).unwrap();
+    assert!(!disk.lock().unwrap().files.contains_key(&orphan));
+}
+
+#[test]
+fn increment_retention_can_shrink_without_a_new_snapshot_and_zero_disables_expiry() {
+    let (url, disk) = server();
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Memory::default();
+    let mut r = connected(tmp.path(), &vault, &url);
+    assert_eq!(r.options()["retentionCount"], 10);
+    assert!(r.set_options_with_retention(true, true, 5, 1001).is_err());
+    r.set_options_with_retention(true, true, 5, 0).unwrap();
+    r.set_options(true, true, 8).unwrap();
+    assert_eq!(r.options()["retentionCount"], 0);
+    for data in ["1", "2"] {
+        fs::write(tmp.path().join("rules/test.md"), data).unwrap();
+        r.tick(true).unwrap();
+    }
+    assert_eq!(disk.lock().unwrap().files.len(), 4);
+    r.set_options_with_retention(true, true, 5, 1).unwrap();
+    let mut r = BackupRuntime::new(tmp.path().to_owned(), Box::new(vault));
+    assert_eq!(r.options()["retentionCount"], 1);
+    assert_eq!(r.tick(true).unwrap()["state"], "unchanged");
+    assert_eq!(disk.lock().unwrap().files.len(), 2);
+}
+
+#[test]
+fn increment_edge_shared_volume_cache_and_corruption_during_restore() {
+    let (url, disk) = server();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut runtime = connected(root, &Memory::default(), &url);
+    let a = root.join("rules/a.md");
+    let b = root.join("rules/b.md");
+    let c = root.join("rules/c.md");
+    fs::write(&a, "first").unwrap();
+    fs::write(&c, "third").unwrap();
+    runtime.tick(true).unwrap();
+    fs::write(&b, "second").unwrap();
+    runtime.tick(true).unwrap();
+    let id = runtime.list(None).unwrap()["items"][0]["snapshotId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(&a, "edited").unwrap();
+    let preview = runtime.preview_restore(&id).unwrap();
+    runtime
+        .confirm_restore(preview["restoreId"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(fs::read(&a).unwrap(), b"first");
+    assert_eq!(fs::read(&c).unwrap(), b"third");
+    {
+        let mut drive = disk.lock().unwrap();
+        assert_eq!(
+            drive
+                .reads
+                .iter()
+                .filter(|p| p.contains("/objects/"))
+                .count(),
+            2
+        );
+        let part = drive.writes[2].clone();
+        drive.files.get_mut(&part).unwrap()[16] ^= 1;
+    }
+    fs::write(&a, "preserve").unwrap();
+    let preview = runtime.preview_restore(&id).unwrap();
+    assert!(runtime
+        .confirm_restore(preview["restoreId"].as_str().unwrap())
+        .is_err());
+    assert_eq!(fs::read(&a).unwrap(), b"preserve");
+}
+
+#[test]
+fn increment_edge_partial_sweep_retries_after_restart_and_keeps_new_version() {
+    let (url, disk) = server();
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Memory::default();
+    let mut r = connected(tmp.path(), &vault, &url);
+    r.set_options_with_retention(true, true, 1, 1).unwrap();
+    let a = tmp.path().join("rules/a.md");
+    fs::write(&a, "first").unwrap();
+    r.tick(true).unwrap();
+    disk.lock().unwrap().delete_failure = Some(DeleteFailure::VolumeMultiStatus);
+    fs::write(&a, "second").unwrap();
+    assert_eq!(r.tick(true).unwrap()["cleanupPending"], true);
+    {
+        let mut d = disk.lock().unwrap();
+        assert_eq!(d.files.len(), 3);
+        d.delete_failure = None;
+    }
+    let mut r = BackupRuntime::new(tmp.path().to_owned(), Box::new(vault));
+    r.enable(true).unwrap();
+    let retry = r.tick(false).unwrap();
+    assert_eq!(retry["state"], "unchanged");
+    assert_eq!(retry["removedVolumes"], 1);
+    let d = disk.lock().unwrap();
+    assert_eq!(d.files.len(), 2);
+    assert!(d.files.contains_key(&d.writes[2]));
+    assert!(d.files.contains_key(&d.writes[3]));
 }

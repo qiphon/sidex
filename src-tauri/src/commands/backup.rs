@@ -188,9 +188,11 @@ pub async fn backup_set_options(
     settings: bool,
     extensions: bool,
     interval_minutes: u32,
+    retention_count: Option<u32>,
 ) -> Result<(), String> {
-    call(app, move |r| {
-        r.set_options(settings, extensions, interval_minutes)
+    call(app, move |r| match retention_count {
+        Some(count) => r.set_options_with_retention(settings, extensions, interval_minutes, count),
+        None => r.set_options(settings, extensions, interval_minutes),
     })
     .await
 }

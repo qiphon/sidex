@@ -5,7 +5,7 @@ use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{io::Read, time::Duration};
+use std::{collections::BTreeMap, io::Read, time::Duration};
 use url::Url;
 
 const BASE: &str = "SideX-backups/v2/";
@@ -198,7 +198,7 @@ fn checked_response(response: Response) -> Result<Response, String> {
     Err(format!("WebDAV HTTP {code}，{hint}"))
 }
 
-fn snapshot_time(id: &str) -> Option<u64> {
+pub(super) fn snapshot_time(id: &str) -> Option<u64> {
     let (time, nonce) = id.strip_prefix("cfg-")?.split_once('-')?;
     if nonce.len() != 32
         || !nonce.bytes().all(|c| c.is_ascii_hexdigit())
@@ -320,11 +320,22 @@ impl WebDav {
         read_limited(response, MAX_CONFIG_BACKUP)
     }
 
-    pub fn list(&self, cursor: Option<String>) -> Result<Value, String> {
-        let path = format!("{BASE}config/");
+    pub fn delete(&self, folder: &str, name: &str) -> Result<(), String> {
+        if !super::valid_name(folder, name) {
+            return Err("无效的备份文件名".into());
+        }
+        let path = format!("{BASE}{folder}/{name}.sidexbackup");
+        match execute(self.request("DELETE", &path))?.status().as_u16() {
+            200 | 204 | 404 => Ok(()),
+            _ => Err("WebDAV 未确认删除备份文件".into()),
+        }
+    }
+
+    pub fn inventory(&self, folder: &str) -> Result<BTreeMap<String, (u64, u64)>, String> {
+        let path = format!("{BASE}{folder}/");
         let base = Url::parse(&format!("{}{path}", self.profile.endpoint))
             .map_err(|_| "无效的 WebDAV 地址")?;
-        let mut items = Vec::new();
+        let mut items = BTreeMap::new();
         for entry in self.properties(&path, "1")? {
             let Ok(url) = base.join(&entry.href) else {
                 continue;
@@ -343,9 +354,9 @@ impl WebDav {
             else {
                 continue;
             };
-            let Some(time) = snapshot_time(id) else {
+            if !super::valid_name(folder, id) {
                 continue;
-            };
+            }
             let Some(size) = entry
                 .properties()
                 .find_map(|p| p.getcontentlength.as_ref()?.parse::<usize>().ok())
@@ -353,9 +364,19 @@ impl WebDav {
                 continue;
             };
             if (1..=MAX_CONFIG_BACKUP).contains(&size) {
-                items.push((time, id.to_owned(), size));
+                // WebDAV addresses immutable files by exact basename only.
+                items.insert(id.to_owned(), (0, size as u64));
             }
         }
+        Ok(items)
+    }
+
+    pub fn list(&self, cursor: Option<String>) -> Result<Value, String> {
+        let mut items = self
+            .inventory("config")?
+            .into_iter()
+            .filter_map(|(id, (_, size))| Some((snapshot_time(&id)?, id, size)))
+            .collect::<Vec<_>>();
         items.sort_unstable_by(|a, b| b.cmp(a));
         let start = match cursor {
             Some(id) => {

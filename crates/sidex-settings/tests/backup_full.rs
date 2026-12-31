@@ -368,3 +368,19 @@ fn scan_does_not_claim_success_when_only_source_is_a_link() {
     let error = Snapshot::collect(&sources, false, true).err().unwrap();
     assert!(error.contains("没有可备份") && error.contains("符号链接"));
 }
+
+#[test]
+fn increment_edge_uses_sanitized_size_when_json_pretty_print_crosses_block_boundary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let json = format!("[{}0]", "0,".repeat(900_000));
+    put(root, "settings.json", &json);
+    let sources = Sources::new(root.to_owned(), root.join("extensions"), vec![]);
+    let snapshot = Snapshot::collect(&sources, true, false).unwrap();
+    assert!(
+        snapshot.coverage()["categories"][0]["bytes"]
+            .as_u64()
+            .unwrap()
+            > 4 * 1024 * 1024
+    );
+}

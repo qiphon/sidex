@@ -59,14 +59,19 @@ pub fn snapshot_digest(v: &Value) -> Result<String, String> {
     Ok(format!("{:x}", Sha256::digest(bounded(&canonical(v))?)))
 }
 pub(crate) fn cipher(pass: &str, salt: &[u8]) -> Result<Aes256Gcm, String> {
+    cipher_with_id(pass, salt).map(|(cipher, _)| cipher)
+}
+
+pub(super) fn cipher_with_id(pass: &str, salt: &[u8]) -> Result<(Aes256Gcm, String), String> {
     if pass.len() < 8 {
         return Err("backup passphrase must have at least eight bytes".into());
     }
     let mut key = [0u8; 32];
     pbkdf2::pbkdf2_hmac::<Sha256>(pass.as_bytes(), salt, 600_000, &mut key);
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "invalid key".to_string());
+    let id = format!("{:x}", Sha256::digest(key));
     key.fill(0);
-    cipher
+    Ok((cipher?, id))
 }
 pub fn merge_restore(
     local: &Value,

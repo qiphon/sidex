@@ -9,10 +9,88 @@ use std::{
     collections::{BTreeMap, HashSet},
     fmt::Write as _,
     fs,
-    io::{Cursor, Write},
+    io::Write,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+
+// Read both the original sequential stream and the new block map. Keep one
+// decoded volume in memory. Only cache ciphertext for non-adjacent revisits.
+#[derive(Default)]
+struct Volumes {
+    current: Option<usize>,
+    plain: Vec<u8>,
+    position: u64,
+    slice: usize,
+    revisit: HashSet<usize>,
+    cache: Option<tempfile::TempDir>,
+}
+
+impl Volumes {
+    fn new(index: &Index) -> Self {
+        let mut reader = Self::default();
+        if let Some(layout) = &index.layout {
+            let mut seen = HashSet::new();
+            let mut previous = None;
+            for &(part, _) in &layout.slices {
+                if previous != Some(part) && !seen.insert(part) {
+                    reader.revisit.insert(part);
+                }
+                previous = Some(part);
+            }
+        }
+        reader
+    }
+
+    fn next(
+        &mut self,
+        preview: &Preview,
+        remaining: u64,
+        download: &mut impl FnMut(&str, u64) -> Result<Vec<u8>, String>,
+    ) -> Result<&[u8], String> {
+        let index = &preview.index;
+        let (part, start, limit) = if let Some(layout) = &index.layout {
+            let &(part, offset) = layout.slices.get(self.slice).ok_or("缺少增量备份数据块")?;
+            self.slice += 1;
+            (part, offset, super::incremental::BLOCK)
+        } else {
+            let part =
+                usize::try_from(self.position / VOLUME as u64).map_err(|_| "分卷位置无效")?;
+            let offset =
+                usize::try_from(self.position % VOLUME as u64).map_err(|_| "分卷位置无效")?;
+            (part, offset, VOLUME - offset)
+        };
+        if self.current != Some(part) {
+            let name = match &index.layout {
+                Some(layout) => layout.names[part].clone(),
+                None => format!("{}-{part}", index.id),
+            };
+            let id = *index.parts.get(part).ok_or("缺少分卷")?;
+            let sealed = if self.revisit.contains(&part) {
+                if self.cache.is_none() {
+                    self.cache = Some(tempfile::tempdir().map_err(|_| "无法创建分卷缓存")?);
+                }
+                let path = self.cache.as_ref().unwrap().path().join(part.to_string());
+                if path.exists() {
+                    fs::read(path).map_err(|_| "无法读取分卷缓存")?
+                } else {
+                    let bytes = download(&name, id)?;
+                    fs::write(path, &bytes).map_err(|_| "无法暂存加密分卷")?;
+                    bytes
+                }
+            } else {
+                download(&name, id)?
+            };
+            self.plain = decompress(&open(&preview.crypto, &sealed, &name)?, VOLUME)?;
+            self.current = Some(part);
+        }
+        let n = usize::try_from(remaining).unwrap_or(usize::MAX).min(limit);
+        self.position += n as u64;
+        self.plain
+            .get(start..start + n)
+            .ok_or_else(|| "分卷长度异常".into())
+    }
+}
 
 pub struct Preview {
     index: Index,
@@ -68,7 +146,9 @@ impl Preview {
             }
             total = total.checked_add(f.size).ok_or("备份大小无效")?;
         }
-        if total.div_ceil(VOLUME as u64) != preview.index.parts.len() as u64 {
+        if let Some(layout) = &preview.index.layout {
+            layout.validate(&preview.index.files, preview.index.parts.len())?;
+        } else if total.div_ceil(VOLUME as u64) != preview.index.parts.len() as u64 {
             return Err("备份分卷不完整".into());
         }
         preview.base = preview.fingerprint()?;
@@ -160,8 +240,7 @@ impl Preview {
         }
         let mut stages = BTreeMap::new();
         let mut pending = vec![];
-        let mut part = 0;
-        let mut bytes = Cursor::new(Vec::new());
+        let mut volumes = Volumes::new(&self.index);
         for (i, f) in self.index.files.iter().enumerate() {
             let root = self.root(f)?;
             if !stages.contains_key(root) {
@@ -187,29 +266,11 @@ impl Preview {
                 let mut h = Sha256::new();
                 let mut left = f.size;
                 while left > 0 {
-                    if bytes.position() == bytes.get_ref().len() as u64 {
-                        let name = format!("{}-{part}", self.index.id);
-                        let id = self.index.parts.get(part).ok_or("缺少分卷")?;
-                        let sealed = download(&name, *id)?;
-                        let plain = decompress(&open(&self.crypto, &sealed, &name)?, VOLUME)?;
-                        part += 1;
-                        if plain.is_empty()
-                            || (part < self.index.parts.len() && plain.len() != VOLUME)
-                        {
-                            return Err("分卷长度异常".into());
-                        }
-                        bytes = Cursor::new(plain);
-                    }
-                    let start = usize::try_from(bytes.position()).map_err(|_| "无效的分卷位置")?;
-                    let count = usize::try_from(left)
-                        .unwrap_or(usize::MAX)
-                        .min(bytes.get_ref().len() - start);
-                    let piece = &bytes.get_ref()[start..start + count];
+                    let piece = volumes.next(&self, left, &mut download)?;
                     h.update(piece);
                     out.write_all(piece)
                         .map_err(|_| "暂存失败，请检查磁盘空间")?;
-                    left -= count as u64;
-                    bytes.set_position((start + count) as u64);
+                    left -= piece.len() as u64;
                 }
                 if format!("{:x}", h.finalize()) != f.sha256 {
                     return Err("恢复文件校验失败".into());
@@ -239,8 +300,9 @@ impl Preview {
             }
             pending.push((source, stage.join(format!("old-{i}"))));
         }
-        if bytes.position() != bytes.get_ref().len() as u64
-            || part != self.index.parts.len()
+        let sequential_size = self.index.parts.len().saturating_sub(1) as u64 * VOLUME as u64
+            + volumes.plain.len() as u64;
+        if (self.index.layout.is_none() && volumes.position != sequential_size)
             || self.fingerprint()? != self.base
         {
             return Err("恢复期间文件已改变或分卷长度异常".into());

@@ -400,6 +400,11 @@ export class BackupSection implements SettingsSection {
 		const includeExtensions = option('所有扩展（含内置扩展）');
 		const interval = document.createElement('input');
 		interval.type = 'number'; interval.min = '1'; interval.max = '525600'; interval.step = '1';
+		const retention = document.createElement('input');
+		retention.type = 'text';
+		retention.inputMode = 'numeric';
+		retention.placeholder = '10';
+		let savedRetention: number | undefined;
 		const help = document.createElement('div');
 		help.className = 'backup-hint';
 		help.textContent = 'SideX 运行时定期检查，仅在内容变化后上传。配置包括设置、快捷键、代码片段、用户配置文件和自定义规则等。系统凭据库、登录文件和缓存不在配置范围内。';
@@ -409,7 +414,12 @@ export class BackupSection implements SettingsSection {
 		scope.appendChild(help);
 		const frequency = row(scope, 'backup-row');
 		field('自动备份检查间隔（分钟，1 至 525600）', interval, frequency);
+		field('历史备份保留数量（0 至 1000）', retention, frequency);
 		const scopeActions = row(frequency);
+		const expiry = document.createElement('div');
+		expiry.className = 'backup-hint';
+		expiry.textContent = '默认保留最近 10 份，填 0 不限数量。下次备份时按本机、网盘账号和备份密码分别清理超额版本，只删除不再使用的分卷。旧版备份保留。';
+		scope.appendChild(expiry);
 		const folders = row(scope, 'backup-folders');
 		const folderHeader = row(folders, 'backup-item');
 		const folderTitle = document.createElement('strong');
@@ -425,6 +435,8 @@ export class BackupSection implements SettingsSection {
 				includeSettings.checked = options.settings;
 				includeExtensions.checked = options.extensions;
 				interval.value = String(options.intervalMinutes);
+				savedRetention = options.retentionCount;
+				retention.value = String(savedRetention ?? 10);
 			}
 			if (options.legacy) { scopeResult.textContent = '当前仍仅备份基础配置。请先保存新范围，再添加文件夹。'; }
 			addFolder.disabled = !!options.legacy;
@@ -450,8 +462,14 @@ export class BackupSection implements SettingsSection {
 				interval.focus();
 				return;
 			}
-			await api.setOptions(includeSettings.checked, includeExtensions.checked, minutes);
-			scopeResult.textContent = `已保存备份范围，每 ${minutes} 分钟检查一次。`;
+			const count = Number(retention.value);
+			if (!/^[0-9]+$/.test(retention.value) || count > 1000) {
+				scopeResult.textContent = '请输入 0 至 1000 之间的整数，0 表示不限数量。';
+				retention.focus();
+				return;
+			}
+			await api.setOptions(includeSettings.checked, includeExtensions.checked, minutes, savedRetention === undefined && count === 10 ? undefined : count);
+			scopeResult.textContent = `已保存备份范围，每 ${minutes} 分钟检查一次。${count ? `保留最近 ${count} 份。` : '保留全部历史版本。'}`;
 			await refreshOptions();
 		});
 		const addFolder = button(folderHeader, '添加文件夹', async () => {
@@ -468,6 +486,15 @@ export class BackupSection implements SettingsSection {
 		button(cloudActions, '立即备份', async () => {
 			const result = await api.runNow();
 			feedback.textContent = result.state === 'success' ? `备份已加密上传至${providers[active].label}。` : result.state === 'unchanged' ? '备份内容没有变化，无需重复上传。' : result.state === 'waiting' ? '备份等待重试或调度，请稍后查看。' : '本次未上传备份。';
+			if (typeof result.uploadedVolumes === 'number' && result.state === 'success') {
+				feedback.textContent += ` 新增 ${result.uploadedVolumes} 个分卷，复用 ${Math.ceil(Number(result.reusedBytes) / 1024)} KiB。`;
+			}
+			if (result.removedVersions || result.removedVolumes) {
+				feedback.textContent += ` 已清理 ${result.removedVersions} 份历史备份、${result.removedVolumes} 个分卷。`;
+			}
+			if (result.cleanupPending) {
+				feedback.textContent += ' 历史备份清理未完成，下次备份时重试。';
+			}
 			feedback.textContent += skippedNotice(result.excluded);
 		}, 'upload', true);
 		button(scopeActions, '查看备份范围', async () => {

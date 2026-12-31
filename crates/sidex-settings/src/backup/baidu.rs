@@ -30,7 +30,7 @@ impl UploadPlan {
         Ok(indices.to_vec())
     }
 }
-pub fn plan_upload(app: &str, set: &str, id: &str, bytes: &[u8]) -> Result<UploadPlan, String> {
+fn upload_path(app: &str, set: &str, id: &str) -> Result<String, String> {
     let part_ok = |s: &str| {
         !s.is_empty()
             && s.len() <= 128
@@ -44,16 +44,20 @@ pub fn plan_upload(app: &str, set: &str, id: &str, bytes: &[u8]) -> Result<Uploa
                 .all(|b| b.is_ascii_alphanumeric() || b"_-. ".contains(&b))
             && !s.contains(' ')
     };
-    if !part_ok(app)
-        || !id_ok(set)
-        || !id_ok(id)
-        || bytes.is_empty()
-        || bytes.len() > 16 * 1024 * 1024 + 52
-    {
+    if !part_ok(app) || !id_ok(set) || !id_ok(id) {
+        return Err("invalid backup upload plan".into());
+    }
+    Ok(format!(
+        "/apps/{app}/SideX-backups/v2/{set}/{id}.sidexbackup"
+    ))
+}
+
+pub fn plan_upload(app: &str, set: &str, id: &str, bytes: &[u8]) -> Result<UploadPlan, String> {
+    if bytes.is_empty() || bytes.len() > 16 * 1024 * 1024 + 52 {
         return Err("invalid backup upload plan".into());
     }
     let mut p = UploadPlan {
-        path: format!("/apps/{app}/SideX-backups/v2/{set}/{id}.sidexbackup"),
+        path: upload_path(app, set, id)?,
         size: bytes.len(),
         block_hashes: vec![],
         parts: vec![],
@@ -507,5 +511,81 @@ impl HttpTransport for ReqwestTransport {
         let status = res.status().as_u16();
         let body = if status == 401 { Value::Null } else { res.json().map_err(|_| "invalid API response")? };
         Ok(HttpResponse { status, body })
+    }
+}
+
+impl<T: HttpTransport> BaiduClient<'_, T> {
+    pub fn backup_inventory(
+        &mut self,
+        app: &str,
+        folder: &str,
+    ) -> Result<BTreeMap<String, (u64, u64)>, String> {
+        if !matches!(folder, "config" | "objects") {
+            return Err("无效的备份目录".into());
+        }
+        let prefix = format!("/apps/{app}/SideX-backups/v2/{folder}/");
+        let mut entries = BTreeMap::new();
+        for start in (0..=100_000).step_by(100) {
+            let query = BTreeMap::from([
+                ("dir".into(), prefix.trim_end_matches('/').into()),
+                ("start".into(), start.to_string()),
+                ("limit".into(), "100".into()),
+                ("order".into(), "name".into()),
+            ]);
+            let response = self.request("GET", FILE, "list", query, BTreeMap::new(), None)?;
+            let files = response["list"]
+                .as_array()
+                .ok_or("无法读取百度网盘分卷列表")?;
+            for entry in files {
+                let Some(name) = entry["path"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix(&prefix))
+                    .and_then(|s| s.strip_suffix(".sidexbackup"))
+                    .filter(|s| super::valid_name(folder, s) && entry["isdir"] == 0)
+                else {
+                    continue;
+                };
+                let id = entry["fs_id"]
+                    .as_u64()
+                    .filter(|v| *v > 0)
+                    .ok_or("无效的网盘文件编号")?;
+                let size = entry["size"].as_u64().ok_or("无效的网盘文件大小")?;
+                if entries.insert(name.to_owned(), (id, size)).is_some() {
+                    return Err("百度网盘目录在备份期间发生变化，请重试".into());
+                }
+            }
+            if files.len() < 100 {
+                return Ok(entries);
+            }
+        }
+        Err("百度网盘目录超出备份上限".into())
+    }
+
+    pub fn delete_backup_file(
+        &mut self,
+        app: &str,
+        folder: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        if !super::valid_name(folder, name) {
+            return Err("无效的备份文件名".into());
+        }
+        let path = upload_path(app, folder, name)?;
+        let query = BTreeMap::from([("opera".into(), "delete".into())]);
+        let form = BTreeMap::from([
+            ("async".into(), "0".into()),
+            ("filelist".into(), json!([path]).to_string()),
+        ]);
+        let reply = match self.request("POST", FILE, "filemanager", query, form, None) {
+            Err(e) if e == "not_found" => return Ok(()),
+            other => other?,
+        };
+        if reply["errno"] != 0
+            || reply["info"][0]["path"] != path
+            || !matches!(reply["info"][0]["errno"].as_i64(), Some(0 | -9))
+        {
+            return Err("百度网盘未确认删除备份文件".into());
+        }
+        Ok(())
     }
 }

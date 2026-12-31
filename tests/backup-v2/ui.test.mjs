@@ -137,3 +137,16 @@ test('cloud destinations use explicit selection and never expose WebDAV password
     ['backup_connect_webdav',{provider:'webdav', endpoint:'https://nas.example/dav/',username:'name',password:'app-secret'}]
   ]);
 });
+
+test('history retention and incremental results cross IPC without disclosing object names', async () => {
+  const calls = [];
+  const api = new BackupPlatformClient(async (cmd, args) => {
+    calls.push([cmd,args]);
+    if (cmd === 'backup_options') return { folders: [], retentionCount: 3 };
+    return { state: 'success', reusedBytes: 42, uploadedVolumes: 1, removedVersions: 2, removedVolumes: 1, cleanupPending: true, privateObject:'hidden' };
+  });
+  assert.equal((await api.options()).retentionCount, 3);
+  await api.setOptions(true, false, 5, 0);
+  assert.deepEqual(calls[1], ['backup_set_options', { settings:true, extensions:false, intervalMinutes:5, retentionCount:0 }]);
+  assert.deepEqual(await api.runNow(), { state:'success', reusedBytes:42, uploadedVolumes:1, removedVersions:2, removedVolumes:1, cleanupPending:true });
+});

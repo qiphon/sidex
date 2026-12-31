@@ -11,7 +11,7 @@ use super::{
     },
 };
 use super::{
-    full::{self, Options, Snapshot, Sources},
+    full::{self, incremental, Options, Snapshot, Sources},
     login::{self, AppCredentials},
     webdav::{Profile, Provider, WebDav},
 };
@@ -51,7 +51,7 @@ fn atomic_json(path: &Path, value: &Value) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(value).map_err(|_| "invalid JSON")?;
     atomic_bytes(path, &bytes)
 }
-fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|_| "cannot create backup directory")?;
     }
@@ -126,7 +126,7 @@ impl AuthAttempt {
     }
 }
 
-enum UploadTarget<'a> {
+pub(super) enum UploadTarget<'a> {
     Baidu {
         client: BaiduClient<'a, ReqwestTransport>,
         app: String,
@@ -135,7 +135,22 @@ enum UploadTarget<'a> {
 }
 
 impl UploadTarget<'_> {
-    fn put(&mut self, folder: &str, name: &str, bytes: &[u8]) -> Result<u64, String> {
+    pub(super) fn inventory(
+        &mut self,
+        folder: &str,
+    ) -> Result<std::collections::BTreeMap<String, (u64, u64)>, String> {
+        match self {
+            Self::Baidu { client, app } => client.backup_inventory(app, folder),
+            Self::Dav(dav) => dav.inventory(folder),
+        }
+    }
+    pub(super) fn delete(&mut self, folder: &str, name: &str) -> Result<(), String> {
+        match self {
+            Self::Baidu { client, app } => client.delete_backup_file(app, folder, name),
+            Self::Dav(dav) => dav.delete(folder, name),
+        }
+    }
+    pub(super) fn put(&mut self, folder: &str, name: &str, bytes: &[u8]) -> Result<u64, String> {
         match self {
             Self::Baidu { client, app } => {
                 let plan = plan_upload(app, folder, name, bytes)?;
@@ -152,6 +167,7 @@ pub struct BackupRuntime {
     vault: Box<dyn Vault>,
     background: bool,
     options: Option<Options>,
+    cleanup_pending: bool,
     sources: Sources,
     persisted: Value,
     scheduler: BackupScheduler,
@@ -171,6 +187,7 @@ impl BackupRuntime {
             background: false,
             sources,
             options: None,
+            cleanup_pending: false,
             persisted: Value::Null,
             scheduler: BackupScheduler::new(),
             account: None,
@@ -205,6 +222,7 @@ impl BackupRuntime {
             .map(|o| o.folders.clone())
             .unwrap_or_default();
         self.options = options;
+        self.cleanup_pending = state["cleanupPending"] == true;
         self.provider = serde_json::from_value(state["provider"].clone()).unwrap_or_default();
         self.scheduler = scheduler;
         self.account = account;
@@ -253,10 +271,19 @@ impl BackupRuntime {
     }
     fn update_options(&mut self, opts: Options) -> Result<(), String> {
         opts.validate()?;
+        let previous_pending = self.cleanup_pending;
+        if self
+            .options
+            .as_ref()
+            .is_some_and(|o| o.retention_count != opts.retention_count)
+        {
+            self.cleanup_pending = true;
+        }
         let old = self.options.replace(opts);
         self.scheduler.reset_scan();
         if let Err(e) = self.save() {
             self.options = old;
+            self.cleanup_pending = previous_pending;
             return Err(e);
         }
         self.sources
@@ -271,7 +298,22 @@ impl BackupRuntime {
         extensions: bool,
         interval_minutes: u32,
     ) -> Result<(), String> {
+        let count = self
+            .options
+            .as_ref()
+            .map_or_else(|| Options::default().retention_count, |o| o.retention_count);
+        self.set_options_with_retention(settings, extensions, interval_minutes, count)
+    }
+
+    pub fn set_options_with_retention(
+        &mut self,
+        settings: bool,
+        extensions: bool,
+        interval_minutes: u32,
+        retention_count: u32,
+    ) -> Result<(), String> {
         self.update_options(Options {
+            retention_count,
             settings,
             extensions,
             interval_minutes,
@@ -321,6 +363,7 @@ impl BackupRuntime {
         if let Some(opts) = &self.options {
             state["fileOptions"] = json!(opts);
         }
+        state["cleanupPending"] = json!(self.cleanup_pending);
         state["excludedLogins"] = json!(self.sources.excluded);
         state["provider"] = json!(self.provider);
         // Preserve the Baidu account and its original vault keys across switches.
@@ -1004,7 +1047,7 @@ impl BackupRuntime {
         }
         let account = self.active_account()?;
         let pass = self.key()?;
-        self.scheduler.link(account);
+        self.scheduler.link(account.clone());
         let mut config = None;
         let mut files = None;
         let mut excluded = 0;
@@ -1033,11 +1076,19 @@ impl BackupRuntime {
         let job_id = match self.scheduler.decide(now(), true, trigger) {
             Decision::Start { job_id, .. } => job_id,
             Decision::Unchanged => {
-                self.error = None;
+                let mut response = json!({"state":"unchanged","excluded":excluded});
+                if files.is_some() && self.cleanup_pending {
+                    let stats = self
+                        .backup_files(&account, &pass, None)
+                        .unwrap_or_else(|_| incremental::Stats::pending());
+                    self.cleanup_pending = stats.cleanup_pending;
+                    stats.append_to(&mut response);
+                }
+                self.error = self.cleanup_warning();
                 if files.is_some() {
                     self.save()?;
                 }
-                return Ok(json!({"state":"unchanged","excluded":excluded}));
+                return Ok(response);
             }
             Decision::RetryAt(at) | Decision::WaitUntil(at) => {
                 return Ok(json!({"state":"waiting","retryAtMs":at}))
@@ -1045,29 +1096,58 @@ impl BackupRuntime {
             _ => return Ok(json!({"state":"idle"})),
         };
         log::info!("[Backup] phase=upload state=starting");
-        let result = (|| -> Result<(), String> {
-            let mut target = self.upload_target(files.is_some())?;
-            let blob = if let Some(snapshot) = files {
-                snapshot.pack(&pass, |name, body| target.put("objects", name, body))?
-            } else {
-                pack_config_backup(&config.ok_or("缺少配置快照")?, &pass)?
-            };
-            let id = format!("cfg-{}-{}", now(), random_id());
-            target.put("config", &id, &blob)?;
-            Ok(())
-        })();
+        let mut response = json!({"jobId":job_id,"state":"success","excluded":excluded});
+        let result = if let Some(snapshot) = files {
+            self.backup_files(&account, &pass, Some(snapshot))
+                .map(|stats| {
+                    self.cleanup_pending = stats.cleanup_pending;
+                    stats.append_to(&mut response);
+                })
+        } else {
+            (|| {
+                let mut target = self.upload_target(false)?;
+                let blob = pack_config_backup(&config.ok_or("缺少配置快照")?, &pass)?;
+                let id = format!("cfg-{}-{}", now(), random_id());
+                target.put("config", &id, &blob).map(|_| ())
+            })()
+        };
         self.scheduler.complete(&job_id, result.is_ok(), now())?;
-        self.error = result
-            .as_ref()
-            .err()
-            .map(|_| "备份失败，请检查网络、授权和网盘容量".into());
+        self.error = if result.is_err() {
+            Some("备份失败，请检查网络、授权和网盘容量".into())
+        } else {
+            self.cleanup_warning()
+        };
         self.save()?;
         log::info!(
             "[Backup] phase=upload state={}",
             if result.is_ok() { "ready" } else { "failed" }
         );
         result?;
-        Ok(json!({"jobId":job_id,"state":"success","excluded":excluded}))
+        Ok(response)
+    }
+
+    fn backup_files(
+        &self,
+        account: &str,
+        pass: &str,
+        snapshot: Option<Snapshot>,
+    ) -> Result<incremental::Stats, String> {
+        let mut target = self.upload_target(true)?;
+        let destination = match &target {
+            UploadTarget::Baidu { app, .. } => format!("baidu/{account}/{app}"),
+            UploadTarget::Dav(_) => account.to_owned(),
+        };
+        let keep = self
+            .options
+            .as_ref()
+            .ok_or("缺少文件备份范围")?
+            .retention_count;
+        incremental::run(&self.root, &destination, pass, &mut target, snapshot, keep)
+    }
+
+    fn cleanup_warning(&self) -> Option<String> {
+        self.cleanup_pending
+            .then(|| "历史备份清理未完成，下次备份时重试".into())
     }
     pub fn list(&mut self, cursor: Option<String>) -> Result<Value, String> {
         if self.provider != Provider::Baidu {

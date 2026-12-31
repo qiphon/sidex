@@ -109,7 +109,7 @@ SideX 沿用 VS Code 的服务接口和依赖注入机制。[通用工作台入�
 | AI 会话和用量 | [桌面会话记录](src-tauri/src/commands/chat_sessions.rs)保存在 `sidex_state.db`，Go 服务把[模型用量](sidexai/sidex-server/internal/usage/service.go)记入本机 `usage.db`。选择远端模型时，请求可包含消息、相关代码和工具结果。 |
 | AI 上下文检索 | [本地检索工具](crates/sidex-agent/src/tools/context.rs)默认用 BM25 对代码片段排序。仅当设置了 `SIDEX_CLOUD_API` 且工具收到令牌时，才会向指定服务的 `/v1/index/search` 发送工作目录、查询和结果数量上限，合并远端匹配项。 |
 | 遥测与联网 | [工作台遥测](src/vs/workbench/services/telemetry/browser/telemetryService.ts)和 SideX 提供的扩展遥测接口均已禁用。扩展市场、更新、公开模型价格查询和第三方扩展仍可能联网。第三方扩展自行发起的请求不受上述接口控制。 |
-| 云盘备份 | 自动备份默认关闭。开启后，[备份调度与传输](crates/sidex-settings/src/backup/runtime.rs)按设定间隔检查摘要，所选文件发生变化时在本机[分卷、压缩并加密](crates/sidex-settings/src/backup/full.rs)，先上传数据卷，再上传清单。自选文件夹包含隐藏文件，可能带有 `.env` 和私钥，选择前请检查范围。[备份与恢复说明](docs/BAIDU_NETDISK_BACKUP_DESIGN.md) |
+| 云盘备份 | 自动备份默认关闭。开启后，[备份调度与传输](crates/sidex-settings/src/backup/runtime.rs)按设定间隔检查摘要，通过[增量备份](crates/sidex-settings/src/backup/full/incremental.rs)跨版本复用相同数据，只上传新增的加密分卷与完整清单。本机创建的新版备份默认保留最近 10 份，设为 0 可保留全部。清理过期版本时，只删除没有保留版本引用的分卷。自选文件夹包含隐藏文件，可能带有 `.env` 和私钥，选择前请检查范围。[备份与恢复说明](docs/BAIDU_NETDISK_BACKUP_DESIGN.md) |
 
 ## 从源码运行
 

@@ -182,3 +182,48 @@ fn remote_volume_metadata_is_bound_to_exact_snapshot_and_part() {
         120
     );
 }
+
+#[test]
+fn incremental_baidu_inventory_paginates_and_deletes_only_exact_backup_paths() {
+    let name = format!("{:032x}-0", 2);
+    let folder = "/apps/SideX/SideX-backups/v2/objects";
+    let path = format!("{folder}/{name}.sidexbackup");
+    let listing: Vec<_> = (0..100).map(|n| json!({"isdir":0,"fs_id":n+1,"size":70,"path":format!("{folder}/{:032x}-0.sidexbackup",n)})).collect();
+    let responses = [
+        json!({"errno":0,"list":listing}),
+        json!({"errno":0,"list":[{"isdir":0,"fs_id":200,"size":100,"path":format!("{folder}/{:032x}-0.sidexbackup",101)}]}),
+        json!({"errno":0,"info":[{"path":path,"errno":-8}]}),
+        json!({"errno":0,"info":[{"path":path,"errno":0}]}),
+    ].into_iter().map(|body| HttpResponse { status:200,body }).collect();
+    let mut client = BaiduClient::new(
+        Mock {
+            requests: vec![],
+            responses,
+        },
+        "test-token".into(),
+    );
+    let entries = client.backup_inventory("SideX", "objects").unwrap();
+    assert_eq!(entries.len(), 101);
+    assert_eq!(entries[&name], (3, 70));
+    for (folder, item) in [
+        ("objects", "../x"),
+        ("objects", "someone"),
+        ("config", name.as_str()),
+        ("other", name.as_str()),
+    ] {
+        assert!(client.delete_backup_file("SideX", folder, item).is_err());
+    }
+    assert!(client
+        .delete_backup_file("SideX", "objects", &name)
+        .is_err());
+    client
+        .delete_backup_file("SideX", "objects", &name)
+        .unwrap();
+    let requests = client.into_transport().requests;
+    assert_eq!(requests[1].query["start"], "100");
+    assert_eq!(requests[3].method, "POST");
+    assert_eq!(requests[3].query["method"], "filemanager");
+    assert_eq!(requests[3].query["opera"], "delete");
+    assert_eq!(requests[3].form["async"], "0");
+    assert_eq!(requests[3].form["filelist"], json!([path]).to_string());
+}

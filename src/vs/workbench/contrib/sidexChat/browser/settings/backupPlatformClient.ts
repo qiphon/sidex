@@ -59,12 +59,13 @@ export class BackupPlatformClient {
 		if (!data || !Array.isArray(data.folders)) { throw new Error('无法读取备份范围'); }
 		return {
 			settings: data.settings === true, extensions: data.extensions === true,
+			...(typeof data.retentionCount === 'number' ? { retentionCount: data.retentionCount } : {}),
 			intervalMinutes: Number(data.intervalMinutes), ...(data.legacy === true ? { legacy: true } : {}),
 			folders: data.folders.filter((item): item is string => typeof item === 'string')
 		};
 	}
-	async setOptions(settings: boolean, extensions: boolean, intervalMinutes: number) {
-		await this.invoke('backup_set_options', { settings, extensions, intervalMinutes });
+	async setOptions(settings: boolean, extensions: boolean, intervalMinutes: number, retentionCount?: number) {
+		await this.invoke('backup_set_options', { settings, extensions, intervalMinutes, ...(retentionCount === undefined ? {} : { retentionCount }) });
 	}
 	async addFolder() { return await this.invoke('backup_add_folder') === true; }
 	async removeFolder(index: number) { await this.invoke('backup_remove_folder', { index }); }
@@ -89,7 +90,7 @@ export class BackupPlatformClient {
 	async setEnabled(enabled: boolean) { await this.selected('backup_set_enabled', { enabled }); }
 	async configureKey(passphrase: string) { await this.selected('backup_configure_key', { passphrase }); }
 	async setProfileName(name: string) { await this.invoke('backup_set_profile_name', { name }); }
-	async runNow() { return pick(await this.selected('backup_run_now'), ['jobId', 'state', 'excluded']); }
+	async runNow() { return pick(await this.selected('backup_run_now'), ['jobId', 'state', 'excluded', 'uploadedVolumes', 'reusedBytes', 'removedVersions', 'removedVolumes', 'cleanupPending']); }
 	async list(cursor?: string) {
 		const result = await this.selected('backup_list', { cursor }) as { items?: unknown[]; cursor?: string };
 		return { items: (result.items ?? []).map(v => pick(v, ['snapshotId', 'size', 'createdAtMs'])), cursor: typeof result.cursor === 'string' ? result.cursor : undefined };

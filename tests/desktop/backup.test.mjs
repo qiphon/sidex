@@ -277,3 +277,19 @@ test('locked backup credentials require a separate explicit action and a denied 
   expect(await unlock.isVisible()).toBe(false);
   expect(await button('立即备份').isEnabled()).toBe(true);
 }),60000);
+
+test('history retention validates counts and saves zero for unlimited', () => withBackup(async ({page, box, button}) => {
+  const count = box.getByLabel(/历史备份保留数量/);
+  expect(await count.count()).toBe(1);
+  for (const invalid of ['-1', '1.5', '', '1001']) {
+    await count.fill(invalid);
+    await button('保存范围和频率').click();
+  }
+  expect(await page.evaluate(() => window.calls.some(([c]) => c === 'backup_set_options'))).toBe(false);
+  for (const n of [2, 0]) {
+    await count.fill(String(n));
+    await button('保存范围和频率').click();
+    await page.waitForFunction(n => window.calls.some(([c, a]) => c === 'backup_set_options' && a.retentionCount === n), n);
+    expect(await count.inputValue()).toBe(String(n));
+  }
+}));

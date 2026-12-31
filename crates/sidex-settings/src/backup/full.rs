@@ -11,12 +11,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     ffi::OsString,
     fs,
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
 };
 
+pub(super) mod incremental;
 mod restore;
 pub use restore::Preview;
 
@@ -32,6 +34,11 @@ pub(super) struct Options {
     pub extensions: bool,
     pub folders: Vec<PathBuf>,
     pub interval_minutes: u32,
+    #[serde(default = "default_retention")]
+    pub retention_count: u32,
+}
+fn default_retention() -> u32 {
+    10
 }
 impl Default for Options {
     fn default() -> Self {
@@ -40,6 +47,7 @@ impl Default for Options {
             extensions: true,
             folders: vec![],
             interval_minutes: 5,
+            retention_count: default_retention(),
         }
     }
 }
@@ -47,6 +55,9 @@ impl Options {
     pub fn validate(&self) -> Result<(), String> {
         if !(1..=525_600).contains(&self.interval_minutes) {
             return Err("自动备份间隔应为 1 至 525600 分钟".into());
+        }
+        if self.retention_count > 1000 {
+            return Err("历史备份保留数量应为 0 至 1000，0 表示不限".into());
         }
         if !self.settings && !self.extensions && self.folders.is_empty() {
             return Err("请至少选择一个备份项目".into());
@@ -125,12 +136,16 @@ struct Index {
     id: String,
     files: Vec<Entry>,
     parts: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<incremental::Layout>,
 }
 
 pub struct Snapshot {
     files: Vec<Entry>,
     // Local paths must never be serialized into the cloud index.
     paths: Vec<(PathBuf, String)>,
+    // Only multi-block files need additional hashes. Small files use Entry.sha256.
+    blocks: HashMap<usize, Vec<String>>,
     pub(super) skipped: usize,
 }
 
@@ -234,7 +249,9 @@ fn json_config(kind: Kind, path: &str) -> bool {
                 ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("jsonc")
             })
 }
-fn input(kind: Kind, root: &Path, path: &str) -> Result<Box<dyn Read>, String> {
+trait ReadSeek: Read + std::io::Seek {}
+impl<T: Read + std::io::Seek> ReadSeek for T {}
+fn input(kind: Kind, root: &Path, path: &str) -> Result<Box<dyn ReadSeek>, String> {
     let source = checked(root, path)?;
     if !source.is_file() {
         return Err("备份文件已变更".into());
@@ -289,6 +306,7 @@ impl Snapshot {
         let mut snap = Self {
             files: vec![],
             paths: vec![],
+            blocks: HashMap::new(),
             skipped: 0,
         };
         if settings {
@@ -394,7 +412,28 @@ impl Snapshot {
             let (size, sha256) = if directory {
                 (0, String::new())
             } else {
-                hash(input(kind, root, &path)?)?
+                let mut input = input(kind, root, &path)?;
+                // Sanitizing and pretty-printing JSON can change its block count.
+                let size = if json_config(kind, &path) {
+                    let size = input
+                        .seek(std::io::SeekFrom::End(0))
+                        .map_err(|_| "无法读取配置长度")?;
+                    input.rewind().map_err(|_| "无法读取配置")?;
+                    size
+                } else {
+                    meta.len()
+                };
+                if size > incremental::BLOCK as u64 {
+                    let (size, digest, blocks) = incremental::hash_blocks(input)?;
+                    self.blocks.insert(self.files.len(), blocks);
+                    (size, digest)
+                } else {
+                    let (size, digest) = hash(input)?;
+                    if size > incremental::BLOCK as u64 {
+                        return Err("文件在备份期间已更改，请重试".into());
+                    }
+                    (size, digest)
+                }
             };
             #[cfg(unix)]
             let executable = {
@@ -495,18 +534,25 @@ impl Snapshot {
         if !buffer.is_empty() {
             flush(&mut buffer)?;
         }
-        let manifest = serde_json::to_vec(&Index {
+        Index {
             id,
             files: self.files,
             parts,
-        })
-        .map_err(|_| "无法创建备份清单")?;
+            layout: None,
+        }
+        .encode(&crypto, salt)
+    }
+}
+
+impl Index {
+    fn encode(&self, crypto: &aes_gcm::Aes256Gcm, salt: [u8; 16]) -> Result<Vec<u8>, String> {
+        let manifest = serde_json::to_vec(self).map_err(|_| "无法创建备份清单")?;
         if manifest.len() > MAX_INDEX {
             return Err("备份清单过大".into());
         }
         let mut blob = MAGIC.to_vec();
         blob.extend(salt);
-        blob.extend(seal(&crypto, &compress(&manifest)?, "index")?);
+        blob.extend(seal(crypto, &compress(&manifest)?, "index")?);
         if blob.len() > MAX_CONFIG_BACKUP {
             return Err("压缩备份清单过大".into());
         }
