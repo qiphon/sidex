@@ -68,6 +68,8 @@ export class WebLocaleService implements ILocaleService {
 			localeStorage.setLocale(locale);
 			if (languagePackItem.extensionId) {
 				localeStorage.setExtensionId(languagePackItem.extensionId);
+			} else {
+				localeStorage.clearExtensionId();
 			}
 		} else {
 			localeStorage.clearLocale();
@@ -90,6 +92,11 @@ export class WebLocaleService implements ILocaleService {
 		});
 
 		if (restartDialog.confirmed) {
+			if (locale && languagePackItem.extensionId) {
+				await import('../../../../../nls-loader.js')
+					.then(loader => loader.prepareLanguagePack(locale, languagePackItem.extensionId!))
+					.catch(() => { /* Reload with the local fallback even if the gallery is offline. */ });
+			}
 			this.hostService.restart();
 		}
 	}

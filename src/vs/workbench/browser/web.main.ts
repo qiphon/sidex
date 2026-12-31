@@ -128,6 +128,7 @@ import { INotificationService, Severity } from '../../platform/notification/comm
 import { IDefaultAccountService, NullDefaultAccountService } from '../services/accounts/browser/nullDefaultAccount.js';
 
 export interface IBrowserMainWorkbench {
+	readonly whenRestored: Promise<void>;
 	startup(): IInstantiationService;
 	readonly onWillShutdown: Event<WillShutdownEvent>;
 	readonly onDidShutdown: Event<void>;
@@ -151,7 +152,7 @@ export class BrowserMain extends Disposable {
 	}
 
 	async open(): Promise<IWorkbench> {
-		const { startupSpan } = await import('../../../startup-log.js');
+		const { startupEvent, startupSpan } = await import('../../../startup-log.js');
 		const workbenchTrace = startupSpan('workbench');
 		const servicesTrace = startupSpan('workbench-services');
 		try {
@@ -170,6 +171,10 @@ export class BrowserMain extends Disposable {
 
 		// Startup
 		const instantiationService = workbench.startup();
+		void workbench.whenRestored.then(() => {
+			startupEvent('workbench-restored', 'ready', performance.now());
+			return import('../../../nls-loader.js').then(loader => loader.refreshLanguagePack());
+		}).catch(() => { /* Gallery availability cannot affect the restored editor. */ });
 
 		// Window
 		this._register(instantiationService.createInstance(BrowserWindow));
@@ -185,6 +190,17 @@ export class BrowserMain extends Disposable {
 			(globalThis as any).__sidex_commandService = commandService;
 
 			const editorService = accessor.get(IEditorService);
+			// Record only the first frame with an active text model. Never observe user input.
+			const recordFirstEditor = () => {
+				if (editorService.activeTextEditorControl?.getModel()) {
+					listener.dispose();
+					getWindow(this.domElement).requestAnimationFrame(() => {
+						startupEvent('first-text-editor', 'ready', performance.now());
+					});
+				}
+			};
+			const listener = this._register(editorService.onDidActiveEditorChange(recordFirstEditor));
+			recordFirstEditor();
 			(globalThis as any).__sidex_editorService = editorService;
 
 			const editorGroupsService = accessor.get(IEditorGroupsService);

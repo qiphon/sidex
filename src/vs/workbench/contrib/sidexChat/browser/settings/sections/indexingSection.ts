@@ -369,8 +369,8 @@ export class IndexingSection implements SettingsSection {
 
 		if (this._invoke) {
 			this._invoke('settings_get', { section: key }).then((val) => {
-				if (val === true) { toggle.classList.add('on'); }
-				else if (val === false) { toggle.classList.remove('on'); }
+				if (val === true || val === 'true') { toggle.classList.add('on'); }
+				else if (val === false || val === 'false') { toggle.classList.remove('on'); }
 			}).catch(() => {});
 		}
 
@@ -379,9 +379,11 @@ export class IndexingSection implements SettingsSection {
 			if (this._invoke) {
 				this._invoke('settings_update', {
 					key,
-					value: JSON.stringify(toggle.classList.contains('on')),
+					value: toggle.classList.contains('on'),
 					scope: 'user',
-				}).catch(() => {});
+				}).then(() => {
+					if (key === 'sidex.indexing.autoIndex') { SidexChatService.INSTANCE?.refreshAutoIndex(); }
+				}).catch(() => toggle.classList.toggle('on'));
 			}
 		});
 

@@ -117,15 +117,11 @@ fn forward(root: &Path, message: &[u8]) -> std::io::Result<()> {
     ))
 }
 
-pub fn start_or_forward(
-    home: &Path,
-    message: &[u8],
-    receive: impl Fn(Vec<u8>) -> bool + Send + 'static,
-) -> std::io::Result<Option<Primary>> {
+pub fn claim_or_forward(home: &Path, message: &[u8]) -> std::io::Result<Option<Primary>> {
     if message.len() > MAX_MESSAGE {
         return Err(std::io::Error::other("CLI request too large"));
     }
-    let primary = try_start(home, receive)?;
+    let primary = try_claim(home)?;
     if primary.is_none() {
         forward(&home.join(".sidex-cli"), message)?;
     }
@@ -134,12 +130,9 @@ pub fn start_or_forward(
 
 /// The new executable may run before the old one releases its mailbox.
 /// Wait briefly for ownership, but never forward the restart to the old process.
-pub fn start_after_update(
-    home: &Path,
-    receive: fn(Vec<u8>) -> bool,
-) -> std::io::Result<Option<Primary>> {
+pub fn claim_after_update(home: &Path) -> std::io::Result<Option<Primary>> {
     for _ in 0..50 {
-        if let Some(primary) = try_start(home, receive)? {
+        if let Some(primary) = try_claim(home)? {
             return Ok(Some(primary));
         }
         thread::sleep(POLL);
@@ -148,10 +141,7 @@ pub fn start_after_update(
 }
 
 /// Claim the mailbox if available, leaving any running window untouched.
-pub fn try_start(
-    home: &Path,
-    receive: impl Fn(Vec<u8>) -> bool + Send + 'static,
-) -> std::io::Result<Option<Primary>> {
+pub fn try_claim(home: &Path) -> std::io::Result<Option<Primary>> {
     let root = home.join(".sidex-cli");
     match fs::DirBuilder::new().mode(0o700).create(&root) {
         Ok(()) => {}
@@ -186,37 +176,45 @@ pub fn try_start(
     let session = root.join(&name);
     fs::DirBuilder::new().mode(0o700).create(&session)?;
     atomic_write(&root.join("active"), name.as_bytes())?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopped = Arc::clone(&stop);
-    let mailbox = session.clone();
-    let thread = thread::spawn(move || {
-        while !stopped.load(Ordering::Acquire) {
-            if let Ok(entries) = fs::read_dir(&mailbox) {
-                let mut requests: Vec<_> = entries
-                    .flatten()
-                    .map(|entry| entry.path())
-                    .filter(|path| path.extension().is_some_and(|ext| ext == "request"))
-                    .collect();
-                requests.sort();
-                for path in requests {
-                    let mut data = Vec::new();
-                    let accepted = File::open(&path)
-                        .and_then(|file| file.take((MAX_MESSAGE + 1) as u64).read_to_end(&mut data))
-                        .is_ok()
-                        && data.len() <= MAX_MESSAGE
-                        && receive(data);
-                    let _ = fs::remove_file(&path);
-                    let _ = atomic_write(&path.with_extension("ack"), &[u8::from(accepted)]);
-                }
-            }
-            thread::sleep(POLL);
-        }
-    });
     Ok(Some(Primary {
         _lock: lock,
         root,
         session,
-        stop,
-        thread: Some(thread),
+        stop: Arc::new(AtomicBool::new(false)),
+        thread: None,
     }))
+}
+
+impl Primary {
+    /// Messages can queue in the published mailbox during single-threaded setup.
+    pub fn listen(mut self, receive: impl Fn(Vec<u8>) -> bool + Send + 'static) -> Self {
+        let stopped = Arc::clone(&self.stop);
+        let mailbox = self.session.clone();
+        self.thread = Some(thread::spawn(move || {
+            while !stopped.load(Ordering::Acquire) {
+                if let Ok(entries) = fs::read_dir(&mailbox) {
+                    let mut requests: Vec<_> = entries
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .filter(|path| path.extension().is_some_and(|ext| ext == "request"))
+                        .collect();
+                    requests.sort();
+                    for path in requests {
+                        let mut data = Vec::new();
+                        let accepted = File::open(&path)
+                            .and_then(|file| {
+                                file.take((MAX_MESSAGE + 1) as u64).read_to_end(&mut data)
+                            })
+                            .is_ok()
+                            && data.len() <= MAX_MESSAGE
+                            && receive(data);
+                        let _ = fs::remove_file(&path);
+                        let _ = atomic_write(&path.with_extension("ack"), &[u8::from(accepted)]);
+                    }
+                }
+                thread::sleep(POLL);
+            }
+        }));
+        self
+    }
 }

@@ -27,7 +27,8 @@ test('shell launches return the terminal while the desktop keeps the requested p
       #[path = ${JSON.stringify(resolve('src-tauri/src/cli/args.rs'))}] pub mod args;
       pub fn install_shell_command() -> Result<String,String> { unreachable!() }
       pub fn uninstall_shell_command() -> Result<bool,String> { unreachable!() }
-      pub fn start_or_forward(action: args::Action) -> Result<Option<()>,String> {
+      pub fn start_or_forward(action: args::Action, desktop_child: bool) -> Result<Option<()>,String> {
+        assert!(desktop_child, "CLI should reuse the caller environment");
         let opened = match action {
           args::Action::NewWindow(target) => target.map(|t| t.path.display().to_string()).unwrap_or_default(),
           args::Action::Open(target) => format!("open:{}:{:?}:{:?}", target.path.display(), target.line, target.column),
@@ -35,7 +36,10 @@ test('shell launches return the terminal while the desktop keeps the requested p
           args::Action::Start => "start".to_string(),
           _ => panic!("unexpected action"),
         };
-        std::fs::write(std::env::var_os("OPENED").unwrap(), opened).unwrap();
+        let path = std::path::PathBuf::from(std::env::var_os("OPENED").unwrap());
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, opened).unwrap();
+        std::fs::rename(tmp, path).unwrap();
         Ok(Some(()))
       }
     }
@@ -106,3 +110,57 @@ test('shell launches return the terminal while the desktop keeps the requested p
     rmSync(dir, { force: true, recursive: true });
   }
 }, 20000);
+
+// Use a fresh single-threaded process for each environment. The fixture shell never
+// reads the developer's login profile, including when the test runs on macOS.
+test.skipIf(process.platform === 'win32')('only desktop launches with a usable CLI environment skip login shell discovery', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sidex-shell-path-'));
+  try {
+    const source = join(dir, 'fixture.rs');
+    const fixture = join(dir, 'fixture');
+    const shell = join(dir, 'shell');
+    const marker = join(dir, 'shell-ran');
+    writeFileSync(source, `
+      mod startup {
+        pub fn managed<T>(name: &str, f: impl FnOnce() -> T) -> T {
+          assert_eq!(name, "macos-shell-path");
+          f()
+        }
+      }
+      #[path = ${JSON.stringify(resolve('src-tauri/src/cli/macos_path.rs'))}] mod macos_path;
+      fn main() {
+        macos_path::prepare(std::env::args().nth(1).unwrap() == "cli");
+        println!("{}", std::env::var("PATH").unwrap_or_default());
+      }
+    `);
+    writeFileSync(shell, `#!/bin/sh
+      test "$1" = "-ilc" || exit 2
+      : > "$MARKER"
+      echo "startup banner"
+      export PATH="/opt/custom tools:/opt/homebrew/bin:/usr/bin:/bin"
+      eval "$2"
+      exit "$STATUS"
+    `, { mode: 0o700 });
+    const build = Bun.spawnSync(['rustc', '--edition=2021', source, '-o', fixture]);
+    expect(build.exitCode, build.stderr.toString()).toBe(0);
+    const run = (origin, path, status = '0') => {
+      rmSync(marker, { force: true });
+      const proc = Bun.spawnSync([fixture, origin], {
+        env: { PATH: path, SHELL: shell, MARKER: marker, STATUS: status },
+      });
+      expect(proc.exitCode, proc.stderr.toString()).toBe(0);
+      return [proc.stdout.toString().trim(), existsSync(marker)];
+    };
+    const custom = '/Users/example/.nvm/current/bin:/usr/bin:/bin';
+    const login = '/opt/custom tools:/opt/homebrew/bin:/usr/bin:/bin';
+    expect(run('cli', custom)).toEqual([custom, false]);
+    expect(run('gui', '/usr/bin:/bin')).toEqual([login, true]);
+    expect(run('cli', '/usr/bin:/bin')).toEqual([login, true]);
+    expect(run('gui', custom)).toEqual([login + ':/Users/example/.nvm/current/bin', true]);
+    expect(run('cli', '')).toEqual([login, true]);
+    expect(run('cli', './bin')).toEqual([login, true]);
+    expect(run('gui', '/usr/bin:/bin', '1')).toEqual(['/usr/bin:/bin', true]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

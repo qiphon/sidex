@@ -43,12 +43,8 @@ interface TauriFileStat {
 
 interface TauriDirEntry {
 	name: string;
-	path: string;
 	is_dir: boolean;
-	is_file: boolean;
 	is_symlink: boolean;
-	size: number;
-	modified: number;
 }
 
 interface TauriWatchEvent {
@@ -172,7 +168,7 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 		const path = await this.resolveFilePath(resource);
 		let entries: TauriDirEntry[];
 		try {
-			entries = await invoke<TauriDirEntry[]>('read_dir', { path });
+			entries = await invoke<TauriDirEntry[]>('read_dir', { path, lightweight: true });
 		} catch (err) {
 			const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
 			const isNotFound = /no such file|not found|ENOENT/i.test(msg);

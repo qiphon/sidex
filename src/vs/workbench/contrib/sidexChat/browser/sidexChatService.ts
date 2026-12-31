@@ -3,7 +3,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { startupSpan } from '../../../../../startup-log.js';
-import { TimeoutTimer } from '../../../../base/common/async.js';
+import { runWhenGlobalIdle, TimeoutTimer } from '../../../../base/common/async.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
@@ -18,7 +18,8 @@ import { SubagentRegistry, SubagentType, SUBAGENT_CONFIGS, getAllowedTools, buil
 import { IExplorerService } from '../../files/browser/files.js';
 import { resolveServerEndpoint, serverWsUrl, SERVER_RESTARTED_EVENT } from './localServer.js';
 import { readEnabledProviderModels, readModelPreferences } from './modelPreferences.js';
-import { IndexRefreshController } from './indexRefreshController.js';
+import { WorkspaceIndexScheduler } from './workspaceIndexScheduler.js';
+import { ILifecycleService, LifecyclePhase } from '../../../services/lifecycle/common/lifecycle.js';
 import { IUpdateService } from '../../../../platform/update/common/update.js';
 import { IRecentEditTracker } from '../../sidexComplete/browser/recentEditTracker.js';
 
@@ -158,6 +159,11 @@ export interface ISidexChatService {
 	refreshModels(): void;
 }
 
+interface PendingSend {
+	readonly session: string | null;
+	readonly root: string | null;
+}
+
 export class SidexChatService extends Disposable implements ISidexChatService {
 	declare readonly _serviceBrand: undefined;
 
@@ -174,6 +180,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	private _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	private _reconnectAttempts = 0;
 	private _isStreaming = false;
+	private _pendingSend: PendingSend | undefined;
 	private _isThinking = false;
 	private _currentMode: AgentMode = 'agent';
 	private _permissionMode: PermissionMode = 'default';
@@ -197,10 +204,10 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	private static readonly MAX_SAVED_SESSIONS = 50;
 	private static readonly MAX_RECENT_EDIT_CONTEXT = 5;
 	private readonly _localExecutor = new LocalToolExecutor(() => ({
-		cwd: this._gatherWorkspaceContext().cwd,
+		cwd: this.workspacePath ?? '',
 	}));
 	private readonly _subagentRegistry = new SubagentRegistry();
-	private _contextIndexed = false;
+	private readonly _indexing: WorkspaceIndexScheduler;
 
 	/** Tool names whose execution makes the semantic index stale. */
 	private static readonly EDIT_TOOLS = new Set([
@@ -209,13 +216,6 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	]);
 	/** Set when the agent edits files during a turn; consumed on 'done'. */
 	private _indexDirty = false;
-	private _reindexTimer: ReturnType<typeof setTimeout> | undefined;
-	private _reindexInterval: ReturnType<typeof setInterval> | undefined;
-	private readonly _indexRefresh = new IndexRefreshController({
-		build: root => SidexChatService._getTauriInvoke()!('index_build', { root }),
-		refresh: root => SidexChatService._getTauriInvoke()!('index_refresh', { root }),
-	});
-	private _contextIndexing = false;
 	private _cachedSessions: Array<{ id: string; title: string; date: string; messageCount: number; pinned?: boolean; archived?: boolean }> = [];
 	private _dbSessionCreated = false;
 	private _msgCounter = 0;
@@ -263,6 +263,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		@IExplorerService private readonly explorerService: IExplorerService,
 		@IUpdateService private readonly updateService: IUpdateService,
 		@IRecentEditTracker private readonly recentEditTracker: IRecentEditTracker,
+		@ILifecycleService lifecycleService: ILifecycleService,
 	) {
 		super();
 		SidexChatService.INSTANCE = this;
@@ -318,20 +319,26 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			}
 		}, 1500);
 
-		// Workspace indexing is a LOCAL feature — it must run regardless of
-		// sign-in state or chat-socket connectivity. (It previously only
-		// triggered on WebSocket open, so signed-out users never indexed.)
-		setTimeout(() => this._triggerWorkspaceIndexing(), 2500);
-		this._register(this.contextService.onDidChangeWorkspaceFolders(() => {
-			this._contextIndexed = false;
-			this._triggerWorkspaceIndexing();
+		// Local search works independently of sign-in and the chat socket.
+		this._indexing = this._register(new WorkspaceIndexScheduler({
+			whenReady: Promise.all([editorGroupsService.whenRestored, lifecycleService.when(LifecyclePhase.Eventually)]),
+			idle: callback => runWhenGlobalIdle(callback, 5000),
+			readAutoIndex: () => SidexChatService._getTauriInvoke()!('settings_get', { section: 'sidex.indexing.autoIndex' }),
+			context: () => this._indexContext(),
+			watch: () => this._startFileWatcher(),
+			build: root => this._buildSearchIndex(root),
+			refresh: root => SidexChatService._getTauriInvoke()!('index_refresh', { root }),
 		}));
+		const updateRoot = () => {
+			if (this._pendingSend) { this._setStreaming(false); }
+			this._indexing.activate(LOCAL_TOOLS_SUPPORTED() ? this.workspacePath : null);
+		};
+		this._register(this.contextService.onDidChangeWorkspaceFolders(updateRoot));
+		updateRoot();
 	}
 
-	/** Kick off local workspace indexing. */
-	private _triggerWorkspaceIndexing(): void {
-		this._triggerContextIndex();
-		this._triggerAutoIndex();
+	refreshAutoIndex(): void {
+		this._indexing.activate(LOCAL_TOOLS_SUPPORTED() ? this.workspacePath : null, true);
 	}
 
 	setMode(mode: AgentMode): void {
@@ -573,36 +580,59 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	}
 
 	sendMessage(text: string): void {
+		if (this.isStreaming) { return; }
 		this._enqueueUserMessage(text);
-
-		if (!this._ws || this._connectionState !== 'connected') {
-			console.warn('[sidex-ws] Not connected, attempting reconnect...');
-			this.connect();
-			const disposable = this._onDidChangeConnectionState.event((state) => {
-				if (state === 'connected') {
-					disposable.dispose();
-					this.sendMessage(text);
-				}
+		const pending = this._beginSend();
+		const send = () => {
+			if (!this._isPending(pending)) { return; }
+			void this._sendWithContext(text).catch(() => {
+				if (!this._isPending(pending)) { return; }
+				console.warn('[SideX-AI] message send failed');
+				this._setStreaming(false);
+				this._onDidReceiveChunk.fire({ type: 'error', content: 'Unable to send your message to the AI server. Please reconnect and retry.' } as IStreamChunk);
 			});
-			setTimeout(() => {
-				disposable.dispose();
-				if (this._connectionState !== 'connected') {
-					this._setStreaming(false);
-					this._onDidReceiveChunk.fire({
-						type: 'error',
-						content: 'Unable to reach the server. Please check your connection and try again.',
-					} as IStreamChunk);
-				}
-			}, 5000);
+		};
+
+		if (this._ws && this._connectionState === 'connected') {
+			send();
 			return;
 		}
 
-		this._setStreaming(true);
-		void this._sendWithContext(text).catch(() => {
-			console.warn('[SideX-AI] message send failed');
-			this._setStreaming(false);
-			this._onDidReceiveChunk.fire({ type: 'error', content: 'Unable to send your message to the AI server. Please reconnect and retry.' } as IStreamChunk);
+		const disposable = this._onDidChangeConnectionState.event(state => {
+			if (state === 'connected') {
+				disposable.dispose();
+				clearTimeout(timer);
+				send();
+			}
 		});
+		const timer = setTimeout(() => {
+			disposable.dispose();
+			if (!this._isPending(pending)) { return; }
+			this._setStreaming(false);
+			this._onDidReceiveChunk.fire({
+				type: 'error',
+				content: 'Unable to reach the server. Please check your connection and try again.',
+			} as IStreamChunk);
+		}, 5000);
+		this.connect();
+	}
+
+	// Turn identity matters when a stopped request finishes preparing after
+	// another send has started in the same conversation and workspace.
+	private _beginSend(): PendingSend {
+		const pending = { session: this._sessionId, root: this.workspacePath };
+		this._pendingSend = pending;
+		this._setStreaming(true);
+		return pending;
+	}
+
+	private _isPending(pending: PendingSend | undefined): boolean {
+		if (!pending || this._pendingSend !== pending) { return false; }
+		if (pending.session !== this._sessionId || pending.root !== this.workspacePath) {
+			this._setStreaming(false);
+			return false;
+		}
+		return true;
 	}
 
 	/** Keep drafts in the composer until the socket accepts the entire turn.
@@ -614,11 +644,11 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			return false;
 		}
 		const sessionId = this._ensureSessionId();
-		this._setStreaming(true);
+		const pending = this._beginSend();
 		try {
 			return await this._sendWithContext(text, { sessionId, comments });
 		} catch {
-			if (this._sessionId === sessionId) { this._setStreaming(false); }
+			if (this._isPending(pending)) { this._setStreaming(false); }
 			return false;
 		}
 	}
@@ -711,11 +741,13 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	}
 
 	private async _sendWithContext(text: string, review?: { sessionId: string; comments: string }): Promise<boolean> {
+		const pending = this._pendingSend;
 		const originalSocket = this._ws;
 		if (!this._availableModels.some(m => m.id === this._serverModel)) {
 			await this._fetchServerInfo();
 			// A provider change may have superseded the request while it was in flight.
 			if (this._modelRefreshInFlight) { await this._modelRefreshInFlight; }
+			if (!this._isPending(pending)) { return false; }
 		}
 		if (!this._availableModels.some(m => m.id === this._serverModel)) {
 			console.warn('[SideX-AI] chat blocked: no available model');
@@ -725,7 +757,8 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		}
 		let contextPrefix = '';
 		const codebaseMatch = text.match(/@codebase\s*(.*)/);
-		if (LOCAL_TOOLS_SUPPORTED() && this._contextIndexed && ((!review && this._useDynamicContext) || codebaseMatch)) {
+		if (LOCAL_TOOLS_SUPPORTED() && ((!review && this._useDynamicContext) || codebaseMatch) && await this._indexing.ensureContext()) {
+			if (!this._isPending(pending)) { return false; }
 			const searchQuery = codebaseMatch ? codebaseMatch[1].trim() || text : text;
 			const searchLimit = codebaseMatch ? 15 : 10;
 			const searchBudget = codebaseMatch ? 6000 : 4000;
@@ -745,6 +778,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			}
 		}
 
+		if (!this._isPending(pending)) { return false; }
 		if (!this._ws || this._connectionState !== 'connected') {
 			throw new Error('AI connection lost before sending');
 		}
@@ -818,6 +852,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		}
 
 		this._ws.send(JSON.stringify(payload));
+		this._pendingSend = undefined;
 		if (review) { this._enqueueUserMessage(userText); }
 		console.info('[SideX-AI] message sent to local server');
 		return true;
@@ -873,6 +908,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	}
 
 	async loadSessionAsync(sessionId: string): Promise<void> {
+		if (this._pendingSend) { this._setStreaming(false); }
 		const invoke = SidexChatService._getTauriInvoke();
 		if (!invoke) { return; }
 		try {
@@ -1813,7 +1849,7 @@ ${prompt}`,
 				// (debounced; Merkle root-hash short-circuits no-op syncs).
 				if (this._indexDirty) {
 					this._indexDirty = false;
-					this._scheduleReindex();
+					this._indexing.scheduleRefresh();
 				}
 				break;
 
@@ -1913,6 +1949,7 @@ ${prompt}`,
 	}
 
 	private _setStreaming(streaming: boolean): void {
+		if (!streaming) { this._pendingSend = undefined; }
 		if (this._isStreaming !== streaming) {
 			this._isStreaming = streaming;
 			this._onDidChangeStreaming.fire(streaming);
@@ -1938,107 +1975,37 @@ ${prompt}`,
 
 	override dispose(): void {
 		this._modelRequestGeneration++;
-		this._indexRefresh.dispose();
-		if (this._reindexTimer) { clearTimeout(this._reindexTimer); }
-		if (this._reindexInterval) { clearInterval(this._reindexInterval); }
 		this.disconnect();
 		super.dispose();
 	}
 
-	private _triggerContextIndex(): void {
-		if (!LOCAL_TOOLS_SUPPORTED() || this._contextIndexed || this._contextIndexing) {
-			return;
-		}
-		// No folder open (welcome screen / fresh launch) — nothing to index.
-		// The constructor's workspace-folder listener retries when one opens.
-		const wsPath = this.workspacePath;
-		if (!wsPath || wsPath === '.' || wsPath === '/') {
-			return;
-		}
-		this._contextIndexing = true;
-
-		this._localExecutor.execute({
+	private async _indexContext(): Promise<void> {
+		const result = await this._localExecutor.execute({
 			type: 'tool_request',
 			tool_call_id: `ctx-index-${Date.now()}`,
 			name: 'context_index',
 			arguments: '{}',
-		}).then(result => {
-			if (!result.error) {
-				this._contextIndexed = true;
-				this._startFileWatcher();
-			} else {
-				// Background feature: log, don't alarm the user with a popup.
-				// context_search degrades gracefully to grep when unavailable.
-				console.warn('[sidex-index] local index unavailable:', result.error);
-			}
-		}).catch(err => {
-			console.warn('[sidex-index] local index unavailable:', err);
-		}).finally(() => {
-			this._contextIndexing = false;
 		});
+		if (result.error) { throw new Error(result.error); }
 	}
 
-	private _triggerAutoIndex(): void {
-		const invoke = SidexChatService._getTauriInvoke();
-		const wsPath = this.workspacePath;
-		if (!invoke || !wsPath || wsPath === '.') { return; }
-
-		// autoIndex defaults ON (like Cursor). The local BM25 index always
-		// builds — it powers the files count and local search; the CLOUD
-		// upload additionally requires sign-in and the setting not being off.
-		invoke('settings_get', { section: 'sidex.indexing.autoIndex' }).then(raw => {
-			const autoIndexOff = raw === false || raw === 'false';
-
-			window.dispatchEvent(new CustomEvent('sidex-indexing-status', {
-				detail: { status: 'indexing', path: wsPath }
-			}));
-
-			this._indexRefresh.activate(wsPath).then(() => {
-				if (!autoIndexOff) {
-					// Keep the index fresh: periodic incremental
-					// re-sync (Merkle diff makes unchanged syncs ~free).
-					this._startReindexInterval();
-				}
-			}).catch(err => {
-				console.error('[sidex-index] index build failed:', err);
+	private async _buildSearchIndex(root: string): Promise<void> {
+		window.dispatchEvent(new CustomEvent('sidex-indexing-status', {
+			detail: { status: 'indexing', path: root }
+		}));
+		try {
+			await SidexChatService._getTauriInvoke()!('index_build', { root });
+		} catch (error) {
+			if (!this._store.isDisposed && this.workspacePath === root) {
 				window.dispatchEvent(new CustomEvent('sidex-indexing-status', {
-					detail: { status: 'error', path: wsPath, error: err }
+					detail: { status: 'error', path: root, error }
 				}));
-			});
-		}).catch(() => {
-			// Setting store unavailable — still build the local index.
-			this._indexRefresh.activate(wsPath).catch(() => { /* logged in Rust */ });
-		});
-	}
-
-	/** Debounced incremental re-index (after agent edits). */
-	private _scheduleReindex(): void {
-		if (this._reindexTimer) { clearTimeout(this._reindexTimer); }
-		this._reindexTimer = setTimeout(() => {
-			this._reindexTimer = undefined;
-			this._runReindex();
-		}, 15_000);
-	}
-
-	/** Periodic catch-all re-index for edits made outside the agent. */
-	private _startReindexInterval(): void {
-		if (this._reindexInterval) { return; }
-		this._reindexInterval = setInterval(() => this._runReindex(), 5 * 60_000);
-	}
-
-	private _runReindex(): void {
-		const invoke = SidexChatService._getTauriInvoke();
-		const wsPath = this.workspacePath;
-		if (!invoke || !wsPath || wsPath === '.') { return; }
-		this._indexRefresh.activate(wsPath).then(() => this._indexRefresh.refresh()).catch(() => {
-			// Non-fatal: the next interval/edit will retry.
-		});
+			}
+			throw error;
+		}
 	}
 
 	private _startFileWatcher(): void {
-		if (!LOCAL_TOOLS_SUPPORTED() || !this._contextIndexed) {
-			return;
-		}
 		this._localExecutor.execute({
 			type: 'tool_request',
 			tool_call_id: `ctx-watch-${Date.now()}`,

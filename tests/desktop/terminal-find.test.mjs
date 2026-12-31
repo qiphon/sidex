@@ -25,6 +25,8 @@ async function withTerminal(run) {
   });
   try {
     const errors = [];
+    const engineRequests = [];
+    page.on('request', request => { if (new URL(request.url()).pathname.startsWith('/assets/xterm-')) engineRequests.push(request.url()); });
     page.on('pageerror', e => errors.push(e.message));
     await page.context().route('**/*', async route => {
       const url = new URL(route.request().url());
@@ -46,9 +48,11 @@ async function withTerminal(run) {
     });
     await page.goto(origin + '?folder=' + encodeURIComponent(URI.file(folder).toString()), { waitUntil: 'domcontentloaded' });
     await page.locator('.tabs-container .tab.active').filter({ hasText: 'example.ts' }).waitFor({ timeout: 15000 });
+    expect(engineRequests).toHaveLength(0);
     await page.evaluate(() => window.__sidex_commandService.executeCommand('workbench.action.terminal.new'));
     const terminal = page.locator('.terminal-wrapper.active');
     await terminal.locator('.xterm-helper-textarea').waitFor({ state: 'attached', timeout: 8000 });
+    expect(engineRequests).toHaveLength(1);
     await terminal.evaluate(el => new Promise(resolve => {
       el.xterm.write('one needle\r\ntwo NEEDLE\r\nthree needle\r\n', () => { el.xterm.focus(); resolve(); });
     }));

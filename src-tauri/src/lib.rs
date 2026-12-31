@@ -396,66 +396,6 @@ fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     Ok(menu)
 }
 
-/// macOS GUI apps inherit a minimal `PATH` (`/usr/bin:/bin`) from launchd,
-/// which breaks discovery of git/node/LSP binaries installed via Homebrew,
-/// nvm, etc. Query the user's login shell for its interactive `PATH` and
-/// adopt it if it is richer than the current one.
-///
-/// Vendored minimal equivalent of the `fix-path-env` crate
-/// (tauri-apps/fix-path-env-rs), which is not published on crates.io.
-#[cfg(target_os = "macos")]
-fn fix_macos_path() {
-    use std::process::{Command, Stdio};
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    let shell = std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/bin/zsh".to_string());
-
-    let child = Command::new(&shell)
-        .args(["-ilc", "echo -n \"$PATH\""])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-
-    let child = match child {
-        Ok(c) => c,
-        Err(e) => {
-            log::warn!("fix_macos_path: failed to spawn {shell}: {e}");
-            return;
-        }
-    };
-
-    let pid = child.id();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-
-    let output = match rx.recv_timeout(Duration::from_secs(3)) {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => {
-            log::warn!("fix_macos_path: shell failed: {e}");
-            return;
-        }
-        Err(_) => {
-            // Timed out: kill the orphaned shell and keep the default PATH.
-            let _ = Command::new("kill").arg(pid.to_string()).status();
-            log::warn!("fix_macos_path: timed out waiting for {shell}");
-            return;
-        }
-    };
-
-    let new_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let current_path = std::env::var("PATH").unwrap_or_default();
-    if !new_path.is_empty() && new_path.len() > current_path.len() {
-        std::env::set_var("PATH", &new_path);
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     run_with_startup_focus(false);
@@ -464,10 +404,6 @@ pub fn run() {
 #[allow(clippy::too_many_lines)]
 pub fn run_with_startup_focus(mut focus_on_startup: bool) {
     let application_startup = startup::StartupScope::start("desktop-app");
-    // Inherit the user's login-shell PATH before anything (terminals, git,
-    // LSP servers, extension hosts) is spawned.
-    #[cfg(target_os = "macos")]
-    fix_macos_path();
 
     // Load .env from project root (parent of src-tauri)
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -1047,6 +983,7 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             commands::watch_list,
             commands::watch_is_active,
             // Extensions
+            commands::read_language_pack,
             commands::install_extension,
             commands::install_extension_from_url,
             commands::uninstall_extension,

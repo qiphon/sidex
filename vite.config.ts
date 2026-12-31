@@ -28,6 +28,29 @@ function sidexBuildRevision() {
   };
 }
 
+// These dynamic entrypoints are always needed. Fetch them while the shared
+// runtime loads, but leave evaluation to main.ts after translations are ready.
+function preloadWorkbench(): import('vite').Plugin {
+  return {
+    name: 'sidex-preload-workbench',
+    apply: 'build',
+    transformIndexHtml(_html, { bundle }) {
+      if (!bundle) return;
+      const tags: import('vite').HtmlTagDescriptor[] = [];
+      for (const chunk of Object.values(bundle)) {
+        if (chunk.type === 'chunk' && chunk.isDynamicEntry &&
+            (chunk.name === 'workbench.common.main' || chunk.name === 'workbench.web.main')) {
+          tags.push({
+            tag: 'link', attrs: { rel: 'modulepreload', crossorigin: true, href: '/' + chunk.fileName },
+            injectTo: 'head',
+          });
+        }
+      }
+      return tags;
+    },
+  };
+}
+
 function quietMissingSourceMaps() {
   const skip = [/\/vscode-textmate\/.*\.js\.map$/];
   return {
@@ -273,7 +296,7 @@ export default defineConfig({
   },
   assetsInclude: ['**/*.wasm', '**/*.json', '**/*.tmLanguage.json'],
   publicDir: 'public',
-  plugins: [sidexBuildRevision(), nlsPlugin(), quietMissingSourceMaps(), galleryProxy()],
+  plugins: [sidexBuildRevision(), preloadWorkbench(), nlsPlugin(), quietMissingSourceMaps(), galleryProxy()],
   server: {
     port: 1420,
     strictPort: true,
@@ -365,7 +388,8 @@ export default defineConfig({
             id.includes('/vs/base/') ||
             id.endsWith('/vs/amdX.ts') || id.endsWith('/vs/amdX.js') ||
             id.endsWith('/vs/sidex-bridge.ts') || id.endsWith('/vs/sidex-bridge.js') ||
-            id.includes('xterm') || id.includes('/terminal/') ||
+            // Leave @xterm and its addons at their existing dynamic import boundaries.
+            id.includes('/terminal/') ||
             (id.includes('/vs/editor/') && !id.includes('/workbench/')) ||
             id.includes('/vs/platform/')
           ) {
@@ -382,10 +406,8 @@ export default defineConfig({
   worker: {
     format: 'es',
     plugins: () => [],
+    // Vite supplies worker inputs. Fixed desktop entries live in build.rollupOptions above.
     rollupOptions: {
-      input: {
-        outputLinkComputerMain: path.resolve(__dirname, 'src/vs/workbench/contrib/output/common/outputLinkComputerMain.ts'),
-      },
       output: {
         entryFileNames: 'assets/outputLinkComputerMain.js',
         chunkFileNames: 'workers/[name]-[hash].js',

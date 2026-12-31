@@ -4,6 +4,8 @@ pub(crate) mod focus;
 mod install;
 #[cfg(unix)]
 mod instance;
+#[cfg(target_os = "macos")]
+mod macos_path;
 
 use std::{
     collections::VecDeque,
@@ -73,7 +75,12 @@ pub struct InstanceGuard {
     _primary: Option<instance::Primary>,
 }
 
-pub fn start_or_forward(action: args::Action) -> Result<Option<InstanceGuard>, String> {
+pub fn start_or_forward(
+    action: args::Action,
+    desktop_child: bool,
+) -> Result<Option<InstanceGuard>, String> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = desktop_child;
     #[cfg(unix)]
     let new_window = action.opens_new_window();
     #[cfg(unix)]
@@ -85,6 +92,8 @@ pub fn start_or_forward(action: args::Action) -> Result<Option<InstanceGuard>, S
             if !enqueue(target.map(|target| launch(target, false)).transpose()?) {
                 return Err("CLI launch queue unavailable".into());
             }
+            #[cfg(target_os = "macos")]
+            macos_path::prepare(desktop_child);
             return Ok(Some(InstanceGuard {
                 #[cfg(unix)]
                 _primary: None,
@@ -105,25 +114,28 @@ pub fn start_or_forward(action: args::Action) -> Result<Option<InstanceGuard>, S
         if !enqueue(request) {
             return Err("CLI launch queue unavailable".into());
         }
+        let primary = if restarting {
+            instance::claim_after_update(&home)
+        } else if new_window {
+            // The first sidex PATH can receive --add, --goto and --reuse-window.
+            // Later paths launch locally even when another window owns the mailbox.
+            instance::try_claim(&home)
+        } else {
+            instance::claim_or_forward(&home, &bytes)
+        }
+        .map_err(|e| e.to_string())?;
+        if primary.is_none() && !new_window {
+            return Ok(None);
+        }
+
+        #[cfg(target_os = "macos")]
+        macos_path::prepare(desktop_child && !restarting);
         let receive = |bytes: Vec<u8>| match serde_json::from_slice::<Option<Launch>>(&bytes) {
             Ok(request) => enqueue(request),
             Err(_) => false,
         };
-        if new_window {
-            // The first `sidex PATH` can receive --add, --goto and --reuse-window.
-            // Later paths launch locally even when another window owns the mailbox.
-            let primary = if restarting {
-                instance::start_after_update(&home, receive)
-            } else {
-                instance::try_start(&home, receive)
-            }
-            .map_err(|e| e.to_string())?;
-            return Ok(Some(InstanceGuard { _primary: primary }));
-        }
-        let primary =
-            instance::start_or_forward(&home, &bytes, receive).map_err(|e| e.to_string())?;
-        Ok(primary.map(|_primary| InstanceGuard {
-            _primary: Some(_primary),
+        Ok(Some(InstanceGuard {
+            _primary: primary.map(|owner| owner.listen(receive)),
         }))
     }
     #[cfg(not(unix))]

@@ -49,6 +49,7 @@ before(async () => {
   bridge = await loadProduction('bridge', `${extDir}/extensionPlatformClient.ts`);
   filesystem = await loadProduction('filesystem', `${fsDir}/tauriFileSystemProvider.ts`,
     `export { URI } from ${JSON.stringify(resolve(root, 'src/vs/base/common/uri.ts'))};\n`
+    + `export { FileType } from ${JSON.stringify(resolve(root, fsDir, '../common/files.ts'))};\n`
     + `export { CancellationToken } from ${JSON.stringify(resolve(root, 'src/vs/base/common/cancellation.ts'))};`);
 });
 
@@ -145,6 +146,25 @@ function provider() {
   const instance = new filesystem.TauriFileSystemProvider();
   return { instance, resource: filesystem.URI.file('/p0/workspace/binary.dat') };
 }
+
+test('P0.4 tree listing requests only names and types in one IPC call', async () => {
+  const { instance } = provider();
+  const folder = filesystem.URI.file('/p0/workspace');
+  const calls = [];
+  transport = async (command, args) => {
+    calls.push([command, args]);
+    return [
+      { name: 'src', is_dir: true, is_symlink: false },
+      { name: 'link', is_dir: false, is_symlink: true },
+      { name: '文档.kt', is_dir: false, is_symlink: false }
+    ];
+  };
+  try {
+    const { Directory, SymbolicLink, File } = filesystem.FileType;
+    assert.deepEqual(await instance.readdir(folder), [['src', Directory], ['link', SymbolicLink], ['文档.kt', File]]);
+    assert.deepEqual(calls, [['read_dir', { path: folder.fsPath, lightweight: true }]]);
+  } finally { instance.dispose(); }
+});
 
 test('P0.4 accepts binary response, including byte values 0 and 255', async () => {
   const { instance, resource } = provider();

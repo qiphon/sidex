@@ -75,6 +75,26 @@ pub fn user_extensions_dir() -> PathBuf {
     dir
 }
 
+/// Read just the requested translation data without scanning or activating extensions.
+pub fn read_language_pack(roots: &[PathBuf], id: &str) -> Option<String> {
+    if !id.contains('.') || id.starts_with('.') {
+        return None;
+    }
+    if crate::manifest::sanitize_ext_id(id).ok()? != id {
+        return None;
+    }
+    let lower = id.to_ascii_lowercase();
+    for root in roots {
+        for name in std::iter::once(id).chain((lower != id).then_some(lower.as_str())) {
+            let path = root.join(name).join("translations/main.i18n.json");
+            if let Ok(bundle) = std::fs::read_to_string(path) {
+                return Some(bundle);
+            }
+        }
+    }
+    None
+}
+
 /// Global extension storage directory.
 pub fn global_storage_dir() -> PathBuf {
     let dir = sidex_config_dir()

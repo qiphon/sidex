@@ -4,9 +4,9 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { resolveDesktopSession, type CliLaunch, type StartupRequest } from './desktop-session.js';
-import { loadNlsMessages } from './nls-loader.js';
+import { loadNlsMessages, type NlsEntry } from './nls-loader.js';
 import { installErrorListeners, runtimeErrors } from './runtime-errors.js';
-import { startupSpan } from './startup-log.js';
+import { startupEvent, startupSpan } from './startup-log.js';
 import { URI, UriComponents } from './vs/base/common/uri.js';
 import { Event, Emitter } from './vs/base/common/event.js';
 import type { IURLCallbackProvider } from './vs/workbench/services/url/browser/urlService.js';
@@ -74,12 +74,30 @@ function navigateToWorkspace(workspaceUri: string) {
 	window.location.href = url.toString();
 }
 
+async function startDesktopSession(urlParams: URLSearchParams) {
+	let request: StartupRequest = null;
+	let desktopInvoke: typeof import('@tauri-apps/api/core').invoke | undefined;
+	if ((globalThis as any).__TAURI_INTERNALS__) {
+		try {
+			({ invoke: desktopInvoke } = await import('@tauri-apps/api/core'));
+			request = await desktopInvoke<StartupRequest>('take_cli_launch');
+		} catch (error) {
+			console.warn('[SideX-CLI] Could not obtain launch request', error);
+		}
+	}
+	return resolveDesktopSession(urlParams, request, desktopInvoke);
+}
+
 async function boot() {
+	startupEvent('frontend-entry', 'ready', performance.now());
 	const bootTrace = startupSpan('frontend-boot');
 	try {
-	// Load locale translations before any VS Code module imports
+	// Resolve the CLI request once, in parallel with the independent workbench imports.
+	const urlParams = new URLSearchParams(window.location.search);
+	const sessionPromise = startDesktopSession(urlParams);
+
 	const nlsTrace = startupSpan('nls');
-	await loadNlsMessages().then(() => nlsTrace.ready(), error => { nlsTrace.failed(); throw error; });
+	const menuEntries = await loadNlsMessages().then(entries => { nlsTrace.ready(); return entries; }, error => { nlsTrace.failed(); throw error; });
 
 	const modulesTrace = startupSpan('workbench-modules');
 	await Promise.all([
@@ -143,18 +161,7 @@ async function boot() {
 		await new Promise<void>(r => window.addEventListener('DOMContentLoaded', () => r()));
 	}
 
-	const urlParams = new URLSearchParams(window.location.search);
-	let request: StartupRequest = null;
-	let desktopInvoke: typeof import('@tauri-apps/api/core').invoke | undefined;
-	if ((globalThis as any).__TAURI_INTERNALS__) {
-		try {
-			({ invoke: desktopInvoke } = await import('@tauri-apps/api/core'));
-			request = await desktopInvoke<StartupRequest>('take_cli_launch');
-		} catch (error) {
-			console.warn('[SideX-CLI] Could not obtain launch request', error);
-		}
-	}
-	const session = await resolveDesktopSession(urlParams, request, desktopInvoke);
+	const session = await sessionPromise;
 	let cliLaunch = session.pending;
 	const folderParam = session.target?.kind === 'folder' ? session.target.uri : null;
 	const workspaceParam = session.target?.kind === 'workspace' ? session.target.uri : null;
@@ -367,7 +374,7 @@ async function boot() {
 	setupWindowStateSave();
 	setupNativeWindowDragging();
 	setupTauriFolderDrop();
-	updateNativeMenuLabels();
+	if (menuEntries) { void updateNativeMenuLabels(menuEntries); }
 
 	console.log(
 		'[SideX] Workbench created' + (folderParam ? ` (folder: ${folderParam})` : ' (no folder)'),
@@ -671,7 +678,7 @@ function setupMenuActions(executeCommand: (commandId: string) => Promise<unknown
  * After NLS translations are loaded into `_VSCODE_NLS_MESSAGES`, send
  * translated labels to the Rust side so the native macOS menu bar updates.
  */
-async function updateNativeMenuLabels() {
+async function updateNativeMenuLabels(nlsEntries: NlsEntry[]) {
 	if (!navigator.userAgent.includes('Mac')) {
 		return;
 	}
@@ -741,12 +748,6 @@ async function updateNativeMenuLabels() {
 	};
 
 	try {
-		const indexRes = await fetch('/nls.messages.json');
-		if (!indexRes.ok) {
-			return;
-		}
-		const nlsEntries: Array<{ key: string; msg: string }> = await indexRes.json();
-
 		const labels: Record<string, string> = {};
 
 		for (let i = 0; i < nlsEntries.length; i++) {

@@ -20,6 +20,14 @@ pub struct DirEntry {
     pub modified: u64,
 }
 
+/// Only the fields consumed by the workbench's file tree.
+#[derive(Debug, Serialize)]
+pub struct DirEntryType {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+}
+
 /// Metadata about a file or directory.
 #[derive(Debug, Clone, Serialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -176,6 +184,30 @@ pub fn copy_file(from: &Path, to: &Path) -> WorkspaceResult<()> {
 /// Check whether a path exists.
 pub fn exists(path: &Path) -> bool {
     path.exists()
+}
+
+/// List names and types in the same order as [`read_dir`]. On common filesystems
+/// the directory entry already contains its type, avoiding a stat per child.
+pub fn read_dir_types(path: &Path) -> WorkspaceResult<Vec<DirEntryType>> {
+    let directory_error = |source| WorkspaceError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(path).map_err(directory_error)? {
+        let entry = entry.map_err(directory_error)?;
+        let kind = entry.file_type().map_err(|source| WorkspaceError::Io {
+            path: entry.path(),
+            source,
+        })?;
+        entries.push(DirEntryType {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            is_dir: kind.is_dir(),
+            is_symlink: kind.is_symlink(),
+        });
+    }
+    entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_ascii_lowercase()));
+    Ok(entries)
 }
 
 /// List directory contents, sorted with directories first, then case-insensitive by name.

@@ -62,63 +62,100 @@ const sidexTranslations: Record<string, Translations> = {
 	}
 };
 
-export async function loadNlsMessages(): Promise<void> {
-	const locale = localStorage.getItem('vscode.nls.locale');
-	console.log('[SideX NLS] locale from localStorage:', locale);
+export type NlsEntry = { key: string; msg: string };
 
+const cacheKey = 'sidex.nls.cachedPack';
+type Pack = { locale: string; extensionId: string };
+let pendingRefresh: Pack | undefined;
+
+function packKey({ locale, extensionId }: Pack): string {
+	return JSON.stringify([(globalThis as any)._VSCODE_PRODUCT_JSON?.commit, locale, extensionId]);
+}
+
+function cachedPack(pack: Pack): Translations | undefined {
+	try {
+		const cached = JSON.parse(localStorage.getItem(cacheKey) || 'null');
+		if (cached?.key === packKey(pack) && cached.translations && typeof cached.translations === 'object') {
+			if (Date.now() - cached.savedAt > 86400000) {
+				pendingRefresh = pack;
+			}
+			return cached.translations;
+		}
+	} catch { /* A corrupt or inaccessible cache is a miss. */ }
+	return undefined;
+}
+
+// Never replace the live translation table after modules have evaluated localize().
+async function cacheGalleryPack(pack: Pack): Promise<void> {
+	const translations = await loadFromGallery(pack.extensionId);
+	if (!translations || localStorage.getItem('vscode.nls.locale') !== pack.locale ||
+		localStorage.getItem('vscode.nls.languagePackExtensionId') !== pack.extensionId) {
+		return;
+	}
+	try {
+		localStorage.setItem(cacheKey, JSON.stringify({ key: packKey(pack), savedAt: Date.now(), translations }));
+	} catch { /* Storage may be full. Keep the old entry. */ }
+}
+
+// The user explicitly chose a display language. Prime the cache before reloading.
+export async function prepareLanguagePack(locale: string, extensionId: string): Promise<void> {
+	const pack = { locale, extensionId };
+	if (!locale.toLowerCase().startsWith('en') && !cachedPack(pack) && !await loadFromDisk(extensionId)) {
+		await cacheGalleryPack(pack);
+	}
+}
+
+export async function refreshLanguagePack(): Promise<void> {
+	const pack = pendingRefresh;
+	pendingRefresh = undefined;
+	if (pack) {
+		await cacheGalleryPack(pack);
+	}
+}
+
+export async function loadNlsMessages(): Promise<NlsEntry[] | undefined> {
+	pendingRefresh = undefined;
+	const locale = localStorage.getItem('vscode.nls.locale');
 	if (!locale || locale.toLowerCase().startsWith('en')) {
 		return;
 	}
 
-	let extensionId = localStorage.getItem('vscode.nls.languagePackExtensionId');
-	console.log('[SideX NLS] extensionId from localStorage:', extensionId);
-
+	const configured = localStorage.getItem('vscode.nls.languagePackExtensionId');
+	const extensionId = configured || localeToPackName[locale.toLowerCase()];
 	if (!extensionId) {
-		extensionId = await detectInstalledLanguagePack(locale);
-		if (extensionId) {
-			localStorage.setItem('vscode.nls.languagePackExtensionId', extensionId);
-			console.log('[SideX NLS] auto-detected language pack:', extensionId);
-		} else {
-			console.warn('[SideX NLS] No language pack found for locale:', locale);
-			return;
-		}
+		return;
 	}
 
 	try {
-		const translations = (await loadFromDisk(extensionId)) ?? (await loadFromGallery(extensionId));
-
+		const pack = { locale, extensionId };
+		const local = await loadFromDisk(extensionId);
+		if (!configured && local) {
+			localStorage.setItem('vscode.nls.languagePackExtensionId', extensionId);
+		}
+		const translations = local ?? (configured ? cachedPack(pack) : undefined);
 		if (!translations) {
-			console.warn('[SideX NLS] No translations found for', extensionId);
+			if (configured) {
+				pendingRefresh = pack;
+			}
 			return;
 		}
 
-		// Merge SideX-specific translations for strings not in the VS Code language pack
-		const sidexExtra = sidexTranslations[locale.toLowerCase()];
-		if (sidexExtra) {
-			for (const [key, val] of Object.entries(sidexExtra)) {
-				if (!(key in translations)) {
-					translations[key] = val;
-				}
-			}
+		const extra = sidexTranslations[locale.toLowerCase()];
+		for (const [key, value] of Object.entries(extra ?? {})) {
+			translations[key] ??= value;
 		}
 
 		const indexRes = await fetch('/nls.messages.json');
-		if (indexRes.ok) {
-			const contentType = indexRes.headers.get('content-type') ?? '';
-			if (contentType.includes('json')) {
-				const nlsEntries: Array<{ key: string; msg: string }> = await indexRes.json();
-				if (nlsEntries.length > 0) {
-					(globalThis as any)._VSCODE_NLS_MESSAGES = nlsEntries.map(({ key, msg }) => translations[key] ?? msg);
-					(globalThis as any)._VSCODE_NLS_LANGUAGE = locale;
-					console.log(`[SideX NLS] Loaded ${nlsEntries.length} translations for ${locale} (indexed mode)`);
-					return;
-				}
+		if (indexRes.ok && indexRes.headers.get('content-type')?.includes('json')) {
+			const entries: NlsEntry[] = await indexRes.json();
+			if (entries.length > 0) {
+				(globalThis as any)._VSCODE_NLS_MESSAGES = entries.map(({ key, msg }) => translations[key] ?? msg);
+				(globalThis as any)._VSCODE_NLS_LANGUAGE = locale;
+				return entries;
 			}
 		}
-
 		(globalThis as any)._VSCODE_NLS_TRANSLATIONS = translations;
 		(globalThis as any)._VSCODE_NLS_LANGUAGE = locale;
-		console.log(`[SideX NLS] Loaded ${Object.keys(translations).length} translations for ${locale} (key mode)`);
 	} catch (e) {
 		console.warn('[SideX NLS] Failed to load translations:', e);
 	}
@@ -127,72 +164,40 @@ export async function loadNlsMessages(): Promise<void> {
 async function loadFromDisk(extensionId: string): Promise<Translations | null> {
 	try {
 		const { invoke } = await import('@tauri-apps/api/core');
-
-		const homedir: string | null =
-			(await invoke<string>('get_env', { key: 'HOME' }).catch(() => null)) ??
-			(await invoke<string>('get_env', { key: 'USERPROFILE' }).catch(() => null));
-
-		if (!homedir) {
-			return null;
-		}
-
-		const path = `${homedir}/.sidex/extensions/${extensionId}/translations/main.i18n.json`;
-		const raw = await invoke<string>('read_file', { path });
-		const result = parseBundle(raw);
-		if (result) {
-			console.log(`[SideX NLS] Loaded translations from disk: ${path}`);
-		}
-		return result;
+		const raw = await invoke<string | null>('read_language_pack', { extensionId });
+		return raw ? parseBundle(raw) : null;
 	} catch {
 		return null;
 	}
 }
 
 async function loadFromGallery(extensionId: string): Promise<Translations | null> {
-	const [publisher, name] = extensionId.split('.');
-	if (!publisher || !name) {
+	if (!/^[\w-]+\.[\w-]+$/.test(extensionId)) {
 		return null;
 	}
-
-	// Try primary marketplace first
-	const primaryMetaUrl = `https://marketplace.siden.ai/api/gallery/publishers/${publisher}/vsextensions/${name}/latest/vspackage`;
-	try {
-		const meta = await fetch(primaryMetaUrl).then(r => (r.ok ? r.json() : null));
-		if (meta?.version) {
-			// Try to load translations from the same marketplace
-			const translationUrl = `https://marketplace.siden.ai/api/gallery/publishers/${publisher}/vsextensions/${name}/${meta.version}/vspackage/extension/translations/main.i18n.json`;
-			const res = await fetch(translationUrl);
-			if (res.ok) {
-				const result = parseBundle(await res.text());
-				if (result) {
-					console.log(`[SideX NLS] Loaded translations from gallery`);
-					return result;
-				}
+	const [publisher, name] = extensionId.split('.');
+	const primary = `https://marketplace.siden.ai/api/gallery/publishers/${publisher}/vsextensions/${name}`;
+	const fallback = `https://open-vsx.org/api/${publisher}/${name}`;
+	for (const base of [primary, fallback]) {
+		const controller = new AbortController();
+		const timeout = setTimeout(() => controller.abort(), 4000);
+		try {
+			const { signal } = controller;
+			const meta = await fetch(base === primary ? base + '/latest/vspackage' : base + '/latest', { signal });
+			if (!meta.ok) { continue; }
+			const version = (await meta.json())?.version;
+			if (!version) { continue; }
+			const root = base === primary
+				? `${primary}/${version}/vspackage`
+				: `https://open-vsx.org/vscode/unpkg/${publisher}/${name}/${version}`;
+			const response = await fetch(root + '/extension/translations/main.i18n.json', { signal });
+			if (response.ok) {
+				const translations = parseBundle(await response.text());
+				if (translations) { return translations; }
 			}
-		}
-	} catch {
-		// Continue to fallback
+		} catch { /* Try the next gallery on network errors and timeouts. */ }
+		finally { clearTimeout(timeout); }
 	}
-
-	// Fallback to OpenVSX (only for extensions that exist on OpenVSX)
-	const fallbackMetaUrl = `https://open-vsx.org/api/${publisher}/${name}/latest`;
-	try {
-		const meta = await fetch(fallbackMetaUrl).then(r => (r.ok ? r.json() : null));
-		if (meta?.version) {
-			const translationUrl = `https://open-vsx.org/vscode/unpkg/${publisher}/${name}/${meta.version}/extension/translations/main.i18n.json`;
-			const res = await fetch(translationUrl);
-			if (res.ok) {
-				const result = parseBundle(await res.text());
-				if (result) {
-					console.log(`[SideX NLS] Loaded translations from OpenVSX`);
-					return result;
-				}
-			}
-		}
-	} catch {
-		// No fallback available
-	}
-
 	return null;
 }
 
@@ -228,24 +233,3 @@ const localeToPackName: Record<string, string> = {
 	cs: 'MS-CEINTL.vscode-language-pack-cs',
 	hu: 'MS-CEINTL.vscode-language-pack-hu'
 };
-
-async function detectInstalledLanguagePack(locale: string): Promise<string | null> {
-	const knownId = localeToPackName[locale.toLowerCase()];
-	if (!knownId) {
-		return null;
-	}
-	try {
-		const { invoke } = await import('@tauri-apps/api/core');
-		const homedir: string | null =
-			(await invoke<string>('get_env', { key: 'HOME' }).catch(() => null)) ??
-			(await invoke<string>('get_env', { key: 'USERPROFILE' }).catch(() => null));
-		if (!homedir) {
-			return null;
-		}
-		const path = `${homedir}/.sidex/extensions/${knownId}/translations/main.i18n.json`;
-		await invoke<string>('read_file', { path });
-		return knownId;
-	} catch {
-		return null;
-	}
-}

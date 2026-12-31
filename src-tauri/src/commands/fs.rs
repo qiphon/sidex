@@ -6,14 +6,10 @@ use sidex_workspace::file_ops as ws;
 use super::validation::validate_path;
 
 #[derive(Debug, Serialize)]
-pub struct DirEntry {
-    pub name: String,
-    pub path: String,
-    pub is_dir: bool,
-    pub is_file: bool,
-    pub is_symlink: bool,
-    pub size: u64,
-    pub modified: u64,
+#[serde(untagged)]
+pub enum DirectoryListing {
+    Full(Vec<ws::DirEntry>),
+    Types(Vec<ws::DirEntryType>),
 }
 
 #[derive(Debug, Serialize)]
@@ -96,29 +92,18 @@ pub fn write_file_bytes(path: String, content: Vec<u8>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn read_dir(path: String) -> Result<Vec<DirEntry>, String> {
+pub async fn read_dir(path: String, lightweight: Option<bool>) -> Result<DirectoryListing, String> {
     validate_path(&path)?;
-    // Listing a large folder also reads metadata for each child.
-    tokio::task::spawn_blocking(move || list_directory(&path))
-        .await
-        .map_err(|err| format!("Directory worker failed: {err}"))?
-}
-
-fn list_directory(path: &str) -> Result<Vec<DirEntry>, String> {
-    let entries = ws::read_dir(Path::new(path)).map_err(|e| io_err(path, &e))?;
-
-    Ok(entries
-        .into_iter()
-        .map(|e| DirEntry {
-            name: e.name,
-            path: e.path,
-            is_dir: e.is_dir,
-            is_file: e.is_file,
-            is_symlink: e.is_symlink,
-            size: e.size,
-            modified: e.modified,
-        })
-        .collect())
+    tokio::task::spawn_blocking(move || {
+        if lightweight == Some(true) {
+            ws::read_dir_types(Path::new(&path)).map(DirectoryListing::Types)
+        } else {
+            ws::read_dir(Path::new(&path)).map(DirectoryListing::Full)
+        }
+        .map_err(|e| io_err(&path, &e))
+    })
+    .await
+    .map_err(|err| format!("Directory worker failed: {err}"))?
 }
 
 #[allow(clippy::needless_pass_by_value)]

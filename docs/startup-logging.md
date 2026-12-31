@@ -17,6 +17,20 @@ The application records native state stores, database initialization, shell inte
 
 Early native events are retained in a bounded buffer until persistent logging is installed. Frontend and child-process records are forwarded as allowlisted lifecycle metadata only; credentials, URLs, document content, environment variables and arbitrary error payloads are not part of this schema. In a browser-only session, frontend events remain in the console.
 
+## Window startup and editor availability
+
+On macOS, `macos-shell-path` measures login shell resolution before desktop setup. CLI launches with an inherited toolchain PATH skip this step. Check this span separately from `desktop-app`.
+
+Three frontend milestones use elapsed milliseconds since the current WebView navigation. Compare their timestamps directly. Do not add them to the durations of overlapping spans.
+
+| Milestone | What it records |
+| --- | --- |
+| `frontend-entry` | The entry module reached boot after loading its static dependencies. |
+| `workbench-restored` | The workbench's layout and editor restoration promise completed, including windows with no open text files. |
+| `first-text-editor` | The first animation frame requested after detecting an active editor with a text model. This can occur later if the window starts on the welcome page. |
+
+The workbench can report `workbench` ready before layout restoration completes. The first text editor milestone observes no keystrokes. For an end-to-end typing check, run `bun test tests/desktop/startup.test.mjs` against a built frontend with Chromium. This test uses a simulated filesystem and a stalled language gallery. It waits for a typed character in the rendered editor.
+
 ## First-open syntax highlighting
 
 Search for `service=highlight-` to follow the initial theme and syntax pipeline: `highlight-theme-restore`, `highlight-theme-load`, `highlight-grammar-registration`, `highlight-oniguruma`, `highlight-grammar`, `highlight-palette`, `highlight-first-tokens`, and `highlight-model-tokens`. If asynchronous tokenization is enabled, `highlight-worker` and `highlight-worker-theme` report worker initialization and theme acknowledgment. A model may be initialized again when the final theme is published; this is expected. Workbench logs also include grammar counts, palette size and the first encoded token/foreground counts, without logging source text. A canceled model initialization may report `failed` when superseded by the final theme.

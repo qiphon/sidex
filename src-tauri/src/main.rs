@@ -132,7 +132,7 @@ Use --reuse-window to open a path in the running editor on macOS or Linux.");
             }
             return;
         }
-        Ok(action) => match cli::start_or_forward(action) {
+        Ok(action) => match cli::start_or_forward(action, desktop_child) {
             Ok(Some(instance)) => instance,
             Ok(None) => {
                 println!("[SideX-CLI] Request forwarded to running SideX");

@@ -9,7 +9,7 @@ fn child_opens_own_window() {
     let Some(home) = std::env::var_os("SIDEX_TEST_CLI_HOME") else {
         return;
     };
-    assert!(instance::try_start(&PathBuf::from(home), |_| false)
+    assert!(instance::try_claim(&PathBuf::from(home))
         .unwrap()
         .is_none());
 }
@@ -19,9 +19,10 @@ fn opening_another_window_leaves_the_first_window_available_for_handoff() {
     let home = std::env::temp_dir().join(format!("sidex-cli-windows-{}", std::process::id()));
     std::fs::create_dir(&home).unwrap();
     let (tx, rx) = mpsc::channel();
-    let guard = instance::try_start(&home, move |bytes| tx.send(bytes).is_ok())
+    let guard = instance::try_claim(&home)
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .listen(move |bytes| tx.send(bytes).is_ok());
     for case in ["child_opens_own_window", "child_forwards"] {
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", case])
@@ -42,7 +43,7 @@ fn opening_another_window_leaves_the_first_window_available_for_handoff() {
 #[test]
 fn child_forwards() {
     let Some(home) = std::env::var_os("SIDEX_TEST_CLI_HOME") else { return; };
-    assert!(instance::start_or_forward(&PathBuf::from(home), b"add project with spaces", |_| false).unwrap().is_none());
+    assert!(instance::claim_or_forward(&PathBuf::from(home), b"add project with spaces").unwrap().is_none());
 }
 
 #[test]
@@ -50,7 +51,7 @@ fn cli_handoff_works_between_distinct_processes() {
     let home = std::env::temp_dir().join(format!("sidex-cli-process-{}", std::process::id()));
     std::fs::create_dir(&home).unwrap();
     let (tx, rx) = mpsc::channel();
-    let guard = instance::start_or_forward(&home, b"first", move |bytes| tx.send(bytes).is_ok()).unwrap().unwrap();
+    let guard = instance::claim_or_forward(&home, b"first").unwrap().unwrap().listen(move |bytes| tx.send(bytes).is_ok());
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_forwards"])
         .env("SIDEX_TEST_CLI_HOME", &home)

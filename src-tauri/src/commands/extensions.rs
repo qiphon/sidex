@@ -65,6 +65,19 @@ fn to_installed(
 }
 
 #[tauri::command]
+pub async fn read_language_pack(extension_id: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut roots = vec![user_extensions_dir()];
+        if let Some(home) = dirs::home_dir() {
+            roots.push(home.join(".sidex/extensions"));
+        }
+        sidex_extensions::paths::read_language_pack(&roots, &extension_id)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn install_extension(vsix_path: String) -> Result<InstalledExtension, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let started = std::time::Instant::now();
