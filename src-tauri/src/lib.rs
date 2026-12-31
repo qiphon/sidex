@@ -786,6 +786,7 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             commands::self_check_startup_status,
             commands::providers_status,
             commands::providers_unlock,
+            commands::providers_retry_locked,
             commands::providers_save,
             commands::providers_delete,
             commands::providers_set_cli_auth,

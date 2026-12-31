@@ -615,6 +615,24 @@ pub fn providers_status(store: State<'_, Arc<SecretsStore>>) -> Vec<ProviderStat
         .collect()
 }
 
+/// Retry startup locks after the login keychain becomes available. Keep
+/// secrets native and batch all recoveries into one server restart.
+#[tauri::command]
+pub async fn providers_retry_locked(store: State<'_, Arc<SecretsStore>>) -> Result<bool, String> {
+    let store = Arc::clone(store.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut recovered = false;
+        for info in PROVIDERS {
+            if !provider_disabled(&store, info.id) {
+                recovered |= store.inner.retry_locked_silent(&api_key_slot(info.id));
+            }
+        }
+        recovered
+    })
+    .await
+    .map_err(|_| "钥匙串不可用。".to_string())
+}
+
 /// Only an explicit click on a locked, enabled provider may open the system
 /// authorization dialog. Never send its credential to the webview.
 #[tauri::command]

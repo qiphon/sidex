@@ -157,6 +157,14 @@ export async function restartServer(): Promise<IServerEndpoint> {
 	try {
 		applyEndpoint(await invoke('server_restart'));
 		restarted = true;
+		// The supervisor reserves a port before spawning the process. Give
+		// it a bounded head start so the first catalog fetch and socket do
+		// not hit a closed port. Normal reconnect handles slower launches.
+		for (const delay of [100, 200, 400, 800, 1000]) {
+			if (cached.running || cached.error || cached.port <= 0) { break; }
+			await new Promise(resolve => setTimeout(resolve, delay));
+			await resolveServerEndpoint();
+		}
 	} catch {
 		// The IPC call itself failed, so unlike a `running: false` reply we
 		// have no idea what state the server is in — it may not have been

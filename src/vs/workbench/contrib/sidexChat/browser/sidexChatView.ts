@@ -3,6 +3,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import './media/sidexChatView.css';
+import { restartServer } from './localServer.js';
 import { dismissModelUpdates, observeModelUpdates } from './modelUpdates.js';
 import { ViewPane, IViewPaneOptions } from '../../../browser/parts/views/viewPane.js';
 import * as DOM from '../../../../base/browser/dom.js';
@@ -127,6 +128,7 @@ export class SidexChatViewPane extends ViewPane {
 
 		this._welcomeEl.innerHTML = logoSvg;
 
+		const tInvoke = (globalThis as any).__TAURI_INTERNALS__?.invoke;
 		const notice = DOM.append(parent, $('div.sc-model-updates'));
 		notice.setAttribute('role', 'status');
 		this._viewDisposables.add(observeModelUpdates((updates, locked) => {
@@ -134,7 +136,24 @@ export class SidexChatViewPane extends ViewPane {
 			if (locked.length) {
 				notice.hidden = false;
 				const info = DOM.append(notice, $('div.sc-model-updates-info'));
-				info.textContent = `${locked.join('、')} 需要解锁已保存的 API 密钥。`;
+				info.textContent = `${locked.map(p => p.label).join('、')} 需要解锁已保存的 API 密钥。`;
+				for (const { provider, label } of locked) {
+					const unlock = DOM.append(notice, $<HTMLButtonElement>('button'));
+					unlock.textContent = locked.length === 1 ? '立即解锁' : `解锁 ${label}`;
+					unlock.onclick = async () => {
+						if (unlock.disabled || !tInvoke) { return; }
+						unlock.disabled = true;
+						info.textContent = `正在解锁 ${label}…`;
+						try {
+							await tInvoke('providers_unlock', { provider });
+							await restartServer();
+							window.dispatchEvent(new CustomEvent('sidex-providers-changed'));
+						} catch {
+							info.textContent = `未能解锁 ${label}，请重试。`;
+							unlock.disabled = false;
+						}
+					};
+				}
 				const manage = DOM.append(notice, $('button'));
 				manage.textContent = '管理钥匙串授权';
 				manage.onclick = async () => {
@@ -176,7 +195,6 @@ export class SidexChatViewPane extends ViewPane {
 		this.chatService.connect();
 
 		// Fetch autoScroll setting from settings
-		const tInvoke = (globalThis as any).__TAURI_INTERNALS__?.invoke;
 		if (tInvoke) {
 			tInvoke('settings_get', { section: 'sidex.general' }).then(raw => {
 				let data: any = raw;

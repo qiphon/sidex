@@ -149,6 +149,61 @@ impl SecretStorage {
             .is_some_and(|a| a.value.is_none())
     }
 
+    /// Recheck an earlier denial without showing UI. Only the caller that
+    /// actually recovered a key needs to reload the local model server.
+    pub fn retry_locked_silent(&self, key: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.retry_locked_with(key, |allow| {
+            with_keyring(|| read_keychain(&keyring_entry(key)?, allow))
+        });
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = key;
+            false
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn retry_locked_with(
+        &self,
+        key: &str,
+        load: impl FnOnce(bool) -> Result<String, StorageError>,
+    ) -> bool {
+        let mut access = self.access.lock();
+        let Some(entry) = access.get_mut(key).filter(|entry| entry.value.is_none()) else {
+            return false;
+        };
+        // Another window may have replaced or removed the indexed item.
+        let current = self
+            .db
+            .lock()
+            .query_row(
+                "SELECT updated_at FROM secret_index WHERE key = ?1 AND fallback IS NULL",
+                [key],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional();
+        match current {
+            Ok(Some(revision)) if revision == entry.revision => {}
+            Ok(_) => {
+                access.remove(key);
+                return false;
+            }
+            Err(_) => return false,
+        }
+        // Keep the lock marker on every failure, including transient errors.
+        // Otherwise credential resolution could fall through to a CLI account.
+        let Ok(value) = load(false) else {
+            return false;
+        };
+        if value.trim().is_empty() {
+            return false;
+        }
+        entry.value = Some(Zeroizing::new(value));
+        true
+    }
+
     fn read(&self, key: &str, interactive: bool) -> Result<Option<String>, StorageError> {
         if !self.use_keyring {
             return self.get_plain(key);
@@ -471,6 +526,57 @@ mod access_tests {
                 .as_deref(),
             Some("updated")
         );
+        assert!(!store.needs_unlock(API));
+    }
+
+    #[test]
+    fn retry_recovers_a_startup_lock_once_without_prompting() {
+        let (_dir, store) = indexed();
+        assert!(!store.retry_locked_with(API, |_| panic!("not locked")));
+        assert!(matches!(
+            store.read_with(API, false, |_| Err(StorageError::Locked)),
+            Err(StorageError::Locked)
+        ));
+        assert!(!store.retry_locked_with(API, |interactive| {
+            assert!(!interactive);
+            Err(StorageError::Locked)
+        }));
+        assert!(store.needs_unlock(API));
+        let recovered = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    if store.retry_locked_with(API, |interactive| {
+                        assert!(!interactive);
+                        Ok("restored".to_string())
+                    }) {
+                        recovered.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(recovered.load(Ordering::Relaxed), 1);
+        assert!(!store.needs_unlock(API));
+        assert_eq!(
+            store
+                .read_with(API, false, |_| panic!())
+                .unwrap()
+                .as_deref(),
+            Some("restored")
+        );
+        assert_eq!(store.get_plain(API).unwrap(), None);
+    }
+
+    #[test]
+    fn retry_never_revives_a_removed_key_or_loses_a_lock_on_error() {
+        let (_dir, store) = indexed();
+        let _ = store.read_with(API, false, |_| Err(StorageError::Locked));
+        assert!(!store.retry_locked_with(API, |_| Err(StorageError::Busy)));
+        assert!(store.needs_unlock(API));
+        assert!(!store.retry_locked_with(API, |_| Ok("  ".into())));
+        assert!(store.needs_unlock(API));
+        store.delete_plain(API).unwrap();
+        assert!(!store.retry_locked_with(API, |_| panic!("removed")));
         assert!(!store.needs_unlock(API));
     }
 

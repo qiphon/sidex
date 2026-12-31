@@ -1,7 +1,7 @@
 import { attachSettingsList } from '../settingsList.js';
 import type { SettingsSection } from '../sidexSettingsPanel.js';
 import { dismissModelUpdates, observeModelUpdates } from '../../modelUpdates.js';
-import { restartServer } from '../../localServer.js';
+import { restartServer, SERVER_RESTARTED_EVENT } from '../../localServer.js';
 import { showConfirmDialog } from '../../components/confirmDialog.js';
 import { createProductMark, productMarkKind } from '../productMarks.js';
 import { createCustomDropdown, type DropdownOption } from '../sidexSettingsStyles.js';
@@ -50,6 +50,7 @@ export class ModelsSection implements SettingsSection {
 	private _modelSaveError: HTMLElement | null = null;
 	private _apiKeysContainer: HTMLElement | null = null;
 	private _discoveryContainer: HTMLElement | null = null;
+	private _discoveryGeneration = 0;
 	private _customRowContainer: HTMLElement | null = null;
 	// The catalog is pushing 30 providers. Once at least one is configured,
 	// the rest collapse behind a disclosure by default — this remembers that
@@ -65,6 +66,7 @@ export class ModelsSection implements SettingsSection {
 
 	async render(container: HTMLElement): Promise<void> {
 		this._container = container;
+		window.addEventListener(SERVER_RESTARTED_EVENT, this._onServerRestarted);
 		container.innerHTML = '';
 		await this._loadState();
 		if (!this._container) { return; }
@@ -79,6 +81,15 @@ export class ModelsSection implements SettingsSection {
 		container.appendChild(this._discoveryContainer);
 		void this._renderDiscoverySection(this._discoveryContainer);
 	}
+
+	// Keychain recovery can finish while the Models panel is already open.
+	private readonly _onServerRestarted = async () => {
+		if (this._applyingCredentialChange || ![...this._providerStatus.values()].some(p => p.enabled && p.requiresUnlock)) { return; }
+		await this._refreshProviderStatus();
+		if (!this._container) { return; }
+		if (this._apiKeysContainer) { this._renderApiKeysSection(this._apiKeysContainer); }
+		if (this._discoveryContainer) { await this._renderDiscoverySection(this._discoveryContainer); }
+	};
 
 	private async _loadState(): Promise<void> {
 		if (!this._invoke) { return; }
@@ -710,6 +721,7 @@ export class ModelsSection implements SettingsSection {
 	 * already exported in their shell.
 	 */
 	private async _renderDiscoverySection(container: HTMLElement): Promise<void> {
+		const generation = ++this._discoveryGeneration;
 		container.innerHTML = '';
 		if (!this._invoke) { return; }
 
@@ -733,6 +745,7 @@ export class ModelsSection implements SettingsSection {
 			this._invoke('providers_status').catch(() => []) as Promise<ProviderStatusInfo[]>,
 		]);
 
+		if (!this._container || generation !== this._discoveryGeneration) { return; }
 		// --- local model servers ---
 		if (local.length === 0) {
 			card.appendChild(this._buildInfoRow(
@@ -800,9 +813,15 @@ export class ModelsSection implements SettingsSection {
 			}
 			infoCol.appendChild(sub);
 
-			// A subscription login is issued for that CLI. Say so plainly rather
-			// than letting someone connect it without knowing.
-			if (account.available && account.credentialKind === 'oauth') {
+			// A connected account can still be shadowed by a saved API key.
+			const direct = statuses.find(p => p.id === account.provider && p.configured && p.enabled);
+			if (account.connected && !account.expired && direct?.requiresUnlock) {
+				const hint = document.createElement('div');
+				hint.className = 'sidex-settings-row-description';
+				hint.style.whiteSpace = 'normal';
+				hint.textContent = `当前优先使用 ${direct.label} 的 API 密钥。请在聊天中解锁，或关闭该密钥的开关以使用已连接的 ${account.displayName} 账户。`;
+				infoCol.appendChild(hint);
+			} else if (!account.connected && account.available && account.credentialKind === 'oauth') {
 				const warn = document.createElement('div');
 				warn.className = 'sidex-settings-row-description';
 				warn.style.cssText = 'color:var(--vscode-editorWarning-foreground);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
@@ -1124,6 +1143,7 @@ export class ModelsSection implements SettingsSection {
 	}
 
 	dispose(): void {
+		window.removeEventListener(SERVER_RESTARTED_EVENT, this._onServerRestarted);
 		this._updates?.dispose();
 		this._container = null;
 	}

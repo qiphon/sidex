@@ -233,6 +233,19 @@ test('restartServer updates the cache and fires the reconnect event on success',
 	assert.equal(events[0].type, mod.SERVER_RESTARTED_EVENT);
 });
 
+test('a credential restart waits for the new model server before asking chat to reconnect', async () => {
+	const mod = await loadModule();
+	const { events } = installWindow();
+	const { calls } = installInvoke(async cmd => {
+		assert.equal(events.length, 0);
+		return endpoint({ running: cmd === 'server_endpoint' });
+	});
+	const result = await mod.restartServer();
+	assert.equal(result.running, true);
+	assert.deepEqual(calls.map(call => call.cmd), ['server_restart', 'server_endpoint']);
+	assert.equal(events.length, 1);
+});
+
 test('restartServer still signals reconnect when the respawn itself failed, since the old process is dead either way', async () => {
 	const mod = await loadModule();
 	const { events } = installWindow();

@@ -1,3 +1,4 @@
+import { restartServer } from './localServer.js';
 import { readModelPreferences, type ModelInvoke } from './modelPreferences.js';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -50,10 +51,11 @@ export function dismissModelUpdates(storage: Cache, added?: Set<string>): void {
 }
 
 // Keychain access is local to this process, never part of the shared catalog.
-let lockedLabels: string[] = [];
+type LockedProvider = Pick<ModelNotice, 'provider' | 'label'>;
+let lockedProviders: LockedProvider[] = [];
 
-export function observeModelUpdates(render: (updates: ModelNotice[], locked: string[]) => void) {
-	const update = () => render(pendingModels(localStorage), lockedLabels);
+export function observeModelUpdates(render: (updates: ModelNotice[], locked: LockedProvider[]) => void) {
+	const update = () => render(pendingModels(localStorage), lockedProviders);
 	const otherWindow = (event: StorageEvent) => { if (event.key === CACHE) { update(); } };
 	window.addEventListener(CHANGED, update);
 	window.addEventListener('storage', otherWindow);
@@ -91,7 +93,7 @@ export async function checkForNewModels(invoke: ModelInvoke, storage: Cache, now
 		if (p.keyless && ![...registered].some(id => id.startsWith(p.id + '/'))) { continue; }
 		active.set(p.id, { label: p.label || p.id, endpoint: await endpointId(p.baseUrl) });
 	}
-	lockedLabels = [...locked.values()];
+	lockedProviders = Array.from(locked, ([provider, label]) => ({ provider, label }));
 	if (typeof window !== 'undefined') { window.dispatchEvent(new Event(CHANGED)); }
 	// CLI Connect is independent of the API-key switch for the same provider.
 	if (Array.isArray(accounts)) {
@@ -140,16 +142,28 @@ export async function checkForNewModels(invoke: ModelInvoke, storage: Cache, now
 
 export function scheduleModelUpdates(invoke: ModelInvoke) {
 	let timer: number | undefined;
+	let retryTimer: number | undefined;
+	let lastRetry = 0;
 	let due = 0;
 	let disposed = false;
 	let running = false;
 	let rescan = false;
 
-	const run = async () => {
+	const run = async (retryLocks = false) => {
 		if (disposed || running) { return; }
 		running = true;
 		window.clearTimeout(timer);
-		const check = () => checkForNewModels(invoke, localStorage, Date.now());
+		const check = async () => {
+			if (retryLocks && lockedProviders.length && !disposed) {
+				lastRetry = Date.now();
+				// This native command can only retry silently. Never request
+				// interactive access from a timer or a focus event.
+				if (await invoke('providers_retry_locked') === true) {
+					await restartServer();
+				}
+			}
+			return checkForNewModels(invoke, localStorage, Date.now());
+		};
 		try {
 			// Multiple SideX windows share one catalog and one daily request per provider.
 			due = navigator.locks ? await navigator.locks.request(CACHE, check) : await check();
@@ -157,9 +171,23 @@ export function scheduleModelUpdates(invoke: ModelInvoke) {
 		running = false;
 		if (disposed) { return; }
 		if (rescan) { rescan = false; due = 0; }
-		timer = window.setTimeout(run, Math.max(0, due - Date.now()));
+		timer = window.setTimeout(() => void run(), Math.max(0, due - Date.now()));
+		// macOS can still be unlocking the login Keychain during startup.
+		// Retry once, then only when the user returns to a locked window.
+		if (lockedProviders.length && !lastRetry && retryTimer === undefined) {
+			retryTimer = window.setTimeout(() => {
+				if (lockedProviders.length) { void run(true); }
+			}, 2000);
+		}
 	};
-	const wake = () => { if (Date.now() >= due) { void run(); } };
+	const wake = () => {
+		if (!running && lockedProviders.length && Date.now() - lastRetry >= 5000) {
+			window.clearTimeout(retryTimer);
+			void run(true);
+		} else if (Date.now() >= due) {
+			void run();
+		}
+	};
 	const providersChanged = () => {
 		if (running) { rescan = true; }
 		else { void run(); }
@@ -170,6 +198,7 @@ export function scheduleModelUpdates(invoke: ModelInvoke) {
 	return { dispose() {
 		disposed = true;
 		window.clearTimeout(timer);
+		window.clearTimeout(retryTimer);
 		window.removeEventListener('focus', wake);
 		window.removeEventListener('sidex-providers-changed', providersChanged);
 	} };

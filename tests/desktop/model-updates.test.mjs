@@ -15,8 +15,10 @@ async function withModels(check, locked = false) {
     });
     await page.addInitScript(installDesktop, {folder:'/project', files:[], launches:[]});
     await page.addInitScript(locked => {
-      window.locked = locked;
+      window.locked = Boolean(locked);
+      window.keychainReady = locked === 'transient';
       window.unlockCalls = [];
+      window.silentRetries = 0;
       window.restarts = 0;
       window.settings = {
         'sidex.models.enabled':['test/b','test/a'],
@@ -40,6 +42,13 @@ async function withModels(check, locked = false) {
         if (cmd === 'server_endpoint') return {running:true, port:7433, wsUrl:'ws://127.0.0.1:7433', httpUrl:'http://127.0.0.1:7433'};
         if (cmd === 'providers_status') return [{id:'test',label:'Test API',enabled:true,configured:true,source:'settings',requiresUnlock:window.locked}];
         if (cmd === 'providers_catalog') return [{id:'test',label:'Test API',defaultBaseUrl:'https://example.invalid/',envVars:[],consoleUrl:'',keyless:false}];
+        if (cmd === 'providers_retry_locked') {
+          window.silentRetries++;
+          if (!window.locked || !window.keychainReady) return false;
+          window.locked = false;
+          return true;
+        }
+        if (cmd === 'accounts_list' && locked) return [{ provider:'test',displayName:'Codex',location:'/test',connected:true,available:true,credentialKind:'oauth' }];
         if (cmd === 'providers_unlock') {
           window.unlockCalls.push(args.provider);
           if (!window.allowKeychain) throw Error('cancelled');
@@ -53,7 +62,7 @@ async function withModels(check, locked = false) {
       };
       const fetch = window.fetch;
       window.fetch = (input, ...args) => String(input).endsWith('/v1/models')
-        ? Promise.resolve(Response.json(models())) : fetch(input, ...args);
+        ? Promise.resolve(Response.json(window.locked || (locked && !window.restarts) ? [] : models())) : fetch(input, ...args);
     }, locked);
     await page.goto(origin,{waitUntil:'domcontentloaded'});
     await page.waitForFunction(() => window.__sidex_commandService);
@@ -130,3 +139,57 @@ test('locked credentials are only requested by a click and denial leaves a retry
   expect(await page.evaluate(() => window.unlockCalls)).toEqual(['test','test']);
   expect(await unlock.count()).toBe(0);
 }, true), 30000);
+
+test('a temporary startup lock recovers silently on focus and reloads the selected model once', () => withModels(async page => {
+  const notice = page.locator('.sc-model-updates');
+  await notice.waitFor({timeout:4000});
+  expect(await page.locator('.sc-model-menu-item.active').count()).toBe(0);
+  await page.evaluate(() => {
+    window.keychainReady = true;
+    window.elapsed += 60000;
+    window.dispatchEvent(new Event('focus'));
+    window.dispatchEvent(new Event('focus'));
+  });
+  await page.waitForFunction(() => document.querySelector('.sc-model-menu-item.active')?.dataset.modelId === 'test/a', null, {timeout:6000});
+  await notice.waitFor({state:'hidden',timeout:3000});
+  expect(await page.evaluate(() => [window.unlockCalls, window.restarts, window.checks])).toEqual([[],1,1]);
+  expect(await page.evaluate(() => window.silentRetries)).toBeGreaterThan(0);
+}, true), 30000);
+
+test('a persistent lock can be unlocked directly in chat without switching to the connected account', () => withModels(async page => {
+  const notice = page.locator('.sc-model-updates');
+  const unlock = notice.getByRole('button', { name:'立即解锁' });
+  await unlock.waitFor({timeout:4000});
+  expect(await page.evaluate(() => [window.unlockCalls,window.restarts,window.checks])).toEqual([[],0,0]);
+  await unlock.click();
+  await notice.getByText(/未能解锁/).waitFor({timeout:3000});
+  expect(await page.evaluate(() => [window.unlockCalls,window.restarts])).toEqual([['test'],0]);
+  await page.evaluate(() => { window.allowKeychain = true; });
+  await unlock.click();
+  await page.waitForFunction(() => document.querySelector('.sc-model-menu-item.active')?.dataset.modelId === 'test/a', null, {timeout:5000});
+  await notice.waitFor({state:'hidden',timeout:3000});
+  expect(await page.evaluate(() => [window.unlockCalls,window.restarts,window.settings['sidex.models.enabled']])).toEqual([['test','test'],1,['test/b','test/a']]);
+}, true), 30000);
+
+test('account status explains when a locked provider key takes precedence', () => withModels(async page => {
+  await page.getByRole('button', { name: '管理钥匙串授权' }).click();
+  const account = page.locator('#section-models .sidex-settings-row').filter({ hasText:'Codex account' });
+  await account.waitFor({timeout:4000});
+  expect(await account.textContent()).toContain('Test API');
+  expect(await account.textContent()).toContain('解锁');
+  await page.evaluate(() => {
+    window.keychainReady = true;
+    window.elapsed += 60000;
+    window.dispatchEvent(new Event('focus'));
+  });
+  await page.waitForFunction(() => window.restarts === 1, null, {timeout:5000});
+  await page.getByRole('button', { name:'解锁 Test API' }).waitFor({state:'detached',timeout:4000});
+  await account.waitFor({timeout:4000});
+  expect(await account.textContent()).not.toContain('解锁');
+}, true), 30000);
+
+test('startup retries a temporarily unavailable Keychain without waiting for a focus change', () => withModels(async page => {
+  await page.waitForFunction(() => window.restarts === 1, null, {timeout:8000});
+  await page.waitForFunction(() => document.querySelector('.sc-model-menu-item.active')?.dataset.modelId === 'test/a', null, {timeout:3000});
+  expect(await page.evaluate(() => [window.unlockCalls,window.silentRetries,window.checks])).toEqual([[],1,1]);
+}, 'transient'), 30000);
