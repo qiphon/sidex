@@ -167,6 +167,41 @@ pub fn checkout(repo_root: &Path, branch: &str) -> GitResult<()> {
     Ok(())
 }
 
+// Explicit pathspecs can recurse even without "clean -d". Refuse to
+// overwrite a directory or a file blocking a parent after the SCM scan.
+fn check_discard_files(repo_root: &Path, paths: &[String]) -> GitResult<()> {
+    for name in paths {
+        let file = repo_root.join(name);
+        if file == repo_root {
+            return Err(GitError::Command {
+                message: "Expected a file, not the repository root".into(),
+            });
+        }
+        for path in file.ancestors().take_while(|p| *p != repo_root) {
+            let meta = match path.symlink_metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(GitError::Io {
+                        path: path.to_owned(),
+                        source,
+                    })
+                }
+            };
+            let is_parent = path != file;
+            if meta.is_dir() != is_parent {
+                return Err(GitError::Command {
+                    message: format!(
+                        "Cannot discard changes: path type changed at {}",
+                        path.display()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn restore(
     repo_root: &Path,
     paths: &[String],
@@ -174,7 +209,10 @@ pub fn restore(
     staged: bool,
     worktree: bool,
 ) -> GitResult<()> {
-    let mut args: Vec<&str> = vec!["restore"];
+    if worktree && source.is_none() {
+        check_discard_files(repo_root, paths)?;
+    }
+    let mut args: Vec<&str> = vec!["--literal-pathspecs", "restore"];
     if staged {
         args.push("--staged");
     }
@@ -194,7 +232,13 @@ pub fn restore(
 }
 
 pub fn clean(repo_root: &Path, paths: &[String], dirs: bool) -> GitResult<()> {
-    let mut args: Vec<&str> = vec!["clean", "-f"];
+    if paths.is_empty() {
+        return Ok(());
+    }
+    if !dirs {
+        check_discard_files(repo_root, paths)?;
+    }
+    let mut args: Vec<&str> = vec!["--literal-pathspecs", "clean", "-f"];
     if dirs {
         args.push("-d");
     }
@@ -1041,6 +1085,70 @@ mod tests {
         unstage(root, &[&target]).unwrap();
         assert_eq!(after_stage.trim(), "app/[id]/view.ts");
         assert_eq!(staged().trim(), "app/i/view.ts");
+    }
+
+    #[test]
+    fn discard_uses_literal_paths_and_preserves_the_index() {
+        let tmp = init_repo_with_commit();
+        let root = tmp.path();
+        for dir in ["app/[id]", "app/i"] {
+            let folder = root.join(dir);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("a.txt"), "staged").unwrap();
+            stage(root, &[&folder]).unwrap();
+            fs::write(folder.join("a.txt"), "modified").unwrap();
+            fs::write(folder.join("new.txt"), "new").unwrap();
+        }
+
+        restore(root, &["app/[id]/a.txt".into()], None, false, true).unwrap();
+        clean(root, &["app/[id]/new.txt".into()], false).unwrap();
+        let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+        assert_eq!(read("app/[id]/a.txt"), "staged");
+        assert!(!root.join("app/[id]/new.txt").exists());
+        assert_eq!(read("app/i/a.txt"), "modified");
+        assert_eq!(read("app/i/new.txt"), "new");
+    }
+
+    #[test]
+    fn file_cleanup_cannot_expand_to_the_repository_or_a_replacement_directory() {
+        let tmp = init_repo_with_commit();
+        let root = tmp.path();
+        fs::create_dir(root.join("new")).unwrap();
+        let child = root.join("new/other.txt");
+        fs::write(&child, "keep").unwrap();
+        fs::write(root.join("outside.txt"), "keep").unwrap();
+
+        let _ = clean(root, &[], false);
+        assert!(root.join("outside.txt").exists());
+        assert!(clean(root, &["new".into()], false).is_err());
+        assert!(child.exists());
+    }
+
+    #[test]
+    fn discard_does_not_replace_a_directory_with_a_restored_file() {
+        let tmp = init_repo_with_commit();
+        let root = tmp.path();
+        let path = root.join("init.txt");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), "keep").unwrap();
+        assert!(restore(root, &["init.txt".into()], None, false, true).is_err());
+        assert!(path.join("keep").exists());
+    }
+
+    #[test]
+    fn discard_cannot_overwrite_a_file_blocking_the_parent_directory() {
+        let tmp = init_repo_with_commit();
+        let root = tmp.path();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/item"), "base").unwrap();
+        stage(root, &[Path::new("sub/item")]).unwrap();
+        fs::remove_file(root.join("sub/item")).unwrap();
+        fs::remove_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub"), "keep").unwrap();
+
+        assert!(restore(root, &["sub/item".into()], None, false, true).is_err());
+        assert_eq!(fs::read_to_string(root.join("sub")).unwrap(), "keep");
     }
 
     #[test]

@@ -47,6 +47,7 @@ import { readGitBranchStatus } from './gitBranchStatus.js';
 import { GitLineHistoryController } from './gitLineHistoryController.js';
 import { GitMergeController } from './gitMergeController.js';
 import { scanConflicts } from './gitMergeConflicts.js';
+import { getFileNamesMessage, IDialogService, IPromptButton } from '../../../../platform/dialogs/common/dialogs.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
 import { localize } from '../../../../nls.js';
@@ -1609,6 +1610,69 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 		}
 	}
 
+	private async _discardFolderChanges(
+		dialogs: IDialogService, provider: TauriGitSCMProvider, resources: ISCMResource[]
+	): Promise<void> {
+		// The SCM action runner expands the selection. Never pass a directory to
+		// Git: it could include staged, ignored or newly created files.
+		const tracked = new Set<string>();
+		const untracked = new Set<string>();
+		for (const resource of resources) {
+			if (!(resource instanceof TauriGitResource) || resource.resourceGroup.provider !== provider ||
+				resource.resourceGroup.id !== 'changes' || resource.statusLabel === 'ignored') {
+				continue;
+			}
+			const path = relativePath(provider.rootUri, resource.sourceUri);
+			if (path) {
+				(resource.statusLabel === 'untracked' ? untracked : tracked).add(path);
+			}
+		}
+
+		const count = tracked.size + untracked.size;
+		if (!count) {
+			return;
+		}
+
+		const buttons: IPromptButton<'tracked' | 'all'>[] = [];
+		if (tracked.size && untracked.size) {
+			buttons.push({ label: localize('git.discardTracked', 'Discard Tracked Changes Only'), run: () => 'tracked' });
+		}
+		buttons.push({
+			label: untracked.size ? localize('git.discardAllFiles', 'Discard All Changes') : localize('git.discardChanges', 'Discard Changes'),
+			run: () => 'all'
+		});
+		const warning = untracked.size
+			? localize('git.discardUntrackedWarning', 'Discarding all changes permanently deletes untracked files ({0}). This cannot be undone.', untracked.size)
+			: localize('git.discardWarning', 'This cannot be undone. Staged changes will be kept.');
+		const { result } = await dialogs.prompt({
+			type: 'warning',
+			message: count === 1
+				? localize('git.discardFolderSingle', 'Discard unstaged changes in this file?')
+				: localize('git.discardFolderMany', 'Discard unstaged changes in {0} files?', count),
+			detail: getFileNamesMessage([...untracked, ...tracked]) + '\n' + warning,
+			buttons,
+			cancelButton: true
+		});
+		if (!result) {
+			return;
+		}
+
+		const path = provider.rootUri.fsPath;
+		try {
+			if (tracked.size) {
+				// Restore from the index so a second edit does not undo the first, staged edit.
+				await invokeGit('git_restore', { path, files: [...tracked], source: null, staged: false, worktree: true });
+			}
+			if (result === 'all' && untracked.size) {
+				await invokeGit('git_clean', { path, files: [...untracked], dirs: false });
+			}
+		} catch (err) {
+			this.notifications.error(String(err));
+		} finally {
+			await provider.refresh();
+		}
+	}
+
 	private async _saveResolution(uri: URI): Promise<boolean> {
 		const reference = await this.textModelService.createModelReference(uri);
 		try {
@@ -1768,6 +1832,9 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 		};
 		registerFolderAction('git.stageFolder', 'changes', 'git_add');
 		registerFolderAction('git.unstageFolder', 'staged', 'git_reset');
+		this._register(CommandsRegistry.registerCommand('git.discardFolder', (accessor, ...resources: ISCMResource[]) =>
+			this._discardFolderChanges(accessor.get(IDialogService), provider, resources)
+		));
 
 		this._register(
 			CommandsRegistry.registerCommand('git.stageFile', async (_accessor, ...args: any[]) => {
@@ -2575,10 +2642,21 @@ MenuRegistry.appendMenuItem(MenuId.SCMResourceGroupContext, {
 });
 
 // Both compact paths and ordinary folders use the SCM folder menu.
+const gitChangesFolder = ContextKeyExpr.and(ContextKeyExpr.equals('scmProvider', 'git'), ContextKeyExpr.equals('scmResourceGroup', 'changes'));
+for (const group of ['inline', '1_modification']) {
+	MenuRegistry.appendMenuItem(MenuId.SCMResourceFolderContext, {
+		command: { id: 'git.discardFolder', title: localize('git.discardChanges', 'Discard Changes'), icon: ThemeIcon.fromId('discard') },
+		group,
+		order: 2,
+		when: gitChangesFolder
+	});
+}
+
 MenuRegistry.appendMenuItem(MenuId.SCMResourceFolderContext, {
 	command: { id: 'git.stageFolder', title: localize('git.stageFolder', 'Stage Changes'), icon: ThemeIcon.fromId('add') },
 	group: 'inline',
-	when: ContextKeyExpr.and(ContextKeyExpr.equals('scmProvider', 'git'), ContextKeyExpr.equals('scmResourceGroup', 'changes'))
+	order: 3,
+	when: gitChangesFolder
 });
 
 MenuRegistry.appendMenuItem(MenuId.SCMResourceFolderContext, {

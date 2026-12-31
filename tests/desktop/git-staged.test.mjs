@@ -1,7 +1,7 @@
 // Run after bun run build with bun test tests/desktop/git-staged.test.mjs.
 import { expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
@@ -96,6 +96,55 @@ test('saving after staging shows one file in both SCM groups with separate diffs
   }
 }, 50000);
 
+async function openScmTree(browser, folder, names, git) {
+  const page = await createPage(browser);
+  const calls = [];
+  await page.exposeFunction('gitInvoke', (cmd, params) => {
+    switch (cmd) {
+      case 'git_find_repos': return [folder];
+      case 'git_is_repo': return true;
+      case 'git_log': case 'git_log_graph': return [];
+      case 'git_run': return git(...params.args);
+      case 'git_status': {
+        const changes = [];
+        for (const row of git('status', '--porcelain', '-z', '-uall').split('\0').filter(Boolean)) {
+          const path = row.slice(3);
+          if (row[0] === 'M') changes.push({ path, staged: true, status: 'modified' });
+          if (row[1] !== ' ') {
+            const status = row[1] === '?' ? 'untracked' : row[1] === 'D' ? 'deleted' : 'modified';
+            changes.push({ path, staged: false, status });
+          }
+        }
+        return { branch: 'main', changes };
+      }
+      case 'git_restore':
+        calls.push([cmd, params.files.slice().sort()]);
+        return git('--literal-pathspecs', 'restore', ...(params.source ? ['--source=' + params.source] : []),
+          ...(params.staged ? ['--staged'] : []), ...(params.worktree ? ['--worktree'] : []), '--', ...params.files);
+      case 'git_clean':
+        calls.push([cmd, params.files.slice().sort()]);
+        return git('--literal-pathspecs', 'clean', '-f', ...(params.dirs ? ['-d'] : []), '--', ...params.files);
+      case 'git_add':
+      case 'git_reset': {
+        calls.push([cmd, params.files.slice().sort()]);
+        const args = cmd === 'git_add' ? ['add'] : ['reset', 'HEAD'];
+        return git('--literal-pathspecs', ...args, '--', ...params.files);
+      }
+      default: throw new Error(cmd);
+    }
+  });
+  await page.addInitScript(installDesktop, { folder, files: names.map(name => join(folder, name)), launches: [] });
+  await page.goto(origin + '?folder=' + encodeURIComponent(URI.file(folder).toString()), {
+    waitUntil: 'domcontentloaded'
+  });
+  await page.waitForFunction(() => window.__sidex_editorGroupsService?.isReady);
+  await page.evaluate(async () => {
+    await window.__sidex_commandService.executeCommand('workbench.view.scm');
+    await window.__sidex_commandService.executeCommand('workbench.scm.action.setTreeViewMode');
+  });
+  return { page, rows: page.locator('.scm-view .monaco-list-row'), calls };
+}
+
 test('SCM tree stages the whole compact folder and can unstage a nested folder independently', async () => {
   const folder = mkdtempSync(join(tmpdir(), 'sidex-scm-tree-'));
   const git = (...args) => execFileSync('git', args, { cwd: folder, encoding: 'utf8', stdio: 'pipe' });
@@ -112,41 +161,7 @@ test('SCM tree stages the whole compact folder and can unstage a nested folder i
     git('-c', 'user.name=Alice', '-c', 'user.email=alice@example.org', 'commit', '-qm', 'base');
     for (const name of names) writeFileSync(join(folder, name), 'changed\n');
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || Bun.which('chromium') || undefined });
-    const page = await createPage(browser);
-    const calls = [];
-    await page.exposeFunction('gitInvoke', (cmd, params) => {
-      switch (cmd) {
-        case 'git_find_repos': return [folder];
-        case 'git_is_repo': return true;
-        case 'git_log': case 'git_log_graph': return [];
-        case 'git_run': return git(...params.args);
-        case 'git_status':
-          return {
-            branch: 'main',
-            changes: git('status', '--porcelain', '-z')
-              .split('\0')
-              .filter(Boolean)
-              .map(row => ({ path: row.slice(3), status: 'modified', staged: row[0] === 'M' }))
-          };
-        case 'git_add':
-        case 'git_reset': {
-          calls.push([cmd, params.files.slice().sort()]);
-          const args = cmd === 'git_add' ? ['add'] : ['reset', 'HEAD'];
-          return git('--literal-pathspecs', ...args, '--', ...params.files);
-        }
-        default: throw new Error(cmd);
-      }
-    });
-    await page.addInitScript(installDesktop, { folder, files: names.map(name => join(folder, name)), launches: [] });
-    await page.goto(origin + '?folder=' + encodeURIComponent(URI.file(folder).toString()), {
-      waitUntil: 'domcontentloaded'
-    });
-    await page.waitForFunction(() => window.__sidex_editorGroupsService?.isReady);
-    await page.evaluate(async () => {
-      await window.__sidex_commandService.executeCommand('workbench.view.scm');
-      await window.__sidex_commandService.executeCommand('workbench.scm.action.setTreeViewMode');
-    });
-    const rows = page.locator('.scm-view .monaco-list-row');
+    const { rows, calls } = await openScmTree(browser, folder, names, git);
     const compact = rows.filter({ hasText: /apps.*live-family.*src.*i18n/ });
     const child = rows.filter({ hasText: '@types' });
     const action = async (row, name) => {
@@ -168,6 +183,96 @@ test('SCM tree stages the whole compact folder and can unstage a nested folder i
       ['git_reset', [join(folder, nested)]],
       ['git_add', [join(folder, nested)]]
     ]);
+  } finally {
+    await browser?.close();
+    rmSync(folder, { recursive: true, force: true });
+  }
+}, 60000);
+
+test('SCM folder discard confirms the scope and keeps staged, ignored and unrelated files', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'sidex-scm-discard-'));
+  const git = (...args) => execFileSync('git', args, { cwd: folder, encoding: 'utf8', stdio: 'pipe' });
+  const parent = 'apps/live-family/src/i18n';
+  const partial = parent + '/index.json';
+  const deleted = parent + '/@types/resources.d.ts';
+  const extra = parent + '/@types/新 文件.ts';
+  const ignored = parent + '/local.tmp';
+  const names = [partial, deleted, 'outside.txt'];
+  const read = name => readFileSync(join(folder, name), 'utf8');
+  let browser;
+  try {
+    git('init', '-q', '-b', 'main');
+    mkdirSync(join(folder, parent, '@types'), { recursive: true });
+    writeFileSync(join(folder, '.gitignore'), '*.tmp\n');
+    for (const name of names) writeFileSync(join(folder, name), 'base\n');
+    git('add', '.');
+    git('-c', 'user.name=Alice', '-c', 'user.email=alice@example.org', 'commit', '-qm', 'base');
+    writeFileSync(join(folder, partial), 'staged\n');
+    git('add', partial);
+    writeFileSync(join(folder, partial), 'unstaged\n');
+    rmSync(join(folder, deleted));
+    for (const name of [extra, ignored, 'outside.txt']) writeFileSync(join(folder, name), 'keep\n');
+    browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || Bun.which('chromium') || undefined });
+    const { page, rows, calls } = await openScmTree(browser, folder, [...names, extra, ignored], git);
+    const compact = rows.filter({ hasText: /apps.*live-family.*src.*i18n/ });
+    const dialog = page.locator('.monaco-dialog-box');
+    const discard = async () => {
+      await compact.last().hover({ timeout: 5000 });
+      await compact.last().getByRole('button', { name: /^Discard Changes/ }).click({ timeout: 3000 });
+      await dialog.waitFor({ timeout: 3000 });
+      expect(await dialog.innerText()).toContain(extra);
+    };
+    await compact.nth(1).waitFor({ timeout: 5000 });
+    expect(await compact.first().locator('.codicon-discard').count()).toBe(0);
+    await discard();
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    expect(calls).toEqual([]);
+    expect(read(partial)).toBe('unstaged\n');
+    await discard();
+    await dialog.getByRole('button', { name: /Discard Tracked/ }).click();
+    await rows.filter({ hasText: 'resources.d.ts' }).waitFor({ state: 'detached', timeout: 5000 });
+    expect(read(partial)).toBe('staged\n');
+    expect(read(deleted)).toBe('base\n');
+    expect(read(extra)).toBe('keep\n');
+    writeFileSync(join(folder, partial), 'again\n');
+    await page.evaluate(() => window.__sidex_commandService.executeCommand('git.refresh'));
+    // The model refresh finishes before the tree has rendered the second index.json row.
+    await rows.filter({ hasText: 'index.json' }).nth(1).waitFor({ timeout: 5000 });
+    await compact.last().click({ button: 'right' });
+    await page.getByRole('menuitem', { name: /Discard Changes/ }).click({ timeout: 3000 });
+    await dialog.waitFor({ timeout: 3000 });
+    expect(await dialog.innerText()).toContain(extra);
+    expect(await dialog.innerText()).toContain(partial);
+    await dialog.getByRole('button', { name: /Discard All/ }).click({ timeout: 3000 });
+    await rows.filter({ hasText: '新 文件.ts' }).waitFor({ state: 'detached', timeout: 5000 });
+    expect(calls).toEqual([
+      ['git_restore', [deleted, partial]],
+      ['git_restore', [partial]],
+      ['git_clean', [extra]]
+    ]);
+    expect(read(partial)).toBe('staged\n');
+    expect(git('show', ':' + partial)).toBe('staged\n');
+    expect(existsSync(join(folder, extra))).toBe(false);
+    expect(read(ignored)).toBe('keep\n');
+    expect(read('outside.txt')).toBe('keep\n');
+
+    // Ordinary child folders act independently, including single-kind selections.
+    writeFileSync(join(folder, partial), 'modified\n');
+    writeFileSync(join(folder, extra), 'local\n');
+    await page.evaluate(() => window.__sidex_commandService.executeCommand('git.refresh'));
+    const child = rows.filter({ hasText: '@types' });
+    await child.hover({ timeout: 5000 });
+    await child.getByRole('button', { name: /^Discard Changes/ }).click();
+    await dialog.getByRole('button', { name: /Discard All/ }).click({ timeout: 3000 });
+    await child.waitFor({ state: 'detached', timeout: 5000 });
+    expect(read(partial)).toBe('modified\n');
+    expect(existsSync(join(folder, extra))).toBe(false);
+    await compact.last().hover();
+    await compact.last().getByRole('button', { name: /^Discard Changes/ }).click();
+    await dialog.getByRole('button', { name: 'Discard Changes' }).click({ timeout: 3000 });
+    await compact.nth(1).waitFor({ state: 'detached', timeout: 5000 });
+    expect(read(partial)).toBe('staged\n');
+    expect(calls.slice(3)).toEqual([['git_clean', [extra]], ['git_restore', [partial]]]);
   } finally {
     await browser?.close();
     rmSync(folder, { recursive: true, force: true });
