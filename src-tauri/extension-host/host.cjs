@@ -193,6 +193,9 @@ class ExtensionHost extends EventEmitter {
     this._nextDecorationTypeId = 0;
     this._decorationTypes = new Map();
     this._workspaceFolders = [];
+    this._workspaceChecks = new Map();
+    this._activeWorkspaceScans = 0;
+    this._workspaceScanQueue = [];
     this._treeProviders = new Map();
     this._textContentProviders = new Map();
     this._activationContext = new AsyncLocalStorage();
@@ -215,6 +218,7 @@ class ExtensionHost extends EventEmitter {
   }
 
   async shutdown() {
+    this._workspaceChecks.clear();
     const pending = Array.from(this._extensions, ([id, ext]) => this._deactivateExtension(id, ext));
     // A misbehaving extension must not keep the editor or orphan host alive.
     let timer;
@@ -416,6 +420,8 @@ class ExtensionHost extends EventEmitter {
       }]);
       const added = describe(this._workspaceFolders, previous);
       const removed = describe(previous, this._workspaceFolders);
+      for (const folder of removed) this._workspaceChecks.delete(previous[folder.index]);
+      for (const folder of added) this._workspaceChecks.set(this._workspaceFolders[folder.index], new Map());
       if (added.length || removed.length) this._onWorkspaceFoldersChangeEvent.fire({ added, removed });
       if (added.length) {
         const roots = added.map(folder => this._workspaceFolders[folder.index]);
@@ -1764,28 +1770,56 @@ class ExtensionHost extends EventEmitter {
     return this._commands.get(command);
   }
 
+  async _workspaceContains(root, pattern, glob, checks) {
+    if (!glob) {
+      await fs.promises.access(path.join(root, pattern));
+      return true;
+    }
+    // Recursive misses can walk an entire repository. Share the two slots
+    // across all extensions and transfer each released slot to the next waiter.
+    if (this._activeWorkspaceScans < 2) this._activeWorkspaceScans++;
+    else await new Promise(resolve => this._workspaceScanQueue.push(resolve));
+    try {
+      if (this._workspaceChecks.get(root) !== checks) return false;
+      for await (const _ of new Bun.Glob(pattern).scan({ cwd: root, dot: true, onlyFiles: false })) {
+        return true;
+      }
+      return false;
+    } finally {
+      const next = this._workspaceScanQueue.shift();
+      if (next) next();
+      else this._activeWorkspaceScans--;
+    }
+  }
+
   async _activateForWorkspace(id, ext, roots) {
+    const exact = [], globs = [];
     for (const event of ext.manifest.activationEvents) {
       if (!event.startsWith('workspaceContains:')) continue;
       const pattern = event.slice('workspaceContains:'.length).replaceAll('\\', '/');
       if (!pattern || path.isAbsolute(pattern) || pattern.split('/').includes('..')) continue;
-      for (const root of roots) {
-        let found = false;
-        try {
-          if (/[*?{[]/.test(pattern)) {
-            const glob = new Bun.Glob(pattern);
-            for await (const _ of glob.scan({ cwd: root, dot: true, onlyFiles: false })) {
-              found = true;
-              break;
-            }
-          } else {
-            await fs.promises.access(path.join(root, pattern));
-            found = true;
+      (/[*?{[]/.test(pattern) ? globs : exact).push(pattern);
+    }
+    const folders = roots.map(root => [root, this._workspaceChecks.get(root)]);
+    // A fixed marker in any folder can avoid scanning all the other folders.
+    for (const patterns of [exact, globs]) {
+      for (const pattern of patterns) {
+        for (const [root, checks] of folders) {
+          if (this._extensions.get(id) !== ext) return false;
+          if (ext.activated) return true;
+          if (!checks || this._workspaceChecks.get(root) !== checks) continue;
+          // Share only in-flight work. A later startup request must be able
+          // to discover markers created since an earlier negative result.
+          let pending = checks.get(pattern);
+          if (!pending) {
+            pending = this._workspaceContains(root, pattern, patterns === globs, checks)
+              .catch(() => false).finally(() => checks.delete(pattern));
+            checks.set(pattern, pending);
           }
-        } catch { continue; } // A folder may disappear during discovery.
-        if (found && this._workspaceFolders.includes(root) && this._extensions.get(id) === ext) {
-          await this._activateExtension(id);
-          return true;
+          if (await pending && this._workspaceChecks.get(root) === checks && this._extensions.get(id) === ext) {
+            await this._activateExtension(id);
+            return true;
+          }
         }
       }
     }

@@ -5,7 +5,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { Disposable } from '../../../../base/common/lifecycle.js';
-import { RunOnceScheduler } from '../../../../base/common/async.js';
+import { RunOnceScheduler, timeout } from '../../../../base/common/async.js';
 import type { IDisposable } from '../../../../base/common/lifecycle.js';
 import { Emitter } from '../../../../base/common/event.js';
 import { autorun, observableValue } from '../../../../base/common/observable.js';
@@ -1068,6 +1068,10 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 	readonly onDidChangeResources: Event<void> = this._onDidChangeResources.event;
 
 	private _refreshId = 0;
+	private _refreshing: Promise<void> | undefined;
+	private _queuedRefresh: Promise<void> | undefined;
+	private _lastChanges: TauriGitChange[] | undefined;
+	readonly decorations = this._register(new TauriGitDecorationProvider());
 	unpublishedBranch: { branch: string; remotes: string[] } | undefined;
 
 	constructor(
@@ -1122,8 +1126,24 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 		return URI.from({ scheme: GIT_ORIGINAL_SCHEME, path: `/${relPath}` });
 	}
 
-	async refresh(): Promise<void> {
-		const refreshId = ++this._refreshId;
+	refresh(source: 'poll' | 'file' | 'command' = 'command'): Promise<void> {
+		if (this._store.isDisposed) { return Promise.resolve(); }
+		if (this._refreshing) {
+			// A poll can share the current result. Mutations need one fresh result
+			// after it. Continuous saves must not starve an expensive status read.
+			if (source === 'poll') { return this._refreshing; }
+			if (source === 'command') { ++this._refreshId; }
+			const runQueued = () => {
+				this._queuedRefresh = undefined;
+				return this.refresh();
+			};
+			return this._queuedRefresh ??= this._refreshing.then(runQueued, runQueued);
+		}
+		this._refreshing = this._refreshOnce(++this._refreshId).finally(() => { this._refreshing = undefined; });
+		return this._refreshing;
+	}
+
+	private async _refreshOnce(refreshId: number): Promise<void> {
 		const rootPath = this.rootUri.fsPath;
 		let status: TauriGitStatus | undefined;
 		try {
@@ -1133,7 +1153,7 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 			return;
 		}
 
-		if (!status || refreshId !== this._refreshId) {
+		if (!status || this._store.isDisposed || refreshId !== this._refreshId) {
 			return;
 		}
 
@@ -1149,43 +1169,33 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 				: undefined
 		]);
 		// A poll started before a commit or push must not overwrite its refresh.
-		if (refreshId !== this._refreshId) {
+		if (this._store.isDisposed || refreshId !== this._refreshId) {
 			return;
 		}
+		const previous = this._lastChanges;
+		const unchanged = previous && previous.length === status.changes.length && status.changes.every((change, index) => {
+			const old = previous[index];
+			return old.path === change.path && old.status === change.status && old.staged === change.staged &&
+				old.head_oid === change.head_oid && old.index_oid === change.index_oid;
+		});
+		const resources = unchanged ? undefined : await this._buildResources(status.changes, refreshId);
+		if (this._store.isDisposed || refreshId !== this._refreshId) { return; }
+		// Publish the branch and file groups together after the last yield.
 		const { ahead = 0, behind = 0, publishRemotes = [] } = tracking ?? {};
 		this.unpublishedBranch = publishRemotes.length ? { branch, remotes: publishRemotes } : undefined;
 		this._historyProviderInstance?.updateRef(branch, log?.[0]?.hash);
 
-		const mergeResources: ISCMResource[] = [];
-		const stagedResources: ISCMResource[] = [];
-		const changesResources: ISCMResource[] = [];
-
-		const CONFLICT_XY_CODES = new Set(['UU', 'AA', 'DD', 'AU', 'UA', 'DU', 'UD']);
-		const isConflictStatus = (status: string): boolean =>
-			status === 'conflicted' || status === 'conflict' || CONFLICT_XY_CODES.has(status);
-
-		for (const change of status.changes) {
-			const fileUri = URI.joinPath(this.rootUri, change.path);
-			if (isConflictStatus(change.status)) {
-				mergeResources.push(new TauriGitResource(this.mergeGroup, fileUri, change));
-			} else if (change.staged) {
-				stagedResources.push(new TauriGitResource(this._stagedGroup, fileUri, change));
-			} else {
-				changesResources.push(new TauriGitResource(this._changesGroup, fileUri, change));
-			}
-		}
-
 		this.mergeInProgress = status.merge_in_progress;
-		this.mergeGroup.setResources(mergeResources);
-		this._stagedGroup.setResources(stagedResources);
-		this._changesGroup.setResources(changesResources);
-
-		// Fire provider-level change events so the SCM view updates
-		this._onDidChangeResources.fire();
-		this._onDidChangeResourceGroups.fire();
-
-		const total = new Set(status.changes.map(change => change.path)).size;
-		this._count.set(total, undefined);
+		if (resources) {
+			this._lastChanges = status.changes;
+			this.mergeGroup.setResources(resources.mergeResources);
+			this._stagedGroup.setResources(resources.stagedResources);
+			this._changesGroup.setResources(resources.changesResources);
+			this._count.set(resources.decorations.size, undefined);
+			this.decorations.updateResources(resources.decorations);
+		}
+		const mergeResources = this.mergeGroup.resources;
+		const total = this._count.get() ?? 0;
 
 		this._statusBarCommands.set(
 			[
@@ -1253,7 +1263,46 @@ class TauriGitSCMProvider extends Disposable implements ISCMProvider {
 			);
 		}
 
-		this._onDidChangeResources.fire();
+		if (resources) {
+			this._onDidChangeResources.fire();
+			this._onDidChangeResourceGroups.fire();
+		}
+	}
+
+	private async _buildResources(changes: TauriGitChange[], refreshId: number) {
+		const mergeResources: ISCMResource[] = [];
+		const stagedResources: ISCMResource[] = [];
+		const changesResources: ISCMResource[] = [];
+
+		const CONFLICT_XY_CODES = new Set(['UU', 'AA', 'DD', 'AU', 'UA', 'DU', 'UD']);
+		const isConflictStatus = (status: string): boolean =>
+			status === 'conflicted' || status === 'conflict' || CONFLICT_XY_CODES.has(status);
+
+		let sliceStart = performance.now();
+		const decorations = new Map<string, GitFileDecoration>();
+		for (let i = 0; i < changes.length; i++) {
+			if (i % 256 === 0 && i > 0 && performance.now() - sliceStart >= 8) {
+				await timeout(0);
+				if (this._store.isDisposed || refreshId !== this._refreshId) { return; }
+				sliceStart = performance.now();
+			}
+			const change = changes[i];
+			const fileUri = URI.joinPath(this.rootUri, change.path);
+			const key = fileUri.toString();
+			// An unstaged change takes precedence over its staged counterpart.
+			if (!change.staged || !decorations.has(key)) {
+				decorations.set(key, { uri: fileUri, status: change.status, staged: change.staged });
+			}
+			if (isConflictStatus(change.status)) {
+				mergeResources.push(new TauriGitResource(this.mergeGroup, fileUri, change));
+			} else if (change.staged) {
+				stagedResources.push(new TauriGitResource(this._stagedGroup, fileUri, change));
+			} else {
+				changesResources.push(new TauriGitResource(this._changesGroup, fileUri, change));
+			}
+		}
+
+		return { mergeResources, stagedResources, changesResources, decorations };
 	}
 }
 
@@ -1312,28 +1361,46 @@ const _gitDecorationSubmoduleFg = registerColor(
 
 // ─── Git File Decoration Provider ───────────────────────────────────────────
 
+interface GitFileDecoration {
+	uri: URI;
+	status: string;
+	staged: boolean;
+}
+
 class TauriGitDecorationProvider implements IDecorationsProvider {
 	readonly label = 'Git';
 
 	private readonly _onDidChange = new Emitter<readonly URI[]>();
 	readonly onDidChange: Event<readonly URI[]> = this._onDidChange.event;
 
-	private _decorationMap = new Map<string, { status: string; staged: boolean }>();
+	private _decorationMap = new Map<string, GitFileDecoration>();
+	private readonly _pending = new Map<string, URI>();
+	private readonly _notify = new RunOnceScheduler(() => {
+		// The decorations service performs synchronous work for each URI.
+		const batch: URI[] = [];
+		for (const [key, uri] of this._pending) {
+			this._pending.delete(key);
+			batch.push(uri);
+			if (batch.length >= 256) { break; }
+		}
+		if (this._pending.size) { this._notify.schedule(); }
+		this._onDidChange.fire(batch);
+	}, 0);
 
-	updateResources(resources: { uri: URI; status: string; staged: boolean }[]): void {
-		const previousUris = new Set(this._decorationMap.keys());
-		this._decorationMap.clear();
-		const changedUris: URI[] = [];
-		for (const r of resources) {
-			const key = r.uri.toString();
-			this._decorationMap.set(key, { status: r.status, staged: r.staged });
-			previousUris.delete(key);
-			changedUris.push(r.uri);
+	updateResources(next: Map<string, GitFileDecoration>): void {
+		// Keep pending invalidations across refreshes. The service will read
+		// the latest state even if a path changes twice before its turn.
+		for (const [key, entry] of next) {
+			const previous = this._decorationMap.get(key);
+			if (!previous || entry.status !== previous.status || entry.staged !== previous.staged) {
+				this._pending.set(key, entry.uri);
+			}
 		}
-		for (const removedKey of previousUris) {
-			changedUris.push(URI.parse(removedKey));
+		for (const [key, previous] of this._decorationMap) {
+			if (!next.has(key)) { this._pending.set(key, previous.uri); }
 		}
-		this._onDidChange.fire(changedUris);
+		this._decorationMap = next;
+		if (this._pending.size && !this._notify.isScheduled()) { this._notify.schedule(); }
 	}
 
 	provideDecorations(uri: URI, _token: CancellationToken): IDecorationData | undefined {
@@ -1398,6 +1465,9 @@ class TauriGitDecorationProvider implements IDecorationsProvider {
 	}
 
 	dispose(): void {
+		this._notify.dispose();
+		this._pending.clear();
+		this._decorationMap.clear();
 		this._onDidChange.dispose();
 	}
 }
@@ -1474,7 +1544,7 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 		let selectedRepoPath: string | null = null;
 		try {
 			this.logService.info('[TauriGit] Calling git_find_repos to scan for git repositories...');
-			const gitRepos = await invokeGit<string[]>('git_find_repos', { path: rootPath, max_depth: 5 }) || [];
+			const gitRepos = await invokeGit<string[]>('git_find_repos', { path: rootPath, max_depth: 5, first_only: true }) || [];
 			this.logService.info('[TauriGit] git_find_repos returned:', gitRepos);
 
 			if (gitRepos.length > 0) {
@@ -1546,7 +1616,7 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 			}
 		}));
 
-		const refresh = this._register(new RunOnceScheduler(() => provider.refresh(), 300));
+		const refresh = this._register(new RunOnceScheduler(() => provider.refresh('file'), 300));
 		this._register(this.fileService.onDidRunOperation(e => {
 			const movedIn = (e.isOperation(FileOperation.MOVE) || e.isOperation(FileOperation.COPY)) &&
 				isEqualOrParent(e.target.resource, finalRepoUri);
@@ -1556,30 +1626,12 @@ class TauriGitContribution extends Disposable implements IWorkbenchContribution 
 		}));
 
 		// Register git file decoration provider (letter badges: M, D, A, U, R)
-		const gitDecoProvider = new TauriGitDecorationProvider();
-		this._register(this.decorationsService.registerDecorationsProvider(gitDecoProvider));
-		this._register(gitDecoProvider);
-
-		const updateDecorations = () => {
-			const allResources: { uri: URI; status: string; staged: boolean }[] = [];
-			for (const group of provider.groups) {
-				for (const resource of group.resources) {
-					const tauriRes = resource as TauriGitResource;
-					allResources.push({
-						uri: tauriRes.sourceUri,
-						status: tauriRes.statusLabel,
-						staged: group.id === 'staged'
-					});
-				}
-			}
-			gitDecoProvider.updateResources(allResources);
-		};
-
-		provider.onDidChangeResources(updateDecorations);
+		this._register(this.decorationsService.registerDecorationsProvider(provider.decorations));
 
 		await provider.refresh();
 
-		this._pollHandle = setInterval(() => provider.refresh(), 10000);
+		if (this._store.isDisposed) { return; }
+		this._pollHandle = setInterval(() => provider.refresh('poll'), 10000);
 		this._register({
 			dispose: () => {
 				if (this._pollHandle !== undefined) {

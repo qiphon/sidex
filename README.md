@@ -76,20 +76,21 @@ SideX 沿用 VS Code 的服务接口和依赖注入机制。[通用工作台入�
 | 工作台操作 | 请求和返回路径 |
 | --- | --- |
 | 打开和保存文件 | [文件提供器](src/vs/platform/files/browser/tauriFileSystemProvider.ts)把 `file:` 和 `vscode-file:` URI 解析为本机路径。[文件命令](src-tauri/src/commands/fs.rs)通过 `read_file_binary` 读入字节，流式读取时用 `read_file_chunk` 分块。保存时 `write_file_binary` 直接接收二进制内容。 |
-| 感知外部修改 | 文件提供器用 `watch_start` 订阅目录。[Rust 监听器](src-tauri/src/commands/watch.rs)合并文件事件后发送 `watch-batch`，工作台据此通知资源管理器和编辑器。取消订阅时调用 `watch_stop`。 |
+| 浏览大型目录 | 目录树通过 `read_dir` 获取名称和类型。按修改时间排序时，文件提供器将同一轮的多个属性查询合并为 `stat_many`，每批最多 128 条。目录、文件和属性读取共用 8 个后台并发名额。 |
+| 感知外部修改 | 同一窗口内，路径集合和递归模式相同的 `watch_start` 请求共享[系统监听](crates/sidex-workspace/src/watch_sessions.rs)，各自保留过滤条件。事件按路径合并后通过 `watch-batch:<窗口标签>` 分批发送，每批最多 256 条。文件服务和扩展宿主按订阅 ID 接收。最后一次 `watch_stop`、关闭或重载窗口时释放监听。 |
 | 查找文件和文本 | [搜索服务](src/vs/workbench/services/search/browser/tauriSearchService.ts)将文件名和内容查询分别交给 [`search_files` 和 `search_text`](src-tauri/src/commands/search.rs)。快速打开通过 `quick_open_file_candidates` 获取候选路径。 |
 | 运行终端 | [终端后端](src/vs/workbench/contrib/terminal/browser/tauriTerminalBackend.ts)先订阅输出和退出事件，再调用 `terminal_spawn`。[Rust 终端模块](src-tauri/src/commands/terminal.rs)用 `portable-pty` 启动 shell。键盘输入经 `terminal_write` 写入，`terminal-data` 按终端 ID 把输出送回对应面板。 |
 
 ### Git 与源代码管理
 
-[Git 工作台入口](src/vs/workbench/contrib/scm/browser/git.contribution.ts)调用 `git_find_repos` 发现仓库，向工作台的源代码管理服务（SCM）注册提供器。刷新时，[`git_status`](src-tauri/src/commands/git.rs)调用 [`sidex-git`](crates/sidex-git/src/status.rs) 解析 `git status --porcelain=v2 -z -uall` 的输出。
+[Git 工作台入口](src/vs/workbench/contrib/scm/browser/git.contribution.ts)调用 `git_find_repos`，按完整扫描的排序找到首个仓库后停止下探，并向源代码管理服务（SCM）注册提供器。刷新时，[`git_status`](src-tauri/src/commands/git.rs)调用 [`sidex-git`](crates/sidex-git/src/status.rs) 解析 `git status --porcelain=v2 -z -uall` 的输出。同一仓库的重叠刷新请求会合并，文件标记只对变化的路径分批更新。
 
 例如，先暂存 `说明.md`，再编辑并保存它。解析器分别读取索引相对 `HEAD` 的变化、工作区相对索引的变化，因此同一路径会同时出现在 **Staged Changes** 和 **Changes**。`-z` 用空字符分隔记录，中文路径和含空格的文件名可直接读取。
 
 ### 扩展、代码导航与格式化
 
 - **语法高亮**由 TextMate 语法、Oniguruma 和主题决定。`bun run setup` 从扩展清单生成工作台可读取的元数据。如果已有颜色却无法跳转定义，应排查语言服务的启动和文档同步。参见[高亮验证说明](docs/TS_VUE_HIGHLIGHTING.md)。
-- **JavaScript 扩展**由 Bun 运行。[Rust 宿主管理器](src-tauri/src/commands/ext_host.rs)启动 [`server.cjs`](src-tauri/extension-host/server.cjs)，后者在回环地址监听连接，并监督 [`host.cjs`](src-tauri/extension-host/host.cjs) 工作进程。工作进程提供 `vscode` 兼容 API，按激活事件加载扩展。[工作台桥接层](src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts)完成握手后等待工作进程就绪，再注册命令和语言能力。
+- **JavaScript 扩展**由 Bun 运行。[Rust 宿主管理器](src-tauri/src/commands/ext_host.rs)启动 [`server.cjs`](src-tauri/extension-host/server.cjs)，后者在回环地址监听连接，并监督 [`host.cjs`](src-tauri/extension-host/host.cjs) 工作进程。工作进程提供 `vscode` 兼容 API，按激活事件加载扩展。处理 `workspaceContains` 时先检查固定路径，同一根目录的相同查询复用正在执行的任务，每个宿主最多同时运行两个通配查询。[工作台桥接层](src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts)完成握手后等待工作进程就绪，再注册命令和语言能力。
 - **WASM 语言扩展**在独立的 [`extensions-rust` 工作区](extensions-rust/)中编译，目标为 `wasm32-wasip2`。组件通过 [SDK 的 WIT 接口](sidex-extension-sdk/)调用 [Rust 宿主](src-tauri/src/commands/extension_wasm.rs)。[文档同步队列](src/vs/workbench/contrib/extensions/browser/documentSyncQueue.ts)按 URI 串行处理打开、修改和关闭。打开时传完整文本，编辑时合并带版本号的增量，拒绝过期批次。
 - **TypeScript 导航**在自动模式下优先使用原生 [TSRS](crates/sidex-lsp/src/tsrs.rs)，通过标准语言服务器协议（LSP）通信。缺少原生程序或 TypeScript WASM 组件时选择 [tsserver](crates/sidex-lsp/src/tsserver.rs)。可设置 `SIDEX_TS_BACKEND=tsserver` 单独验证这条路径。
 - **Oxc** 将格式化和诊断分开。[格式化提供器](src/vs/workbench/contrib/format/browser/oxfmt.contribution.ts)把当前缓冲区交给 `oxfmt_format`，[Oxfmt 适配器](crates/sidex-lsp/src/oxfmt.rs)通过标准输入传入文本。工作台把返回值应用为编辑操作，保留撤销能力。[Oxlint](src/vs/workbench/contrib/extensions/browser/oxlint.contribution.ts)通过 [LSP 命令](src-tauri/src/commands/lsp.rs)提供诊断和快速修复。

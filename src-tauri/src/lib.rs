@@ -422,8 +422,14 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
         .manage(startup::managed("auth", AuthState::new))
         .manage(startup::managed("updater-state", UpdateManagerState::new))
         .manage(startup::managed("marketplace", || Arc::new(commands::extensions::MarketplaceClientState::new())))
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                webview.state::<Arc<WatchStore>>().close_window(webview.label());
+            }
+        })
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<Arc<WatchStore>>().close_window(window.label());
                 window.state::<ExtensionHostPool>().close_window(window.label());
                 window.state::<Arc<TerminalStore>>().close_window(window.label());
                 window.state::<Arc<LspState>>().close_window(window.label().to_owned());
@@ -748,6 +754,7 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             commands::write_file_binary,
             commands::read_dir,
             commands::stat,
+            commands::stat_many,
             commands::mkdir,
             commands::remove,
             commands::rename,

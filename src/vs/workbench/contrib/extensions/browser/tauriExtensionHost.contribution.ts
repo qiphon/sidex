@@ -97,6 +97,7 @@ import {
 import { ProviderRequestQueue } from './providerRequestQueue.js';
 import { DocumentSyncQueue } from './documentSyncQueue.js';
 import { emit, listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { readEnabledExtensions, type IProfileExtension } from './desktopExtensionCatalog.js';
 import { ITerminalService, ITerminalGroupService, type ITerminalInstance } from '../../terminal/browser/terminal.js';
 import { INotificationService, NotificationPriority, Severity as _Severity } from '../../../../platform/notification/common/notification.js';
@@ -4191,11 +4192,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 		try {
 			const { listen } = await import('@tauri-apps/api/event');
-			const unlisten = await listen<{ watch_id: number; events: { path: string; kind: string; is_dir: boolean }[] }>('watch-batch', (event) => {
+			const unlisten = await listen<{ watch_id: number; events: { path: string; kind: string; is_dir: boolean }[] }>(`watch-batch:${getCurrentWindow().label}`, (event) => {
 				if (!this._connected) {
 					return;
 				}
-				// Tauri broadcasts batches for all windows and services.
+				// The window also receives batches for workbench file providers.
 				for (const [watcherId, watch] of this._activeWatches) {
 					if (watch.nativeId !== undefined && watch.nativeId === event.payload.watch_id) {
 						this._send({

@@ -7,6 +7,7 @@
 import { runtimeErrors } from '../../../../runtime-errors.js';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { URI } from '../../../base/common/uri.js';
 import { Emitter, Event } from '../../../base/common/event.js';
 import { Disposable, IDisposable, toDisposable } from '../../../base/common/lifecycle.js';
@@ -67,9 +68,9 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 	private readonly _onDidChangeFile = this._register(new Emitter<readonly IFileChange[]>());
 	readonly onDidChangeFile = this._onDidChangeFile.event;
 
-	private readonly _activeWatches = new Map<number, IDisposable>();
-	private _watchBatchUnlisten: UnlistenFn | undefined;
-	private _watchListenerRefCount = 0;
+	private readonly _watches = new Set<IDisposable>();
+	private readonly _activeWatches = new Set<number>();
+	private _watchListener: Promise<UnlistenFn> | undefined;
 
 	static toPath(resource: URI): string {
 		if (resource.scheme === 'vscode-file') {
@@ -109,13 +110,11 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 		}
 	}
 
-	private async _ensureWatchBatchListener(): Promise<void> {
-		if (this._watchBatchUnlisten) {
-			return;
-		}
-		this._watchBatchUnlisten = await listen<TauriWatchBatch>('watch-batch', event => {
+	private _ensureWatchBatchListener(): Promise<UnlistenFn> {
+		// Providers and the extension host share the window’s event channel.
+		return this._watchListener ??= listen<TauriWatchBatch>(`watch-batch:${getCurrentWindow().label}`, event => {
 			const batch = event.payload;
-			if (!batch?.events?.length) {
+			if (!batch?.events?.length || !this._activeWatches.has(batch.watch_id)) {
 				return;
 			}
 			const changes: IFileChange[] = [];
@@ -132,11 +131,56 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 		});
 	}
 
+	// Sorting the explorer by modification time requests all sibling stats in
+	// one turn. Batch just that turn, without caching metadata across edits.
+	private _pendingStats: { path: string; resolve: (stat: TauriFileStat) => void; reject: (error: unknown) => void }[] = [];
+
+	private _requestStat(path: string): Promise<TauriFileStat> {
+		return new Promise((resolve, reject) => {
+			this._pendingStats.push({ path, resolve, reject });
+			if (this._pendingStats.length === 1) {
+				queueMicrotask(() => this._flushStats());
+			}
+		});
+	}
+
+	private async _flushStats(): Promise<void> {
+		const pending = this._pendingStats;
+		this._pendingStats = [];
+		if (pending.length === 1) {
+			const { path, resolve, reject } = pending[0];
+			await invoke<TauriFileStat>('stat', { path }).then(resolve, reject);
+			return;
+		}
+		for (let i = 0; i < pending.length; i += 128) {
+			const batch = pending.slice(i, i + 128);
+			try {
+				const results = await invoke<({ Ok: TauriFileStat } | { Err: string })[]>('stat_many', {
+					paths: batch.map(item => item.path)
+				});
+				if (results.length !== batch.length) {
+					throw new Error('Incomplete file metadata batch');
+				}
+				results.forEach((result, index) => {
+					if ('Ok' in result) {
+						batch[index].resolve(result.Ok);
+					} else {
+						batch[index].reject(result.Err);
+					}
+				});
+			} catch (error) {
+				for (const item of batch) {
+					item.reject(error);
+				}
+			}
+		}
+	}
+
 	async stat(resource: URI): Promise<IStat> {
 		const path = await this.resolveFilePath(resource);
 		let raw: TauriFileStat;
 		try {
-			raw = await invoke<TauriFileStat>('stat', { path });
+			raw = await this._requestStat(path);
 		} catch (err) {
 			const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
 			const isNotFound = /no such file|not found|ENOENT/i.test(msg);
@@ -289,44 +333,50 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 	}
 
 	watch(resource: URI, opts: IWatchOptions): IDisposable {
+		if (this._store.isDisposed) {
+			return Disposable.None;
+		}
 		let watchId: number | undefined;
-		let disposed = false;
-
-		this._watchListenerRefCount++;
-		this._ensureWatchBatchListener().catch(() => {});
-
-		Promise.resolve(this.resolveFilePath(resource)).then(path => disposed ? undefined : invoke<number>('watch_start', {
-			paths: [path],
-			options: {
-				recursive: opts.recursive,
-				debounce_ms: 100,
-				ignore_patterns: opts.excludes.length > 0 ? opts.excludes : undefined
-			}
-		})).then(
-			id => {
-				if (id === undefined) {
-					return;
-				}
-				if (disposed) {
-					invoke('watch_stop', { id }).catch(() => {});
-					return;
-				}
-				watchId = id;
-			},
-			() => {}
-		);
-
-		return toDisposable(() => {
-			disposed = true;
-			this._watchListenerRefCount--;
+		const registration = toDisposable(() => {
+			this._watches.delete(registration);
 			if (watchId !== undefined) {
-				invoke('watch_stop', { id: watchId }).catch(() => {});
+				this._activeWatches.delete(watchId);
+				void invoke('watch_stop', { id: watchId }).catch(() => {});
 			}
-			if (this._watchListenerRefCount <= 0 && this._watchBatchUnlisten) {
-				this._watchBatchUnlisten();
-				this._watchBatchUnlisten = undefined;
-				this._watchListenerRefCount = 0;
+			if (this._watches.size === 0) {
+				const listener = this._watchListener;
+				this._watchListener = undefined;
+				void listener?.then(unlisten => unlisten()).catch(() => {});
 			}
 		});
+		this._watches.add(registration);
+
+		void Promise.all([this._ensureWatchBatchListener(), this.resolveFilePath(resource)]).then(async ([, path]) => {
+			if (!this._watches.has(registration)) {
+				return;
+			}
+			const id = await invoke<number>('watch_start', {
+				paths: [path],
+				options: {
+					recursive: opts.recursive,
+					debounce_ms: 100,
+					ignore_patterns: opts.excludes.length > 0 ? opts.excludes : undefined
+				}
+			});
+			if (!this._watches.has(registration)) {
+				await invoke('watch_stop', { id });
+				return;
+			}
+			watchId = id;
+			this._activeWatches.add(id);
+		}).catch(() => registration.dispose());
+		return registration;
+	}
+
+	override dispose(): void {
+		for (const watch of this._watches) {
+			watch.dispose();
+		}
+		super.dispose();
 	}
 }

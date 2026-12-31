@@ -119,13 +119,13 @@ async function createBridge(start, listen) {
     .replaceAll("import('@tauri-apps/api/core')", 'Promise.resolve(tauri)')
     .replaceAll("import('@tauri-apps/api/event')", 'Promise.resolve(tauri)'), { loader: 'ts' });
   const stopped = [], sent = [];
-  const Bridge = new Function('tauri', `${code}\nreturn Bridge;`)({
+  const Bridge = new Function('tauri', 'getCurrentWindow', `${code}\nreturn Bridge;`)({
     listen,
     invoke(command, params) {
       if (command === 'watch_start') return start(params);
       if (command === 'watch_stop') stopped.push(params.id);
     }
-  });
+  }, () => ({ label: 'workspace-2' }));
   return Object.assign(new Bridge(), {
     _ws: {}, _connected: true, _store: { isDisposed: false }, _nextId: () => 1,
     _send: message => sent.push(message), logService: { info() {}, warn() {} }, stopped, sent,
@@ -195,4 +195,11 @@ test('a Tauri event listener that resolves after workbench disposal is released'
   await first;
   expect(released).toBe(1);
   expect(bridge._tauriWatchUnlisten).toBeUndefined();
+});
+
+test('extension event channel is scoped to its window', async () => {
+  let event;
+  const bridge = await createBridge(() => 5, name => { event = name; return () => {}; });
+  await bridge._onStartFileWatch(11, ['/repo'], '**', true);
+  expect(event).toBe('watch-batch:workspace-2');
 });

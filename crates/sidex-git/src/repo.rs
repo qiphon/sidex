@@ -49,20 +49,33 @@ pub fn merge_in_progress(repo: &Path) -> bool {
 /// branch of the traversal. Do not follow directory symlinks or descend into
 /// common dependency/generated directories.
 pub fn find_git_repos(path: &Path, max_depth: usize) -> Vec<PathBuf> {
+    scan_repos(path, max_depth, false)
+}
+
+/// Return the same repository as the first sorted full-discovery result
+/// without walking sibling subtrees after the first match.
+pub fn find_first_git_repo(path: &Path, max_depth: usize) -> Option<PathBuf> {
+    scan_repos(path, max_depth, true).pop()
+}
+
+fn scan_repos(path: &Path, max_depth: usize, first_only: bool) -> Vec<PathBuf> {
     info!(
         "Searching for git repositories in {} with max depth: {max_depth}",
         path.display()
     );
     let mut repos = Vec::new();
+    if !path.is_dir() {
+        return repos;
+    }
     let mut pending = vec![(path.to_path_buf(), 0usize)];
     while let Some((directory, depth)) = pending.pop() {
-        if !directory.is_dir() {
-            continue;
-        }
         // A linked Git worktree has a .git file rather than a directory.
         if directory.join(".git").exists() {
             debug!("Found git repository at {}", directory.display());
             repos.push(directory);
+            if first_only {
+                break;
+            }
             continue;
         }
         if depth >= max_depth {
@@ -78,6 +91,7 @@ pub fn find_git_repos(path: &Path, max_depth: usize) -> Vec<PathBuf> {
                 continue;
             }
         };
+        let children = pending.len();
         for entry in entries.flatten() {
             if matches!(
                 entry.file_name().to_str(),
@@ -92,6 +106,11 @@ pub fn find_git_repos(path: &Path, max_depth: usize) -> Vec<PathBuf> {
             {
                 pending.push((entry.path(), depth + 1));
             }
+        }
+        if first_only {
+            // Path ordering compares components. Visit the smallest child
+            // first (the stack pops from the end), then its descendants.
+            pending[children..].sort_unstable_by(|a, b| b.0.cmp(&a.0));
         }
     }
     repos.sort();

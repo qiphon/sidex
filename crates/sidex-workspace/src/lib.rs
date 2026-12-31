@@ -16,6 +16,7 @@ pub mod path_util;
 pub mod search;
 pub mod timeline;
 pub mod trust;
+pub mod watch_sessions;
 pub mod watcher;
 pub mod workspace;
 

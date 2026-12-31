@@ -255,6 +255,82 @@ test('startup waits for matching language or command and respects the initial ed
   `);
 });
 
+test('workspace activation shares a live scan across initialization and startup, then rechecks after a miss', () => {
+  runHost(`
+    const root = fs.mkdtempSync(path.join(process.env.SIDEX_BUN_SHIM_DIR, 'android-'));
+    const plugins = ['a', 'b', 'c'].map(name => load(name, 'exports.activate = () => 1;', {
+      activationEvents: ['workspaceContains:**/{AndroidManifest.xml,settings.gradle.kts}'],
+    }));
+    const scan = Bun.Glob.prototype.scan;
+    let scans = 0;
+    Bun.Glob.prototype.scan = async function* (opts) {
+      scans++;
+      await tick();
+      yield* scan.call(this, opts);
+    };
+    send('initialize', {workspaceFolders: [root]});
+    const initial = await Promise.all(plugins.map(plugin => start(plugin.id)));
+    assert.ok(initial.every(reply => reply.result.deferred));
+    assert.equal(scans, 1);
+    fs.mkdirSync(path.join(root, '.hidden', 'src'), {recursive: true});
+    fs.writeFileSync(path.join(root, '.hidden', 'src', 'AndroidManifest.xml'), '');
+    const later = await Promise.all(plugins.map(plugin => start(plugin.id)));
+    assert.ok(later.every(reply => reply.result.activated));
+    assert.equal(scans, 2);
+    assert.ok(plugins.every(plugin => plugin.isActive));
+  `);
+});
+
+test('workspace activation tries cheap exact markers before recursive searches across roots', () => {
+  runHost(`
+    const dir = process.env.SIDEX_BUN_SHIM_DIR;
+    const roots = ['first', 'second'].map(name => fs.mkdtempSync(path.join(dir, name)));
+    fs.writeFileSync(path.join(roots[1], 'settings.gradle'), '');
+    const plugin = load('gradle', 'exports.activate = () => 1;', {
+      activationEvents: ['workspaceContains:**/*.java', 'workspaceContains:settings.gradle'],
+    });
+    let scans = 0;
+    Bun.Glob.prototype.scan = async function* () { scans++; };
+    send('initialize', {workspaceFolders: roots});
+    assert.equal((await start(plugin.id)).result.activated, true);
+    assert.ok(plugin.isActive);
+    assert.equal(scans, 0);
+  `);
+});
+
+test('workspace activation bounds recursive scans and discards removed roots even when reopened at the same path', () => {
+  runHost(`
+    const root = fs.mkdtempSync(path.join(process.env.SIDEX_BUN_SHIM_DIR, 'android-'));
+    const plugins = ['a', 'b', 'c', 'd'].map(name => load(name, 'exports.activate = () => 1;', {
+      activationEvents: ['workspaceContains:**/' + name + '.kt'],
+    }));
+    const blocker = Promise.withResolvers();
+    let active = 0, peak = 0, scans = 0, old = true;
+    Bun.Glob.prototype.scan = async function* () {
+      const stale = old;
+      scans++;
+      peak = Math.max(peak, ++active);
+      try {
+        await blocker.promise;
+        if (stale) yield 'old.kt';
+      } finally { active--; }
+    };
+    send('initialize', {workspaceFolders: [root]});
+    const initial = plugins.map(p => start(p.id));
+    await tick();
+    send('initialize', {workspaceFolders: []});
+    old = false;
+    send('initialize', {workspaceFolders: [root]});
+    const next = plugins.map(p => start(p.id));
+    blocker.resolve();
+    const replies = await Promise.all([...initial, ...next]);
+    assert.ok(replies.every(reply => reply.result.deferred));
+    assert.ok(plugins.every(p => !p.isActive));
+    assert.ok(peak > 0 && peak <= 2, 'peak searches: ' + peak);
+    assert.equal(scans, peak + plugins.length);
+  `);
+});
+
 test('workbench distinguishes startup and hot-install from explicit activation', async () => {
   const source = readFileSync('src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts', 'utf8');
   const methods = source.slice(source.indexOf('private _onHandshake('), source.indexOf('private _syncExtensionState('))

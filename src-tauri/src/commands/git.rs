@@ -77,11 +77,24 @@ fn file_status_str(s: sidex_git::status::FileStatus) -> &'static str {
     }
 }
 
+// The git crate runs subprocesses with Command::output. Do not hold the
+// async command executor while waiting for a large worktree or its history.
+async fn run_blocking<T: Send + 'static>(
+    path: String,
+    task: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    validate_path(&path)?;
+    tauri::async_runtime::spawn_blocking(move || task(Path::new(&path)))
+        .await
+        .map_err(|e| format!("Git operation failed: {e}"))?
+}
+
 #[tauri::command]
 pub async fn git_status(path: String) -> Result<GitStatus, String> {
-    validate_path(&path)?;
-    let repo = Path::new(&path);
+    run_blocking(path, read_status).await
+}
 
+fn read_status(repo: &Path) -> Result<GitStatus, String> {
     let branch = sidex_git::current_branch(repo).unwrap_or_else(|_| "HEAD".to_string());
 
     let entries = sidex_git::status::get_status(repo).map_err(git_err)?;
@@ -124,8 +137,10 @@ pub async fn git_diff(path: String, file: Option<String>, staged: bool) -> Resul
 
 #[tauri::command]
 pub async fn git_log(path: String, limit: Option<u32>) -> Result<Vec<GitLogEntry>, String> {
-    validate_path(&path)?;
-    let repo = Path::new(&path);
+    run_blocking(path, move |repo| read_log(repo, limit)).await
+}
+
+fn read_log(repo: &Path, limit: Option<u32>) -> Result<Vec<GitLogEntry>, String> {
     let count = limit.unwrap_or(50) as usize;
 
     let commits = sidex_git::log::get_log(repo, count).map_err(git_err)?;
@@ -229,8 +244,7 @@ pub async fn git_init(path: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn git_is_repo(path: String) -> Result<bool, String> {
-    validate_path(&path)?;
-    Ok(sidex_git::is_git_repo(Path::new(&path)))
+    run_blocking(path, |repo| Ok(sidex_git::is_git_repo(repo))).await
 }
 
 #[tauri::command]
@@ -352,10 +366,11 @@ pub async fn git_show(path: String, file: String, oid: Option<String>) -> Result
 
 #[tauri::command]
 pub async fn git_run(path: String, args: Vec<String>) -> Result<String, String> {
-    validate_path(&path)?;
-    let repo = Path::new(&path);
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    sidex_git::run(repo, &arg_refs).map_err(git_err)
+    run_blocking(path, move |repo| {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        sidex_git::run(repo, &arg_refs).map_err(git_err)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -561,11 +576,22 @@ pub async fn git_get_remotes(path: String) -> Result<Vec<RemoteInfo>, String> {
 /// Discover repository roots without blocking the async command executor.
 /// The existing frontend sends the depth as `max_depth`.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn git_find_repos(path: String, max_depth: Option<usize>) -> Result<Vec<String>, String> {
+pub async fn git_find_repos(
+    path: String,
+    max_depth: Option<usize>,
+    first_only: Option<bool>,
+) -> Result<Vec<String>, String> {
     validate_path(&path)?;
     let depth = max_depth.unwrap_or(3).min(10);
     tauri::async_runtime::spawn_blocking(move || {
-        sidex_git::find_git_repos(Path::new(&path), depth)
+        let repos = if first_only == Some(true) {
+            sidex_git::repo::find_first_git_repo(Path::new(&path), depth)
+                .into_iter()
+                .collect()
+        } else {
+            sidex_git::find_git_repos(Path::new(&path), depth)
+        };
+        repos
             .into_iter()
             .map(|repo| repo.to_string_lossy().into_owned())
             .collect()
