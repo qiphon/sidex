@@ -3,6 +3,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { startupSpan } from '../../../../../startup-log.js';
+import { TimeoutTimer } from '../../../../base/common/async.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
@@ -16,7 +17,7 @@ import { LocalToolExecutor, ILocalToolRequest, LOCAL_TOOLS_SUPPORTED } from './l
 import { SubagentRegistry, SubagentType, SUBAGENT_CONFIGS, getAllowedTools, buildSubagentPrompt } from './subagentTypes.js';
 import { IExplorerService } from '../../files/browser/files.js';
 import { resolveServerEndpoint, serverWsUrl, SERVER_RESTARTED_EVENT } from './localServer.js';
-import { readModelPreferences } from './modelPreferences.js';
+import { readEnabledProviderModels, readModelPreferences } from './modelPreferences.js';
 import { IndexRefreshController } from './indexRefreshController.js';
 import { IUpdateService } from '../../../../platform/update/common/update.js';
 import { IRecentEditTracker } from '../../sidexComplete/browser/recentEditTracker.js';
@@ -185,6 +186,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	private _availableModels: Array<{ id: string; name: string; provider: string; contextWindow?: number }> = [];
 	private _modelRequestGeneration = 0;
 	private _modelRefreshInFlight: Promise<void> | undefined;
+	private readonly _modelRetry = this._register(new TimeoutTimer());
 	private _sessionGitStatus: string | null = null;
 	private _gitStatusSent = false;
 	private _osInfo: { platform: string; arch: string; shell: string } | null = null;
@@ -1935,6 +1937,7 @@ ${prompt}`,
 	}
 
 	override dispose(): void {
+		this._modelRequestGeneration++;
 		this._indexRefresh.dispose();
 		if (this._reindexTimer) { clearTimeout(this._reindexTimer); }
 		if (this._reindexInterval) { clearInterval(this._reindexInterval); }
@@ -2077,33 +2080,42 @@ ${prompt}`,
 		}).catch(() => { /* not critical */ });
 	}
 
-	private _fetchServerInfo(): Promise<void> {
-		// The port is only known once the supervisor reports it; fetching before
-		// then goes to the default port and fails.
-		if (this._modelRefreshInFlight) { return this._modelRefreshInFlight; }
+	private _fetchServerInfo(attempt = 0): Promise<void> {
+		if (this._modelRefreshInFlight || this._store.isDisposed) { return this._modelRefreshInFlight ?? Promise.resolve(); }
+		this._modelRetry.cancel();
 		const generation = ++this._modelRequestGeneration;
-		const pending = resolveServerEndpoint().then(() => this._doFetchServerInfo(generation)).finally(() => {
+		const delay = [750, 2000][attempt];
+		const pending = resolveServerEndpoint().then(endpoint => {
+			const verifyLocally = delay === undefined && endpoint.running && !this.configurationService.getValue<string>('sidex.chat.serverUrl')?.trim();
+			return this._doFetchServerInfo(generation, verifyLocally);
+		}).then(retry => {
+			// The server can be listening before its first provider query succeeds.
+			// Retry just the catalog, without re-reading secrets or blocking send.
+			if (retry && delay !== undefined && generation === this._modelRequestGeneration) {
+				this._modelRetry.cancelAndSet(() => void this._fetchServerInfo(attempt + 1), delay);
+			}
+		}).finally(() => {
 			if (this._modelRefreshInFlight === pending) { this._modelRefreshInFlight = undefined; }
 		});
 		this._modelRefreshInFlight = pending;
 		return pending;
 	}
 
-	private _doFetchServerInfo(generation = ++this._modelRequestGeneration): Promise<void> {
+	private _doFetchServerInfo(generation = ++this._modelRequestGeneration, verifyLocally = false): Promise<boolean> {
 		const httpUrl = this._serverUrl.replace(/^ws/, 'http');
 		const tauriInvoke = (globalThis as { __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } }).__TAURI_INTERNALS__?.invoke;
 		return Promise.all([
 			fetch(httpUrl + '/v1/models').then(r => {
 				if (r.ok) { return r.json(); }
 				console.warn(`[SideX-AI] model catalog HTTP status=${r.status}`);
-				return [];
+				return undefined;
 			}).catch(() => {
 				console.warn('[SideX-AI] model catalog request failed');
-				return [];
+				return undefined;
 			}),
 			readModelPreferences(tauriInvoke),
-		]).then(([allModels, { names, enabled, defaultId }]) => {
-			if (generation !== this._modelRequestGeneration) { return; }
+		]).then(async ([allModels, { names, enabled, defaultId }]) => {
+			if (generation !== this._modelRequestGeneration) { return false; }
 
 			let models = ((Array.isArray(allModels) ? allModels : []) as Array<{ id: string; name: string; provider: string; default?: boolean; context_window?: number; contextWindow?: number }>).filter(m => m && typeof m.id === 'string' && m.id.length > 0).map(m => ({
 				id: m.id,
@@ -2126,6 +2138,14 @@ ${prompt}`,
 			if (enabled) {
 				const allowed = new Set(enabled);
 				models = models.filter(m => allowed.has(m.id));
+				// A healthy local server can return an empty list when its own
+				// provider discovery fails. Verify access independently before
+				// showing any saved IDs. Never substitute for a down or custom server.
+				if (!models.length && verifyLocally && tauriInvoke && Array.isArray(allModels)) {
+					const live = await readEnabledProviderModels(tauriInvoke, enabled);
+					if (generation !== this._modelRequestGeneration) { return false; }
+					models = live.map(m => ({ ...m, contextWindow: contextWindowForModel(m.id) }));
+				}
 			}
 			const available = new Set(models.map(m => m.id));
 			this._newChatModel = defaultId && available.has(defaultId)
@@ -2141,6 +2161,7 @@ ${prompt}`,
 			}
 			console.info(`[SideX-AI] model catalog ready count=${models.length} selected=${!!this._serverModel}`);
 			this._onDidChangeModels.fire(models);
+			return models.length === 0 && !!enabled?.length;
 		});
 	}
 }

@@ -288,3 +288,17 @@ test('missing sidecar error survives port-zero resolution and clears stale runni
 	assert.equal(stopped.port, 54321);
 	assert.equal((await mod.resolveServerEndpoint()).running, true);
 });
+
+test('an endpoint request started before unlocking cannot replace the restarted endpoint', async () => {
+	const mod = await loadModule();
+	installWindow();
+	let finishOld!: (ep: IServerEndpoint) => void;
+	const old = new Promise<IServerEndpoint>(resolve => { finishOld = resolve; });
+	const fresh = endpoint({ port: 8343, wsUrl: 'ws://127.0.0.1:8343', httpUrl: 'http://127.0.0.1:8343' });
+	installInvoke(async cmd => cmd === 'server_restart' ? fresh : old);
+	const stale = mod.resolveServerEndpoint();
+	await mod.restartServer();
+	finishOld(endpoint({ running: false }));
+	await stale;
+	assert.deepEqual(mod.getServerEndpoint(), fresh);
+});

@@ -130,18 +130,19 @@ export function resolveServerEndpoint(): Promise<IServerEndpoint> {
 	if (!invoke) {
 		return Promise.resolve(cached);
 	}
-	inFlight = invoke('server_endpoint')
+	const pending = invoke('server_endpoint')
 		.then(result => {
-			applyEndpoint(result);
+			if (inFlight === pending) { applyEndpoint(result); }
 			return cached;
 		})
 		// Leave `resolved`/`settled` untouched: a rejected IPC call isn't an
 		// answer, just a reason to try again next time.
 		.catch(() => cached)
 		.finally(() => {
-			inFlight = null;
+			if (inFlight === pending) { inFlight = null; }
 		});
-	return inFlight;
+	inFlight = pending;
+	return pending;
 }
 
 /**
@@ -155,7 +156,10 @@ export async function restartServer(): Promise<IServerEndpoint> {
 	}
 	let restarted = false;
 	try {
-		applyEndpoint(await invoke('server_restart'));
+		const endpoint = await invoke('server_restart');
+		// An earlier endpoint query belongs to the process that just stopped.
+		inFlight = null;
+		applyEndpoint(endpoint);
 		restarted = true;
 		// The supervisor reserves a port before spawning the process. Give
 		// it a bounded head start so the first catalog fetch and socket do

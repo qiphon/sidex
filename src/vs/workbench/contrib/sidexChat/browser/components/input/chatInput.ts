@@ -559,6 +559,7 @@ export class ChatInput extends Component {
 			const isOpening = !modelMenu.classList.contains('visible');
 			modelMenu.classList.toggle('visible');
 			if (isOpening) {
+				if (!this._modelCatalog.length) { this._chatService.refreshModels(); }
 				// Close other popovers/menus
 				this._modeMenu.classList.remove('visible');
 				contextPopover.classList.remove('visible');

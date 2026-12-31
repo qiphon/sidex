@@ -153,11 +153,13 @@ impl SecretStorage {
         if !pending.is_empty() {
             let results = load(&pending);
             for ((key, revision), result) in pending.into_iter().zip(versions).zip(results) {
-                let value = match result {
-                    Ok(value) => Some(Zeroizing::new(value)),
-                    Err(StorageError::Locked | StorageError::Busy) => None,
-                    Err(_) => continue,
-                };
+                // An indexed provider key can appear absent while the login
+                // keychain is unavailable. Keep it eligible for silent retry
+                // and explicit unlock instead of falling back to a CLI login.
+                let value = result
+                    .ok()
+                    .map(Zeroizing::new)
+                    .filter(|v| !v.trim().is_empty());
                 access.insert(key.to_owned(), Access { revision, value });
             }
         }
@@ -251,7 +253,8 @@ impl SecretStorage {
             access.remove(key);
             return Ok(String::from_utf8(bytes).ok());
         }
-        if let Some(entry) = access.get(key).filter(|entry| entry.revision == revision) {
+        let cached = access.get(key).filter(|entry| entry.revision == revision);
+        if let Some(entry) = cached {
             if let Some(value) = &entry.value {
                 return Ok(Some(value.to_string()));
             }
@@ -259,9 +262,13 @@ impl SecretStorage {
                 return Err(StorageError::Locked);
             }
         }
+        // Silent provider reads can also happen on demand if preload was
+        // skipped. Keep the marker through failed interactive retries, but
+        // preserve normal missing-entry semantics for other secrets.
+        let retryable = !interactive || cached.is_some();
         access.remove(key);
         match load(interactive) {
-            Ok(value) => {
+            Ok(value) if !retryable || !value.trim().is_empty() => {
                 access.insert(
                     key.into(),
                     Access {
@@ -271,7 +278,9 @@ impl SecretStorage {
                 );
                 Ok(Some(value))
             }
-            Err(StorageError::Locked | StorageError::Busy) => {
+            Err(StorageError::Keyring(keyring::Error::NoEntry)) if !retryable => Ok(None),
+            Err(err) if !retryable => Err(err),
+            _ => {
                 access.insert(
                     key.into(),
                     Access {
@@ -281,8 +290,6 @@ impl SecretStorage {
                 );
                 Err(StorageError::Locked)
             }
-            Err(StorageError::Keyring(keyring::Error::NoEntry)) => Ok(None),
-            Err(err) => Err(err),
         }
     }
 
@@ -480,6 +487,66 @@ mod access_tests {
             .execute("INSERT INTO secret_index VALUES (?1, NULL, 1)", [API])
             .unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn indexed_keys_unavailable_during_preload_can_recover_without_another_prompt() {
+        for failure in [
+            Err(
+                keyring::Error::NoStorageAccess(Box::new(std::io::Error::other("unavailable")))
+                    .into(),
+            ),
+            Err(keyring::Error::NoEntry.into()),
+            Ok(" ".to_string()),
+        ] {
+            let (_dir, store) = indexed();
+            store.preload_with(&[API], |_| vec![failure]).unwrap();
+            assert!(store.needs_unlock(API));
+            assert!(store.retry_locked_with(API, |interactive| {
+                assert!(!interactive);
+                Ok("recovered".into())
+            }));
+            assert_eq!(store.get_silent(API).unwrap().as_deref(), Some("recovered"));
+        }
+    }
+
+    #[test]
+    fn an_unavailable_indexed_key_stays_retryable_after_an_unsuccessful_unlock() {
+        let (_dir, store) = indexed();
+        let absent = |_| Err(keyring::Error::NoEntry.into());
+        let _ = store.read_with(API, false, absent);
+        assert!(store.needs_unlock(API));
+        let _ = store.read_with(API, true, absent);
+        assert!(store.needs_unlock(API));
+        let _ = store.read_with(API, true, |_| Ok(String::new()));
+        assert!(store.needs_unlock(API));
+        assert_eq!(
+            store
+                .read_with(API, true, |_| Ok("restored".into()))
+                .unwrap()
+                .as_deref(),
+            Some("restored")
+        );
+        assert!(!store.needs_unlock(API));
+    }
+
+    #[test]
+    fn missing_extension_secrets_still_return_none_after_a_cancelled_read() {
+        let (_dir, store) = indexed();
+        store
+            .db
+            .lock()
+            .execute("INSERT INTO secret_index VALUES ('extension', NULL, 1)", [])
+            .unwrap();
+        assert!(store
+            .read_with("extension", true, |_| Err(StorageError::Locked))
+            .is_err());
+        assert_eq!(
+            store
+                .read_with("extension", true, |_| Err(keyring::Error::NoEntry.into()))
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

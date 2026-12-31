@@ -34,3 +34,26 @@ export async function readModelPreferences(invoke?: ModelInvoke | null) {
 	const defaultId = typeof saved === 'string' && enabled?.includes(saved) ? saved : enabled?.[0];
 	return { names, enabled, defaultId, general };
 }
+
+/**
+ * Verify saved selections through the same native, live catalog as Settings.
+ * Never infer access from saved model names, a CLI login or a locked key.
+ */
+export async function readEnabledProviderModels(invoke: ModelInvoke, enabled: readonly string[]) {
+	if (!enabled.length) { return []; }
+	const allowed = new Set(enabled);
+	const statuses = await invoke('providers_status').catch(() => undefined);
+	if (!Array.isArray(statuses)) { return []; }
+
+	const providers = statuses.filter((p): p is { id: string } =>
+		p?.enabled === true && p.configured === true && p.source === 'settings' && p.requiresUnlock === false
+		&& typeof p.id === 'string' && enabled.some(id => id.startsWith(p.id + '/')));
+	const results = await Promise.all(providers.map(async ({ id: provider }) => {
+		const live = await invoke('providers_list_models', { provider }).catch(() => undefined);
+		if (!Array.isArray(live)) { return []; }
+		return live.filter((m): m is { id: string; name?: string } =>
+			typeof m?.id === 'string' && m.id.startsWith(provider + '/') && allowed.has(m.id))
+			.map(m => ({ id: m.id, name: m.name || m.id, provider }));
+	}));
+	return results.flat();
+}

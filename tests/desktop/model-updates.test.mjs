@@ -40,6 +40,9 @@ async function withModels(check, locked = false) {
           return;
         }
         if (cmd === 'server_endpoint') return {running:true, port:7433, wsUrl:'ws://127.0.0.1:7433', httpUrl:'http://127.0.0.1:7433'};
+        if (cmd === 'providers_status' && locked === 'openai') {
+          return [{id:'openai',label:'OpenAI',enabled:true,configured:true,source:'settings',requiresUnlock:window.locked}];
+        }
         if (cmd === 'providers_status') return [{id:'test',label:'Test API',enabled:true,configured:true,source:'settings',requiresUnlock:window.locked}];
         if (cmd === 'providers_catalog') return [{id:'test',label:'Test API',defaultBaseUrl:'https://example.invalid/',envVars:[],consoleUrl:'',keyless:false}];
         if (cmd === 'providers_retry_locked') {
@@ -193,3 +196,73 @@ test('startup retries a temporarily unavailable Keychain without waiting for a f
   await page.waitForFunction(() => document.querySelector('.sc-model-menu-item.active')?.dataset.modelId === 'test/a', null, {timeout:3000});
   expect(await page.evaluate(() => [window.unlockCalls,window.silentRetries,window.checks])).toEqual([[],1,1]);
 }, 'transient'), 30000);
+
+test('a temporarily empty live catalog after unlocking recovers the enabled default without another restart', () => withModels(async page => {
+  const unlock = page.locator('.sc-model-updates').getByRole('button', { name:'立即解锁' });
+  await unlock.waitFor({timeout:5000});
+  await page.evaluate(() => {
+    window.allowKeychain = true;
+    window.catalogRequests = 0;
+    const fetch = window.fetch;
+    window.fetch = (input, ...args) => {
+      if (window.restarts && String(input).endsWith('/v1/models') && ++window.catalogRequests === 1) {
+        return Promise.resolve(Response.json([]));
+      }
+      return fetch(input, ...args);
+    };
+  });
+  await unlock.click();
+  await page.waitForFunction(() => document.querySelector('.sc-model-menu-item.active')?.dataset.modelId === 'test/a', null, {timeout:6000});
+  expect(await page.evaluate(() => [window.unlockCalls, window.restarts, window.settings['sidex.models.enabled']])).toEqual([['test'],1,['test/b','test/a']]);
+  expect(await page.locator('.sc-model-menu-item[data-model-id]').count()).toBe(2);
+}, true), 30000);
+
+test('opening an empty picker after catalog retries have stopped can recover without reading the keychain again', () => withModels(async page => {
+  const unlock = page.locator('.sc-model-updates').getByRole('button', {name:'立即解锁'});
+  await unlock.waitFor({timeout:5000});
+  await page.evaluate(() => {
+    window.allowKeychain = true;
+    window.catalogRequests = 0;
+    const fetch = window.fetch;
+    window.fetch = (input, ...args) => {
+      if (window.restarts && String(input).endsWith('/v1/models') && !window.catalogReady) {
+        window.catalogRequests++;
+        return Promise.resolve(new Response(null, {status:503}));
+      }
+      return fetch(input, ...args);
+    };
+  });
+  await unlock.click();
+  await page.waitForFunction(() => window.catalogRequests > 0);
+  await page.waitForTimeout(4000);
+  expect(await page.locator('.sc-model-btn').textContent()).toContain('No model available');
+  await page.evaluate(() => { window.catalogReady = true; });
+  await page.locator('.sc-model-btn').click();
+  await page.locator('.sc-model-menu-item.active[data-model-id="test/a"]').waitFor({timeout:2000});
+  expect(await page.evaluate(() => [window.catalogRequests, window.unlockCalls, window.restarts])).toEqual([3,['test'],1]);
+}, true), 30000);
+
+test('after OpenAI unlock a persistently empty local catalog recovers only enabled IDs verified by the provider', () => withModels(async page => {
+  const unlock = page.locator('.sc-model-updates').getByRole('button', {name:'立即解锁'});
+  await unlock.waitFor({timeout:5000});
+  await page.evaluate(() => {
+    window.allowKeychain = true;
+    window.settings['sidex.models.enabled'] = ['openai/removed','openai/active'];
+    window.settings['sidex.general.defaultModel'] = 'openai/active';
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (cmd, args, options) => {
+      if (cmd === 'providers_list_models' && args.provider === 'openai') {
+        return [{id:'openai/active',name:'Active'}, {id:'openai/disabled',name:'Disabled'}];
+      }
+      return invoke(cmd, args, options);
+    };
+    const fetch = window.fetch;
+    window.fetch = (input, ...args) => String(input).endsWith('/v1/models')
+      ? Promise.resolve(Response.json([])) : fetch(input, ...args);
+  });
+  await unlock.click();
+  await page.locator('.sc-model-menu-item.active[data-model-id="openai/active"]').waitFor({state:'attached',timeout:7000});
+  expect(await page.locator('.sc-model-menu-item[data-model-id]').count()).toBe(1);
+  expect(await page.evaluate(() => [window.unlockCalls.length, window.restarts])).toEqual([1,1]);
+  expect(await page.evaluate(() => window.unlockCalls)).toEqual(['openai']);
+}, 'openai'), 30000);

@@ -130,3 +130,27 @@ test('unavailable or disabled defaults fall back in enabled order and read legac
   await chat._doFetchServerInfo();
   assert.equal(chat._serverModel, 'p/a');
 });
+
+test('native model recovery asks only enabled, unlocked saved providers and intersects live IDs with user choices', async () => {
+  const { readEnabledProviderModels } = await import('../../src/vs/workbench/contrib/sidexChat/browser/modelPreferences.ts');
+  const requested = [];
+  const invoke = async (cmd, args) => {
+    if (cmd === 'providers_status') {
+      const active = {source:'settings',enabled:true,configured:true,requiresUnlock:false};
+      return [
+        {...active,id:'openai'}, {...active,id:'locked',requiresUnlock:true},
+        {...active,id:'off',enabled:false}, {...active,id:'missing',configured:false},
+        {...active,id:'unrelated'}, {...active,id:'other',source:'env'}
+      ];
+    }
+    assert.equal(cmd, 'providers_list_models');
+    requested.push(args.provider);
+    return [{id:'openai/active', name:'Active'}, {id:'openai/disabled'}, {id:'off/model'}];
+  };
+  const selection = ['openai/active','openai/stale','locked/model','off/model','missing/model','other/model'];
+  assert.deepEqual(await readEnabledProviderModels(invoke, selection), [{id:'openai/active',name:'Active',provider:'openai'}]);
+  assert.deepEqual(requested, ['openai']);
+  assert.deepEqual(await readEnabledProviderModels(async () => { throw new Error('unavailable'); }, selection), []);
+  assert.deepEqual(await readEnabledProviderModels(invoke, []), []);
+  assert.deepEqual(requested, ['openai']);
+});
