@@ -72,3 +72,17 @@ test('desktop bundles keep all host scripts together and release lookup avoids b
   assert.match(resolver, /#\[cfg\(debug_assertions\)\]\s*\{[^}]*CARGO_MANIFEST_DIR/);
   assert.match(resolver, /Resources/);
 });
+
+test('CLI windows launch the physical executable and desktop consumers share bundle resolution', () => {
+  const read = file => fs.readFileSync('src-tauri/src/' + file, 'utf8');
+  const main = read('main.rs');
+  const spawn = main.slice(main.indexOf('fn spawn_desktop'), main.indexOf('fn launched_from_shell'));
+  assert.match(spawn, /canonicalize\(\)\?/);
+  assert.ok(spawn.indexOf('canonicalize') < spawn.indexOf('Command::new'));
+  for (const file of ['commands/extension_platform.rs', 'commands/backup.rs', 'commands/terminal.rs', 'server.rs']) {
+    assert.doesNotMatch(read(file), /BaseDirectory::Resource|\.resource_dir\(\)/, file);
+  }
+  const platform = read('commands/extension_platform.rs');
+  assert.match(platform, /extension-host\/typescript\/lib\/tsserver\.js/);
+  assert.match(platform, /#\[cfg\(debug_assertions\)\][^#]*node_modules\/typescript\/lib\/tsserver\.js/);
+});

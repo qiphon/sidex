@@ -11,7 +11,12 @@ use std::{
 const DESKTOP_CHILD: &str = "--sidex-desktop-child";
 
 fn spawn_desktop(args: &[String]) -> std::io::Result<()> {
-    let mut child = Command::new(std::env::current_exe()?);
+    let executable = std::env::current_exe()?;
+    // Tauri records the launch path before main and rejects macOS symlinks.
+    // Start the child inside the real .app, preserving the shell's working directory.
+    #[cfg(target_os = "macos")]
+    let executable = executable.canonicalize()?;
+    let mut child = Command::new(executable);
     child.arg(DESKTOP_CHILD).args(args);
     child
         .stdin(Stdio::null())

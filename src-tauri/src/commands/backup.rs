@@ -43,13 +43,8 @@ type RuntimeState = Arc<Mutex<BackupRuntime>>;
 pub fn initialize(app: &AppHandle, root: PathBuf) {
     let vault = sidex_auth::storage::BackupKeyring::new(super::secrets::database_path());
     let mut backup = BackupRuntime::new(root, Box::new(KeyringVault(vault)));
-    let mut bundled = vec![super::extension_platform::resolve_builtin_extensions_dir(
-        app,
-    )];
-    if let Ok(wasm) = app.path().resolve(
-        "extension-host/wasm-extensions",
-        tauri::path::BaseDirectory::Resource,
-    ) {
+    let mut bundled = vec![super::extension_platform::resolve_builtin_extensions_dir(app)];
+    if let Some(wasm) = super::extension_platform::bundled_wasm_dir(app) {
         bundled.push(wasm);
     }
     backup.set_extension_sources(

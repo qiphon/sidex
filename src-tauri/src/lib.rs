@@ -1,6 +1,7 @@
 mod app_dirs;
 pub mod cli;
 mod commands;
+mod desktop_resources;
 mod server;
 mod startup;
 

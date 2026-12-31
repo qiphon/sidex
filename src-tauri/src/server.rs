@@ -224,7 +224,7 @@ fn free_port() -> Result<u16, String> {
 /// and `PATH` let people run their own build, and the repo-relative paths keep
 /// `tauri dev` working without an install step.
 fn find_server_binary(app: &AppHandle) -> Option<PathBuf> {
-    if let Ok(resource_dir) = app.path().resource_dir() {
+    if let Ok(resource_dir) = crate::desktop_resources::resource_dir(app) {
         let platform = if cfg!(target_os = "macos") { "darwin" } else if cfg!(windows) { "win32" } else { "linux" };
         let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
         let root = resource_dir.join("ai-server");

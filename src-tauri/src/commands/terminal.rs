@@ -620,10 +620,7 @@ pub struct ShellInfo {
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 pub fn get_shell_integration_dir(app: tauri::AppHandle) -> Result<String, String> {
-    let resource_dir = app
-        .path()
-        .resource_dir()
-        .map_err(|e| format!("Failed to get resource dir: {e}"))?;
+    let resource_dir = crate::desktop_resources::resource_dir(&app)?;
     let scripts_dir = resource_dir.join("shell-integration");
     Ok(scripts_dir.to_string_lossy().to_string())
 }
@@ -638,10 +635,7 @@ pub fn setup_zsh_dotdir(app: tauri::AppHandle) -> Result<String, String> {
     let zdotdir = data_dir.join("zsh-integration");
     std::fs::create_dir_all(&zdotdir).map_err(|e| format!("Failed to create zdotdir: {e}"))?;
 
-    let resource_dir = app
-        .path()
-        .resource_dir()
-        .map_err(|e| format!("Failed to get resource dir: {e}"))?;
+    let resource_dir = crate::desktop_resources::resource_dir(&app)?;
     let scripts_dir = resource_dir.join("shell-integration");
 
     let zshrc_content = format!(

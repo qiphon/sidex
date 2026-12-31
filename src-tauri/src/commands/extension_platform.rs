@@ -277,22 +277,10 @@ pub fn user_data_dir() -> PathBuf {
 
 pub fn resolve_server_script(app: &AppHandle) -> Result<PathBuf, String> {
     const SCRIPT: &str = "extension-host/server.cjs";
-    let resource = app.path().resource_dir().map(|dir| dir.join(SCRIPT));
+    let resource = crate::desktop_resources::resource_dir(app).map(|dir| dir.join(SCRIPT));
     if let Ok(path) = &resource {
         if path.is_file() {
             return Ok(path.clone());
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(contents) = exe.parent().and_then(Path::parent) {
-            if contents.ends_with("Contents") {
-                let script = contents.join("Resources").join(SCRIPT);
-                if script.is_file() {
-                    return Ok(script);
-                }
-            }
         }
     }
 
@@ -304,14 +292,18 @@ pub fn resolve_server_script(app: &AppHandle) -> Result<PathBuf, String> {
         }
     }
 
-    resource.map_err(|err| format!("cannot resolve extension host resources: {err}"))
+    // In a macOS bundle the host must be under Contents/Resources, never the workspace.
+    let path = resource.map_err(|err| format!("Cannot locate {SCRIPT}. {err}"))?;
+    Err(format!(
+        "Extension host script missing at {}. Please reinstall SideX.",
+        path.display()
+    ))
 }
 
 pub fn resolve_builtin_extensions_dir(app: &AppHandle) -> PathBuf {
-    let resource_extensions = app
-        .path()
-        .resolve("extensions", tauri::path::BaseDirectory::Resource)
-        .ok();
+    let resource_extensions = crate::desktop_resources::resource_dir(app)
+        .ok()
+        .map(|dir| dir.join("extensions"));
 
     if cfg!(debug_assertions) && !resource_extensions.as_ref().is_some_and(|p| p.exists()) {
         return PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("extensions");
@@ -332,10 +324,32 @@ pub(super) fn desktop_runtime_dir(app: &AppHandle) -> Option<PathBuf> {
         "aarch64" => "arm64",
         _ => return None,
     };
-    app.path().resolve(
-        format!("extension-host/runtime/{platform}-{arch}"),
-        tauri::path::BaseDirectory::Resource,
-    ).ok()
+    let root = crate::desktop_resources::resource_dir(app).ok()?;
+    Some(root.join(format!("extension-host/runtime/{platform}-{arch}")))
+}
+
+fn resolve_tsserver_script(app: &AppHandle) -> Option<PathBuf> {
+    const SCRIPT: &str = "extension-host/typescript/lib/tsserver.js";
+    if let Ok(dir) = crate::desktop_resources::resource_dir(app) {
+        let script = dir.join(SCRIPT);
+        if script.is_file() {
+            return Some(script);
+        }
+    }
+
+    // Dev builds can run before postbuild has staged TypeScript.
+    #[cfg(debug_assertions)]
+    {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        [
+            root.join(SCRIPT),
+            root.join("../node_modules/typescript/lib/tsserver.js"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+    }
+    #[cfg(not(debug_assertions))]
+    None
 }
 
 fn resolve_bun_runtime(app: &AppHandle) -> Option<ResolvedNode> {
@@ -371,7 +385,8 @@ pub fn resolve_extension_runtime(app: &AppHandle) -> Result<ResolvedNode, String
 fn extension_source(app: &AppHandle, path: &Path) -> (String, bool) {
     let builtin_dir = resolve_builtin_extensions_dir(app);
     let user_dir = user_extensions_dir();
-    if path.starts_with(&builtin_dir) || bundled_wasm_dir(app).is_some_and(|dir| {
+    let builtin = !builtin_dir.as_os_str().is_empty() && path.starts_with(&builtin_dir);
+    if builtin || bundled_wasm_dir(app).is_some_and(|dir| {
         path.starts_with(dir.canonicalize().map(|p| dunce::simplified(&p).to_path_buf()).unwrap_or(dir))
     }) {
         ("builtin".to_string(), true)
@@ -464,8 +479,9 @@ pub fn read_extension_manifest(
     })
 }
 
-fn bundled_wasm_dir(app: &AppHandle) -> Option<PathBuf> {
-    app.path().resolve("extension-host/wasm-extensions", tauri::path::BaseDirectory::Resource).ok()
+pub(super) fn bundled_wasm_dir(app: &AppHandle) -> Option<PathBuf> {
+    let root = crate::desktop_resources::resource_dir(app).ok()?;
+    Some(root.join("extension-host/wasm-extensions"))
 }
 
 fn extension_search_paths(app: &AppHandle) -> Vec<PathBuf> {
@@ -767,16 +783,7 @@ pub async fn extension_platform_bootstrap(
     // Both services use the same Bun executable. Probe once per bootstrap.
     let ts_runtime = node.as_ref();
     log::info!(target: "sidex_navigation", "[ExtPlatform] Bun probe complete host_available={} typescript_available={} elapsed_ms={}", node.is_some(), ts_runtime.is_some(), started.elapsed().as_millis());
-    let bundled_tsserver = app.path().resolve(
-        "extension-host/typescript/lib/tsserver.js", tauri::path::BaseDirectory::Resource,
-    ).ok().filter(|p|p.is_file()).or_else(|| {
-        // In tauri dev the frontend postbuild has not populated bundle resources.
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        [
-            root.join("extension-host/typescript/lib/tsserver.js"),
-            root.join("../node_modules/typescript/lib/tsserver.js"),
-        ].into_iter().find(|p| p.is_file())
-    });
+    let bundled_tsserver = resolve_tsserver_script(&app);
     let node_path = ts_runtime.map(|n|PathBuf::from(&n.path));
     let ts_kind = ts_runtime.map(|n|n.kind).unwrap_or_default();
     let typescript_runtime = ts_runtime.map_or("unavailable", |runtime| runtime.kind.as_str());
