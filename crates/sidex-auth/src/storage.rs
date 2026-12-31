@@ -8,7 +8,6 @@
 use std::{collections::HashMap, path::PathBuf};
 
 use parking_lot::Mutex;
-#[cfg(any(target_os = "macos", test))]
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection};
 use zeroize::Zeroizing;
@@ -44,54 +43,18 @@ pub enum StorageError {
 }
 
 struct Access {
-    #[cfg(any(target_os = "macos", test))]
     revision: i64,
-    // None marks a credential waiting for an explicit unlock.
+    // None means locked for indexed secrets, or a confirmed missing backup item.
     value: Option<Zeroizing<String>>,
 }
 
-// SecKeychainSetUserInteractionAllowed is process-wide. Other Keychain
-// operations (including backups) must not run inside the silent read scope.
-#[cfg(target_os = "macos")]
-static KEYRING: Mutex<()> = Mutex::new(());
-
-pub fn with_keyring<T>(operation: impl FnOnce() -> T) -> T {
-    #[cfg(target_os = "macos")]
-    let _guard = KEYRING.lock();
-    operation()
-}
-
-/// Read a backup vault entry without waiting for an unrelated permission dialog.
-#[cfg(target_os = "macos")]
-pub fn read_keyring_silent(entry: &keyring::Entry) -> Result<String, StorageError> {
-    let _guard = KEYRING
-        .try_lock_for(std::time::Duration::from_millis(250))
-        .ok_or(StorageError::Busy)?;
-    read_keychain(entry, false)
-}
-
-#[cfg(target_os = "macos")]
-fn read_keychain(entry: &keyring::Entry, interactive: bool) -> Result<String, StorageError> {
-    use security_framework::os::macos::keychain::SecKeychain;
-    let _quiet = if !interactive
-        && SecKeychain::user_interaction_allowed().map_err(|_| StorageError::Locked)?
-    {
-        Some(SecKeychain::disable_user_interaction().map_err(|_| StorageError::Locked)?)
-    } else {
-        None
-    };
-    match entry.get_password() {
-        Ok(value) => Ok(value),
-        Err(keyring::Error::PlatformFailure(err))
-            if err
-                .downcast_ref::<security_framework::base::Error>()
-                .is_some_and(|e| matches!(e.code(), -25308 | -25315 | -25293 | -128)) =>
-        {
-            Err(StorageError::Locked)
-        }
-        Err(err) => Err(err.into()),
-    }
-}
+#[path = "keychain.rs"]
+mod keychain;
+pub use keychain::{
+    claude_keychain_login, claude_keychain_present, forget_claude_login, with_silent_reads,
+    BackupKeyring,
+};
+use keychain::{read_keychain, with_keyring};
 
 pub struct SecretStorage {
     access: Mutex<HashMap<String, Access>>,
@@ -149,13 +112,63 @@ impl SecretStorage {
             .is_some_and(|a| a.value.is_none())
     }
 
+    /// Build one startup request from the local index. Exclude
+    /// plaintext settings and disabled providers.
+    pub fn preload(&self, keys: &[&str]) -> Result<(), StorageError> {
+        self.preload_with(keys, |slots| keychain::read_batch(SERVICE_NAME, slots))
+    }
+
+    fn preload_with(
+        &self,
+        keys: &[&str],
+        load: impl FnOnce(&[&str]) -> Vec<Result<String, StorageError>>,
+    ) -> Result<(), StorageError> {
+        if !self.use_keyring {
+            return Ok(());
+        }
+        // Startup already owns the silent Keychain scope. Never wait on a
+        // concurrent interactive read holding the cache in the opposite order.
+        let mut access = self.access.try_lock().ok_or(StorageError::Busy)?;
+        let mut revisions = {
+            let db = self.db.lock();
+            let mut stmt =
+                db.prepare("SELECT key, updated_at FROM secret_index WHERE fallback IS NULL")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            rows.collect::<Result<HashMap<_, _>, _>>()?
+        };
+        let mut pending = Vec::new();
+        let mut versions = Vec::new();
+        for &key in keys {
+            let Some(revision) = revisions.remove(key) else {
+                continue;
+            };
+            if access.get(key).is_some_and(|a| a.revision == revision) {
+                continue;
+            }
+            pending.push(key);
+            versions.push(revision);
+        }
+        if !pending.is_empty() {
+            let results = load(&pending);
+            for ((key, revision), result) in pending.into_iter().zip(versions).zip(results) {
+                let value = match result {
+                    Ok(value) => Some(Zeroizing::new(value)),
+                    Err(StorageError::Locked | StorageError::Busy) => None,
+                    Err(_) => continue,
+                };
+                access.insert(key.to_owned(), Access { revision, value });
+            }
+        }
+        Ok(())
+    }
+
     /// Recheck an earlier denial without showing UI. Only the caller that
     /// actually recovered a key needs to reload the local model server.
     pub fn retry_locked_silent(&self, key: &str) -> bool {
         #[cfg(target_os = "macos")]
-        return self.retry_locked_with(key, |allow| {
-            with_keyring(|| read_keychain(&keyring_entry(key)?, allow))
-        });
+        return self.retry_locked_with(key, |allow| read_keychain(&keyring_entry(key)?, allow));
 
         #[cfg(not(target_os = "macos"))]
         {
@@ -208,25 +221,11 @@ impl SecretStorage {
         if !self.use_keyring {
             return self.get_plain(key);
         }
-        #[cfg(target_os = "macos")]
-        return self.read_with(key, interactive, |allow| {
-            with_keyring(|| read_keychain(&keyring_entry(key)?, allow))
-        });
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = interactive;
-            if !self.has(key)? {
-                return Ok(None);
-            }
-            if let Ok(value) = keyring_entry(key)?.get_password() {
-                return Ok(Some(value));
-            }
-            self.get_plain(key)
-        }
+        self.read_with(key, interactive, |allow| {
+            read_keychain(&keyring_entry(key)?, allow)
+        })
     }
 
-    #[cfg(any(target_os = "macos", test))]
     fn read_with(
         &self,
         key: &str,
@@ -272,7 +271,7 @@ impl SecretStorage {
                 );
                 Ok(Some(value))
             }
-            Err(StorageError::Locked) => {
+            Err(StorageError::Locked | StorageError::Busy) => {
                 access.insert(
                     key.into(),
                     Access {
@@ -299,12 +298,22 @@ impl SecretStorage {
             Some(value.as_bytes())
         };
         access.remove(key);
-        self.db.lock().execute(
+        let revision = self.db.lock().query_row(
             "INSERT INTO secret_index(key, fallback, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET fallback=excluded.fallback,
-             updated_at=MAX(secret_index.updated_at+1, excluded.updated_at)",
+             updated_at=MAX(secret_index.updated_at+1, excluded.updated_at) RETURNING updated_at",
             params![key, fallback, now_millis()],
+            |row| row.get(0),
         )?;
+        if fallback.is_none() {
+            access.insert(
+                key.to_owned(),
+                Access {
+                    revision,
+                    value: Some(Zeroizing::new(value.to_owned())),
+                },
+            );
+        }
         Ok(())
     }
 
@@ -471,6 +480,126 @@ mod access_tests {
             .execute("INSERT INTO secret_index VALUES (?1, NULL, 1)", [API])
             .unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn busy_startup_keys_wait_for_retry_instead_of_falling_through() {
+        let (_dir, store) = indexed();
+        store
+            .preload_with(&[API], |_| vec![Err(StorageError::Busy)])
+            .unwrap();
+        assert!(store.needs_unlock(API));
+        assert!(matches!(store.get_silent(API), Err(StorageError::Locked)));
+    }
+
+    #[test]
+    fn one_batch_only_loads_required_indexed_keys_and_reuses_results() {
+        let (_dir, store) = indexed();
+        for key in ["second", "disabled", "extension"] {
+            store
+                .db
+                .lock()
+                .execute("INSERT INTO secret_index VALUES (?1, NULL, 1)", [key])
+                .unwrap();
+        }
+        store.set_plain("flag", "1").unwrap();
+        let keys = [API, API, "second", "unconfigured", "flag"];
+        let mut batches = 0;
+        for _ in 0..2 {
+            store
+                .preload_with(&keys, |slots| {
+                    batches += 1;
+                    assert_eq!(slots, [API, "second"]);
+                    vec![Ok("saved".into()), Err(StorageError::Locked)]
+                })
+                .unwrap();
+        }
+        assert_eq!(batches, 1);
+        assert_eq!(store.get_silent(API).unwrap().as_deref(), Some("saved"));
+        assert!(store.needs_unlock("second"));
+        assert!(matches!(
+            store.get_silent("second"),
+            Err(StorageError::Locked)
+        ));
+        assert_eq!(
+            store
+                .read_with("extension", true, |allow| {
+                    assert!(allow);
+                    Ok("later".into())
+                })
+                .unwrap()
+                .as_deref(),
+            Some("later")
+        );
+        assert_eq!(store.get_plain(API).unwrap(), None);
+        store
+            .db
+            .lock()
+            .execute("UPDATE secret_index SET updated_at=2 WHERE key=?1", [API])
+            .unwrap();
+        store
+            .preload_with(&keys, |slots| {
+                assert_eq!(slots, [API]);
+                vec![Ok("updated".into())]
+            })
+            .unwrap();
+        assert_eq!(store.get_silent(API).unwrap().as_deref(), Some("updated"));
+    }
+
+    #[test]
+    fn independent_backup_slots_invalidate_across_windows_and_failures_are_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || BackupKeyring::new(dir.path().join("state.vscdb"));
+        let vault = open();
+        let other = open();
+        assert!(vault
+            .read_with("grant", || Err(StorageError::Locked))
+            .is_err());
+        let read = || vault.read_with("grant", || Ok("first".into())).unwrap();
+        assert_eq!(read().as_deref(), Some("first"));
+        assert_eq!(
+            vault
+                .read_with("grant", || panic!("duplicate"))
+                .unwrap()
+                .as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            vault
+                .read_with("key", || Ok("separate".into()))
+                .unwrap()
+                .as_deref(),
+            Some("separate")
+        );
+        other.changed("grant", Some("second")).unwrap();
+        assert_eq!(
+            other
+                .read_with("grant", || panic!("write-through"))
+                .unwrap()
+                .as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            vault
+                .read_with("grant", || Ok("second".into()))
+                .unwrap()
+                .as_deref(),
+            Some("second")
+        );
+        other.changed("grant", None).unwrap();
+        assert_eq!(
+            vault
+                .read_with("grant", || Err(keyring::Error::NoEntry.into()))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            vault
+                .read_with("key", || panic!("unrelated"))
+                .unwrap()
+                .as_deref(),
+            Some("separate")
+        );
     }
 
     #[test]

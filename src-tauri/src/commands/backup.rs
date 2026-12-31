@@ -6,55 +6,43 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_shell::ShellExt;
 use tokio::sync::Mutex;
 
-struct KeyringVault;
-impl KeyringVault {
-    fn entry(key: &str) -> Result<keyring::Entry, String> {
-        // No plaintext SQLite fallback for OAuth grants or backup keys.
-        keyring::Entry::new("sidex-baidu-backup", key).map_err(|_| "系统安全凭据库不可用".into())
-    }
-}
+struct KeyringVault(sidex_auth::storage::BackupKeyring);
+
 impl Vault for KeyringVault {
-    #[cfg(target_os = "macos")]
     fn get_silent(
         &self,
         key: &str,
     ) -> Result<Option<String>, sidex_settings::backup::runtime::StatusError> {
-        use sidex_auth::StorageError;
         use sidex_settings::backup::runtime::StatusError;
-
-        let entry = Self::entry(key).map_err(|_| StatusError::Unavailable)?;
-        match sidex_auth::storage::read_keyring_silent(&entry) {
-            Ok(value) => Ok(Some(value)),
-            Err(StorageError::Keyring(keyring::Error::NoEntry)) => Ok(None),
-            Err(StorageError::Locked) => Err(StatusError::Locked),
-            Err(_) => Err(StatusError::Unavailable),
-        }
+        self.0.read(key, false).map_err(|err| match err {
+            sidex_auth::StorageError::Locked => StatusError::Locked,
+            _ => StatusError::Unavailable,
+        })
     }
 
     fn get(&self, key: &str) -> Result<Option<String>, String> {
-        let entry = Self::entry(key)?;
-        match sidex_auth::storage::with_keyring(|| entry.get_password()) {
-            Ok(value) => Ok(Some(value)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err("无法读取系统安全凭据库".into()),
-        }
+        self.0
+            .read(key, true)
+            .map_err(|_| "无法读取系统安全凭据库".into())
     }
+
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
-        let entry = Self::entry(key)?;
-        sidex_auth::storage::with_keyring(|| entry.set_password(value))
+        self.0
+            .write(key, Some(value))
             .map_err(|_| "无法写入系统安全凭据库".into())
     }
+
     fn delete(&self, key: &str) -> Result<(), String> {
-        let entry = Self::entry(key)?;
-        match sidex_auth::storage::with_keyring(|| entry.delete_credential()) {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => Err("无法清除系统安全凭据".into()),
-        }
+        self.0
+            .write(key, None)
+            .map_err(|_| "无法清除系统安全凭据".into())
     }
 }
+
 type RuntimeState = Arc<Mutex<BackupRuntime>>;
 pub fn initialize(app: &AppHandle, root: PathBuf) {
-    let mut backup = BackupRuntime::new(root, Box::new(KeyringVault));
+    let vault = sidex_auth::storage::BackupKeyring::new(super::secrets::database_path());
+    let mut backup = BackupRuntime::new(root, Box::new(KeyringVault(vault)));
     let mut bundled = vec![super::extension_platform::resolve_builtin_extensions_dir(
         app,
     )];
@@ -69,6 +57,17 @@ pub fn initialize(app: &AppHandle, root: PathBuf) {
         dirs::home_dir().map(|home| home.join(".sidex/extensions")),
         bundled,
     );
+    // Before publishing the runtime or spawning the server, open one quiet
+    // Keychain scope. If busy, normal on-demand reads can still recover.
+    let _ = sidex_auth::storage::with_silent_reads(|| {
+        if let Some(store) = app.try_state::<Arc<super::secrets::SecretsStore>>() {
+            super::providers::preload_credentials(&store);
+        }
+        let _ = backup.exclusive(|r| {
+            r.preload_credentials();
+            Ok(())
+        });
+    });
     let runtime = Arc::new(Mutex::new(backup));
     app.manage(runtime.clone());
     tauri::async_runtime::spawn(async move {
@@ -343,7 +342,9 @@ mod tests {
     async fn refresh_does_not_queue_behind_a_running_backup() {
         let runtime = Arc::new(Mutex::new(BackupRuntime::new(
             std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
-            Box::new(KeyringVault),
+            Box::new(KeyringVault(sidex_auth::storage::BackupKeyring::new(
+                ":memory:".into(),
+            ))),
         )));
         let guard = runtime.try_lock().unwrap();
         let result = tokio::time::timeout(

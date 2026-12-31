@@ -1,9 +1,7 @@
 //! Secret storage commands — thin wrapper around `SecretStorage`.
 //!
-//! Values live in `state.vscdb` → `ItemTable`, the same `SQLite` database the
-//! VS Code platform uses for all user state. There's no fixed key namespace
-//! here; callers pick their own keys (see `commands::providers` for the
-//! provider API key, base-URL and CLI-auth-opt-in keys actually written).
+//! The local index contains slot names, revisions and non-secret settings.
+//! Provider and extension credentials share the native keychain reader.
 
 use std::sync::Arc;
 
@@ -20,14 +18,15 @@ impl SecretsStore {
     }
 }
 
-pub fn initialize(app: &AppHandle) -> Result<(), String> {
-    let data_dir = crate::app_dirs::app_data_dir();
-    // state.vscdb -> ItemTable, matching how the VS Code platform (and
-    // Cursor, which this layout is modeled on) persist user-scoped state.
-    let db_path = data_dir
+pub(super) fn database_path() -> std::path::PathBuf {
+    crate::app_dirs::app_data_dir()
         .join("User")
         .join("globalStorage")
-        .join("state.vscdb");
+        .join("state.vscdb")
+}
+
+pub fn initialize(app: &AppHandle) -> Result<(), String> {
+    let db_path = database_path();
     let storage = SecretStorage::open(db_path).map_err(|e| e.to_string())?;
     app.manage(Arc::new(SecretsStore::new(storage)));
     Ok(())

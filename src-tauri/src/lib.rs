@@ -618,7 +618,6 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             let directories = startup::StartupScope::start("app-data");
             let app_data = crate::app_dirs::resolve_and_migrate();
             if std::fs::create_dir_all(&app_data).is_ok() { directories.ready(); } else { directories.failed(); }
-            startup::managed("backup", || commands::backup::initialize(app.handle(), app_data.clone()));
             let storage = startup::StartupScope::start("storage-db");
             let db_path = app_data.join("sidex_storage.db");
             // Non-UTF-8 app-data paths and a corrupt/locked DB must not hard-
@@ -714,6 +713,7 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             if commands::profiles::initialize(app.handle()).is_ok() { profiles.ready(); } else { profiles.failed(); }
             let secrets = startup::StartupScope::start("secrets");
             if commands::secrets::initialize(app.handle()).is_ok() { secrets.ready(); } else { secrets.failed(); }
+            startup::managed("backup", || commands::backup::initialize(app.handle(), app_data.clone()));
 
             #[cfg(target_os = "macos")]
             {

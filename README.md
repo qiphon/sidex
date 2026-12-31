@@ -105,6 +105,7 @@ SideX 沿用 VS Code 的服务接口和依赖注入机制。[通用工作台入�
 | 数据 | 位置与传输条件 |
 | --- | --- |
 | 用户设置和窗口状态 | [用户数据提供器](src/vs/platform/files/browser/tauriUserDataProvider.ts)将 `vscode-userdata:` 映射到本机应用数据目录。[工作台存储](src/vs/workbench/services/storage/browser/tauriStorageDatabase.ts)使用 `sidex_storage.db`，按应用、用户配置文件和工作区区分键。 |
+| 系统钥匙串 | [读取清单与授权规则](docs/KEYCHAIN.md)列出启动时统一读取的凭据、后续按需读取的入口，以及多窗口如何识别密钥更新。 |
 | AI 会话和用量 | [桌面会话记录](src-tauri/src/commands/chat_sessions.rs)保存在 `sidex_state.db`，Go 服务把[模型用量](sidexai/sidex-server/internal/usage/service.go)记入本机 `usage.db`。选择远端模型时，请求可包含消息、相关代码和工具结果。 |
 | AI 上下文检索 | [本地检索工具](crates/sidex-agent/src/tools/context.rs)默认用 BM25 对代码片段排序。仅当设置了 `SIDEX_CLOUD_API` 且工具收到令牌时，才会向指定服务的 `/v1/index/search` 发送工作目录、查询和结果数量上限，合并远端匹配项。 |
 | 遥测与联网 | [工作台遥测](src/vs/workbench/services/telemetry/browser/telemetryService.ts)和 SideX 提供的扩展遥测接口均已禁用。扩展市场、更新、公开模型价格查询和第三方扩展仍可能联网。第三方扩展自行发起的请求不受上述接口控制。 |

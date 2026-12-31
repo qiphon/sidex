@@ -21,8 +21,6 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-#[cfg(target_os = "macos")]
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -657,6 +655,33 @@ pub async fn providers_unlock(
     .map_err(|_| "钥匙串不可用。".to_string())?
 }
 
+fn uses_claude_login(store: &SecretsStore) -> bool {
+    cli_opt_in(store, "anthropic")
+        && (provider_disabled(store, "anthropic") || resolve_ignoring_enabled(store, "anthropic").is_none())
+}
+
+fn startup_key_slots(store: &SecretsStore) -> Vec<String> {
+    PROVIDERS
+        .iter()
+        .filter(|info| !provider_disabled(store, info.id))
+        .filter(|info| {
+            resolve_ignoring_enabled(store, info.id).is_some_and(|source| source.source == SOURCE_SETTINGS)
+        })
+        .map(|info| api_key_slot(info.id))
+        .collect()
+}
+
+pub(super) fn preload_credentials(store: &SecretsStore) {
+    let keys = startup_key_slots(store);
+    let slots: Vec<_> = keys.iter().map(String::as_str).collect();
+    let _ = store.inner.preload(&slots);
+    // The CLI connection is independent of the direct API toggle. Respect
+    // direct-key precedence, including keys awaiting explicit authorization.
+    if uses_claude_login(store) {
+        let _ = load_claude_credentials(LoginAccess::Connected);
+    }
+}
+
 /// Resolve the credential set the model server should run with.
 ///
 /// Returned to the Rust sidecar launcher only — see `server.rs`.
@@ -769,6 +794,9 @@ fn set_cli_opt_in(store: &SecretsStore, provider: &str, enabled: bool) -> Result
             .set_plain(&cli_opt_in_slot(provider), "1")
             .map_err(|e| e.to_string())
     } else {
+        if provider == "anthropic" {
+            sidex_auth::storage::forget_claude_login();
+        }
         let _ = store.inner.delete_plain(&cli_opt_in_slot(provider));
         Ok(())
     }
@@ -870,7 +898,7 @@ pub fn providers_detect_cli(store: State<'_, Arc<SecretsStore>>) -> Vec<CliLogin
     ACCOUNT_PROVIDERS
         .iter()
         .map(|&(provider, tool)| {
-            let detected = detect_login(provider);
+            let detected = account_status(&store, provider);
             CliLogin {
                 provider: provider.to_string(),
                 tool: tool.to_string(),
@@ -929,7 +957,7 @@ pub fn accounts_list(store: State<'_, Arc<SecretsStore>>) -> Vec<AccountInfo> {
     ACCOUNT_PROVIDERS
         .iter()
         .map(|&(provider, display_name)| {
-            let detected = detect_login(provider);
+            let detected = account_status(&store, provider);
             AccountInfo {
                 provider: provider.to_string(),
                 display_name: display_name.to_string(),
@@ -956,7 +984,11 @@ pub fn accounts_connect(
     store: State<'_, Arc<SecretsStore>>,
     provider: String,
 ) -> Result<(), String> {
-    let detected = detect_login(&provider);
+    let detected = if provider == "anthropic" {
+        detect_claude_login(LoginAccess::Connect)
+    } else {
+        detect_login(&provider)
+    };
     if detected.expired {
         return Err(format!(
             "The {provider} login on this machine has expired. Sign in again with that CLI, then try connecting again."
@@ -1006,16 +1038,39 @@ impl DetectedLogin {
     }
 }
 
+fn account_status(store: &SecretsStore, provider: &str) -> DetectedLogin {
+    if provider == "anthropic" && uses_claude_login(store) {
+        detect_claude_login(LoginAccess::Connected)
+    } else {
+        detect_login(provider)
+    }
+}
+
 fn detect_login(provider: &str) -> DetectedLogin {
     match provider {
-        "anthropic" => detect_claude_login(),
+        "anthropic" => detect_claude_login(LoginAccess::Metadata),
         "openai" => detect_codex_login(),
         _ => DetectedLogin::none(),
     }
 }
 
-fn detect_claude_login() -> DetectedLogin {
-    let Some(src) = load_claude_credentials() else {
+#[derive(Clone, Copy)]
+enum LoginAccess {
+    Metadata,
+    Connected,
+    Connect,
+}
+
+fn detect_claude_login(access: LoginAccess) -> DetectedLogin {
+    let Some(src) = load_claude_credentials(access) else {
+        if matches!(access, LoginAccess::Metadata) && sidex_auth::storage::claude_keychain_present() {
+            return DetectedLogin {
+                found: true,
+                credential_kind: AUTH_OAUTH,
+                location: CLAUDE_KEYCHAIN_LOCATION.to_string(),
+                ..DetectedLogin::none()
+            };
+        }
         return DetectedLogin::none();
     };
     let has_token = src
@@ -1091,7 +1146,7 @@ fn detect_codex_login() -> DetectedLogin {
 
 /// `dirs::home_dir()` already resolves per-OS (`$HOME`, `%USERPROFILE%`), so
 /// the file-based lookups below need no `cfg` gating to work on Linux and
-/// Windows — only `keychain_lookup` (macOS Keychain) is platform-specific.
+/// Windows — only the macOS Keychain reader is platform-specific.
 fn home() -> Option<PathBuf> {
     dirs::home_dir()
 }
@@ -1123,23 +1178,7 @@ fn codex_credential_path() -> Option<PathBuf> {
     Some(home()?.join(".codex").join("auth.json"))
 }
 
-#[cfg(target_os = "macos")]
-fn keychain_lookup(service: &str) -> Option<String> {
-    let out = Command::new("security")
-        .args(["find-generic-password", "-s", service, "-w"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!s.is_empty()).then_some(s)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn keychain_lookup(_service: &str) -> Option<String> {
-    None
-}
+const CLAUDE_KEYCHAIN_LOCATION: &str = "macOS Keychain (Claude Code-credentials)";
 
 #[derive(Deserialize)]
 struct ClaudeCredentials {
@@ -1169,7 +1208,7 @@ struct ClaudeLoginSource {
 
 /// Read a Claude Code login from `~/.claude/.credentials.json` first, then
 /// the macOS Keychain — same precedence `cli_credential` always used.
-fn load_claude_credentials() -> Option<ClaudeLoginSource> {
+fn load_claude_credentials(access: LoginAccess) -> Option<ClaudeLoginSource> {
     if let Some(path) = claude_code_credential_file() {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(parsed) = serde_json::from_str::<ClaudeCredentials>(&raw) {
@@ -1182,13 +1221,17 @@ fn load_claude_credentials() -> Option<ClaudeLoginSource> {
             }
         }
     }
-    let raw = keychain_lookup("Claude Code-credentials")?;
+    let raw = match access {
+        LoginAccess::Metadata => return None,
+        LoginAccess::Connected => sidex_auth::storage::claude_keychain_login(false)?,
+        LoginAccess::Connect => sidex_auth::storage::claude_keychain_login(true)?,
+    };
     let oauth = serde_json::from_str::<ClaudeCredentials>(&raw)
         .ok()?
         .claude_ai_oauth?;
     Some(ClaudeLoginSource {
         oauth,
-        location: "macOS Keychain (Claude Code-credentials)".to_string(),
+        location: CLAUDE_KEYCHAIN_LOCATION.to_string(),
     })
 }
 
@@ -1386,7 +1429,7 @@ fn codex_credential_from_auth(auth: &CodexAuth) -> Option<CliCredential> {
 /// for where the expiry itself is surfaced to the user.
 fn cli_credential(provider: &str) -> Option<CliCredential> {
     match provider {
-        "anthropic" => claude_credential_from_oauth(&load_claude_credentials()?.oauth),
+        "anthropic" => claude_credential_from_oauth(&load_claude_credentials(LoginAccess::Connected)?.oauth),
         "openai" => codex_credential_from_auth(&load_codex_auth()?.0),
         _ => None,
     }
@@ -1817,6 +1860,17 @@ mod tests {
             inner: sidex_auth::SecretStorage::open_without_keyring(path)
                 .expect("open test secret store"),
         }
+    }
+
+    #[test]
+    fn startup_keys_skip_disabled_and_unconfigured_providers() {
+        let store = test_store();
+        store.inner.set(&api_key_slot("openai"), "fixture").unwrap();
+        store.inner.set(&api_key_slot("anthropic"), "fixture").unwrap();
+        set_provider_enabled(&store, "anthropic", false).unwrap();
+        assert_eq!(startup_key_slots(&store), vec![api_key_slot("openai")]);
+        set_provider_enabled(&store, "openai", false).unwrap();
+        assert!(startup_key_slots(&store).is_empty());
     }
 
     /// The four disable behaviours share one test on purpose.

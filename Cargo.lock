@@ -6201,7 +6201,6 @@ dependencies = [
  "hostname",
  "ignore",
  "jsonwebtoken",
- "keyring",
  "libc",
  "log",
  "md5",

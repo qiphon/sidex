@@ -150,6 +150,7 @@ pub struct BackupRuntime {
     provider: Provider,
     root: PathBuf,
     vault: Box<dyn Vault>,
+    background: bool,
     options: Option<Options>,
     sources: Sources,
     persisted: Value,
@@ -167,6 +168,7 @@ impl BackupRuntime {
             provider: Provider::default(),
             root,
             vault,
+            background: false,
             sources,
             options: None,
             persisted: Value::Null,
@@ -375,8 +377,7 @@ impl BackupRuntime {
 
     fn profile(&self) -> Result<Profile, String> {
         let raw = self
-            .vault
-            .get(self.provider.slot())?
+            .read_credential(self.provider.slot())?
             .ok_or("请先连接 WebDAV 服务")?;
         serde_json::from_str(&raw).map_err(|_| "请重新连接 WebDAV 服务".into())
     }
@@ -438,7 +439,9 @@ impl BackupRuntime {
     }
     fn credentials(&self) -> Result<AppCredentials, String> {
         self.check_provider("baidu")?;
-        let raw = self.vault.get("oauth-app")?.ok_or("请先保存百度应用凭据")?;
+        let raw = self
+            .read_credential("oauth-app")?
+            .ok_or("请先保存百度应用凭据")?;
         serde_json::from_str(&raw).map_err(|_| "请重新保存百度应用凭据".into())
     }
 
@@ -538,7 +541,7 @@ impl BackupRuntime {
     fn grant(&self) -> Result<Value, String> {
         self.check_provider("baidu")?;
         let account = self.account.as_deref().ok_or("请先登录百度网盘")?;
-        let raw = self.vault.get("grant")?.ok_or("请先登录百度网盘")?;
+        let raw = self.read_credential("grant")?.ok_or("请先登录百度网盘")?;
         Self::validate_grant_record(&raw, account)
     }
     fn validate_grant_record(raw: &str, account: &str) -> Result<Value, String> {
@@ -558,8 +561,7 @@ impl BackupRuntime {
         Ok(grant)
     }
     fn key(&self) -> Result<String, String> {
-        self.vault
-            .get(&self.key_slot()?)?
+        self.read_credential(&self.key_slot()?)?
             .filter(|s| (8..=1024).contains(&s.len()))
             .ok_or("请先设置备份密码".into())
     }
@@ -637,6 +639,25 @@ impl BackupRuntime {
         }
         Ok(dir)
     }
+    /// Only an enabled job needs credentials before the user opens Settings.
+    /// Reuse the account validation and slot selection of the status request.
+    pub fn preload_credentials(&self) {
+        if self.scheduler.enabled() {
+            let _ = self.status();
+        }
+    }
+
+    fn read_credential(&self, key: &str) -> Result<Option<String>, String> {
+        if self.background {
+            self.vault.get_silent(key).map_err(|err| match err {
+                StatusError::Locked => "请在备份设置中解锁系统凭据".into(),
+                StatusError::Unavailable => "系统安全凭据库不可用".into(),
+            })
+        } else {
+            self.vault.get(key)
+        }
+    }
+
     pub fn status(&self) -> Value {
         self.status_with_unlock(false)
     }
@@ -962,6 +983,13 @@ impl BackupRuntime {
         atomic_json(&self.settings_path(), &settings)
     }
     pub fn tick(&mut self, manual: bool) -> Result<Value, String> {
+        self.background = !manual;
+        let result = self.run_backup(manual);
+        self.background = false;
+        result
+    }
+
+    fn run_backup(&mut self, manual: bool) -> Result<Value, String> {
         if !manual && !self.scheduler.enabled() {
             return Ok(json!({"state":"disabled"}));
         }
@@ -1165,6 +1193,54 @@ impl BackupRuntime {
 mod baidu_config_tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn startup_and_scheduled_reads_stay_silent_after_a_denial() {
+        struct Locked;
+        impl Vault for Locked {
+            fn get(&self, _: &str) -> Result<Option<String>, String> {
+                panic!("authorization UI")
+            }
+            fn get_silent(&self, _: &str) -> Result<Option<String>, StatusError> {
+                Err(StatusError::Locked)
+            }
+            fn set(&self, _: &str, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn delete(&self, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut runtime = BackupRuntime::new(root.path().into(), Box::new(Locked));
+        runtime.account = Some("test".into());
+        runtime.scheduler.link("test".into());
+        runtime.scheduler.enable(true, now()).unwrap();
+        runtime.preload_credentials();
+        assert!(runtime.tick(false).unwrap_err().contains("解锁"));
+    }
+
+    #[test]
+    fn disabled_backups_do_not_open_the_vault_at_startup() {
+        struct NoAccess;
+        impl Vault for NoAccess {
+            fn get(&self, _: &str) -> Result<Option<String>, String> {
+                panic!("interactive")
+            }
+            fn get_silent(&self, _: &str) -> Result<Option<String>, StatusError> {
+                panic!("disabled")
+            }
+            fn set(&self, _: &str, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn delete(&self, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let runtime = BackupRuntime::new(root.path().into(), Box::new(NoAccess));
+        runtime.preload_credentials();
+    }
 
     #[derive(Default)]
     struct Memory(std::cell::RefCell<BTreeMap<String, String>>);
