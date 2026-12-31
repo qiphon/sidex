@@ -27,6 +27,7 @@
 //! ```
 
 mod actions;
+mod cache;
 pub mod download;
 pub mod install;
 pub mod manager;

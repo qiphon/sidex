@@ -9,6 +9,7 @@ use ed25519_dalek::VerifyingKey;
 use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::cache::{CacheLock, Entry};
 use crate::download::{self, DownloadJob, DownloadObserver};
 use crate::manifest::{self, Platform, UpdateInfo};
 use crate::{
@@ -32,6 +33,24 @@ pub struct UpdateConfig {
     pub update_type: UpdateType,
     /// HTTP user agent sent with requests.
     pub user_agent: String,
+}
+
+impl UpdateConfig {
+    fn automatic(&self) -> bool {
+        self.endpoints.iter().any(|e| e == manifest::RELEASES)
+    }
+
+    pub(crate) fn is_newer(&self, version: &str) -> bool {
+        if self.automatic() {
+            manifest::newer_build(
+                version,
+                &self.current_version,
+                option_env!("GITHUB_RUN_NUMBER").and_then(|s| s.parse().ok()),
+            )
+        } else {
+            manifest::is_newer(version, &self.current_version)
+        }
+    }
 }
 
 /// Subscribes to state transitions so callers (e.g. Tauri command layer)
@@ -115,12 +134,7 @@ impl UpdateManager {
             return Ok(());
         };
 
-        let automatic = self
-            .inner
-            .config
-            .endpoints
-            .iter()
-            .any(|e| e == manifest::RELEASES);
+        let automatic = self.inner.config.automatic();
         let result = match channel {
             UpdateChannel::Release => {
                 manifest::fetch_manifest(&self.inner.client, &self.inner.config.endpoints)
@@ -142,17 +156,7 @@ impl UpdateManager {
             self.transition(State::idle_not_available(self.inner.config.update_type));
             return Ok(());
         };
-        let current = &self.inner.config.current_version;
-        let newer = if automatic {
-            manifest::newer_build(
-                &manifest.version,
-                current,
-                option_env!("GITHUB_RUN_NUMBER").and_then(|s| s.parse().ok()),
-            )
-        } else {
-            manifest::is_newer(&manifest.version, current)
-        };
-        if !newer {
+        if !self.inner.config.is_newer(&manifest.version) {
             self.transition(State::idle_not_available(self.inner.config.update_type));
             return Ok(());
         }
@@ -170,6 +174,14 @@ impl UpdateManager {
                 err.to_string(),
             ));
             return Err(err);
+        }
+        // Custom feeds normally ask for confirmation. An already verified
+        // installer can go straight to Ready without another download prompt.
+        if !automatic {
+            if let Some(artifact) = self.cached_release(&update).await {
+                self.ready(update, explicit, artifact);
+                return Ok(());
+            }
         }
         self.transition(State::AvailableForDownload {
             update,
@@ -215,11 +227,70 @@ impl UpdateManager {
             other => return Err(UpdateError::InvalidState(other.kind())),
         };
 
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.inner.cancel.lock() = Some(cancel.clone());
+        let result = self.stage(&update, explicit, archive, cancel).await;
+        *self.inner.cancel.lock() = None;
+        match result {
+            Ok(artifact) => {
+                self.ready(update, explicit, artifact);
+                Ok(())
+            }
+            Err(err) => {
+                self.transition(State::idle_with_error(
+                    self.inner.config.update_type,
+                    err.to_string(),
+                ));
+                Err(err)
+            }
+        }
+    }
+
+    fn ready(&self, update: UpdateInfo, explicit: bool, artifact: (PathBuf, String)) {
+        *self.inner.last_artifact.lock() = Some(artifact);
+        self.transition(State::Ready {
+            update,
+            explicit,
+            overwrite: false,
+        });
+    }
+
+    async fn cached_release(&self, update: &UpdateInfo) -> Option<(PathBuf, String)> {
+        let config = &self.inner.config;
+        let key = self.inner.pubkey.as_ref()?;
+        // A manifest-only check still works with an unavailable cache. Report
+        // write errors if the user actually requests the download.
+        let lock = CacheLock::try_acquire(&config.cache_dir).ok()??;
+        Entry::new(&lock, config, update, None)
+            .restore(key, &update.version)
+            .await
+    }
+
+    async fn stage(
+        &self,
+        update: &UpdateInfo,
+        explicit: bool,
+        archive: Option<(Platform, u64)>,
+        cancel: Arc<AtomicBool>,
+    ) -> UpdateResult<(PathBuf, String)> {
         let url = update
             .url
-            .clone()
+            .as_deref()
             .ok_or_else(|| UpdateError::MalformedManifest("manifest entry missing url".into()))?;
-
+        let key = self
+            .inner
+            .pubkey
+            .ok_or_else(|| UpdateError::SignatureInvalid("missing updater key".into()))?;
+        let config = &self.inner.config;
+        let lock = CacheLock::acquire(&config.cache_dir, &cancel).await?;
+        let entry = Entry::new(&lock, config, update, archive);
+        // Another process may have finished while we were waiting for the lock.
+        if let Some(artifact) = entry.restore(&key, &update.version).await {
+            return Ok(artifact);
+        }
+        lock.cleanup(config).await?;
+        let staging = entry.staging()?;
+        let destination = staging.path().join("download");
         let start = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -231,11 +302,6 @@ impl UpdateManager {
             total_bytes: None,
             start_time: Some(start),
         });
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        *self.inner.cancel.lock() = Some(cancel.clone());
-
-        let destination = self.artifact_path(&update);
         let observer = ProgressBridge {
             manager: self.clone(),
             update: update.clone(),
@@ -243,50 +309,29 @@ impl UpdateManager {
             start_time: start,
         };
         let job = DownloadJob {
-            url: &url,
+            url,
             destination: &destination,
             expected_sha256: update.sha256hash.as_deref(),
             expected_size: archive.map(|(_, size)| size),
             cancel: cancel.clone(),
         };
-
-        let result = async {
-            let path = download::download(&self.inner.client, &job, &observer).await?;
-            if let Some((platform, _)) = archive {
-                let name = manifest::asset_name(platform, &update.version)
-                    .ok_or(UpdateError::NoReleaseForPlatform)?;
-                let key = self.inner.pubkey.ok_or(UpdateError::NotConfigured)?;
-                tokio::task::spawn_blocking(move || actions::unpack(&path, &name, &key))
-                    .await
-                    .map_err(|e| UpdateError::Io(std::io::Error::other(e)))?
-            } else {
-                let sig = self.verify_signature(&path, &url).await?;
-                Ok((path, sig))
-            }
+        let path = download::download(&self.inner.client, &job, &observer).await?;
+        let (installer, sig) = if let Some((platform, _)) = archive {
+            let name = manifest::asset_name(platform, &update.version)
+                .ok_or(UpdateError::NoReleaseForPlatform)?;
+            let unpacked = tokio::task::spawn_blocking(move || actions::unpack(&path, &name, &key))
+                .await
+                .map_err(|e| UpdateError::Io(std::io::Error::other(e)))??;
+            tokio::fs::remove_file(&destination).await?;
+            unpacked
+        } else {
+            let sig = self.verify_signature(&path, url).await?;
+            (path, sig)
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Err(UpdateError::Cancelled);
         }
-        .await;
-        *self.inner.cancel.lock() = None;
-        if archive.is_some() || result.is_err() {
-            let _ = tokio::fs::remove_file(&destination).await;
-        }
-        match result {
-            Ok((path, sig)) => {
-                *self.inner.last_artifact.lock() = Some((path, sig));
-                self.transition(State::Ready {
-                    update,
-                    explicit,
-                    overwrite: false,
-                });
-                Ok(())
-            }
-            Err(err) => {
-                self.transition(State::idle_with_error(
-                    self.inner.config.update_type,
-                    err.to_string(),
-                ));
-                Err(err)
-            }
-        }
+        entry.publish(&staging, &installer, &update.version, sig)
     }
 
     /// Applies the staged update by invoking the platform installer.
@@ -360,22 +405,9 @@ impl UpdateManager {
 
     /// Cleans up stale artifacts from the cache directory.
     pub async fn cleanup_cache(&self) -> UpdateResult<()> {
-        let cache = self.inner.config.cache_dir.clone();
-        tokio::fs::create_dir_all(&cache).await?;
-
-        let mut dir = tokio::fs::read_dir(&cache).await?;
-        while let Some(entry) = dir.next_entry().await? {
-            let path = entry.path();
-            let current = self
-                .inner
-                .last_artifact
-                .lock()
-                .as_ref()
-                .map(|(path, _)| path.clone());
-            if current.as_deref() == Some(&path) {
-                continue;
-            }
-            let _ = tokio::fs::remove_file(path).await;
+        let config = &self.inner.config;
+        if let Some(lock) = CacheLock::try_acquire(&config.cache_dir)? {
+            lock.cleanup(config).await?;
         }
         Ok(())
     }
@@ -407,19 +439,6 @@ impl UpdateManager {
         Ok(sig)
     }
 
-    fn artifact_path(&self, update: &UpdateInfo) -> PathBuf {
-        let suffix = update
-            .url
-            .as_deref()
-            .and_then(|u| u.rsplit('/').next())
-            .filter(|name| !name.is_empty() && !name.contains(['?', '#']))
-            .unwrap_or("sidex-update.bin");
-        self.inner
-            .config
-            .cache_dir
-            .join(format!("{}-{}", update.version, suffix))
-    }
-
     #[allow(clippy::needless_pass_by_value)]
     fn transition(&self, next: State) {
         *self.inner.state.lock() = next.clone();
@@ -448,3 +467,6 @@ impl DownloadObserver for ProgressBridge {
         });
     }
 }
+
+#[cfg(test)]
+mod tests;
