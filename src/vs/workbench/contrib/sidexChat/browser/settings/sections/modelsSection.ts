@@ -21,7 +21,7 @@ interface AccountInfo {
 	subscriptionTier: string | null;
 	accountEmail: string | null;
 }
-interface ProviderStatusInfo { id: string; label: string; baseUrl: string; configured: boolean; enabled: boolean; source: string | null; keyless: boolean; envVar: string | null }
+interface ProviderStatusInfo { requiresUnlock?: boolean; id: string; label: string; baseUrl: string; configured: boolean; enabled: boolean; source: string | null; keyless: boolean; envVar: string | null }
 
 // The provider catalogue itself lives in Rust (providers_catalog) — this is
 // just the shape we render cards from, not a source of truth.
@@ -613,7 +613,27 @@ export class ModelsSection implements SettingsSection {
 		// The model list is only worth fetching once the provider can actually
 		// resolve a request — offering it while off or unconfigured would just
 		// trade one silent failure for a confusing one.
-		if (isOn) {
+		if (isOn && status?.requiresUnlock) {
+			const unlock = document.createElement('button');
+			unlock.type = 'button';
+			unlock.className = 'sidex-settings-btn';
+			unlock.textContent = `解锁 ${config.label}`;
+			unlock.addEventListener('click', async () => {
+				if (unlock.disabled || !this._invoke) { return; }
+				unlock.disabled = true;
+				errorEl.style.display = 'none';
+				try {
+					await this._invoke('providers_unlock', { provider: config.id });
+					await this._applyCredentialChange();
+				} catch {
+					errorEl.textContent = '未能解锁，请重试。';
+					errorEl.style.display = '';
+				} finally {
+					unlock.disabled = false;
+				}
+			});
+			fieldsWrap.appendChild(unlock);
+		} else if (isOn) {
 			fieldsWrap.appendChild(this._buildImportModelsRow(config));
 		}
 		row.appendChild(fieldsWrap);

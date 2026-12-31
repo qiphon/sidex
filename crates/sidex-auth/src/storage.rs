@@ -2,14 +2,16 @@
 //!
 //! A layered design: the OS keyring is the primary store, and a local
 //! `SQLite` table holds the canonical key list (since keyring APIs don't
-//! support listing entries by service). If the keyring is missing at
-//! runtime we transparently fall back to encrypted-on-disk storage in
-//! the same `SQLite` file.
+//! support listing entries by service). Legacy fallback rows contain raw
+//! bytes. A denied macOS Keychain request must never create such a row.
 
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 use parking_lot::Mutex;
+#[cfg(any(target_os = "macos", test))]
+use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection};
+use zeroize::Zeroizing;
 
 const SERVICE_NAME: &str = "sidex";
 const SCHEMA: &str = r"
@@ -31,11 +33,58 @@ pub enum StorageError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("macOS Keychain authorization required")]
+    Locked,
+
     #[error("value missing")]
     Missing,
 }
 
+struct Access {
+    #[cfg(any(target_os = "macos", test))]
+    revision: i64,
+    // None marks a credential waiting for an explicit unlock.
+    value: Option<Zeroizing<String>>,
+}
+
+// SecKeychainSetUserInteractionAllowed is process-wide. Other Keychain
+// operations (including backups) must not run inside the silent read scope.
+pub fn with_keyring<T>(operation: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "macos")]
+    let _guard = {
+        static ACCESS: Mutex<()> = Mutex::new(());
+        ACCESS.lock()
+    };
+    operation()
+}
+
+#[cfg(target_os = "macos")]
+fn read_keychain(key: &str, interactive: bool) -> Result<String, StorageError> {
+    use security_framework::os::macos::keychain::SecKeychain;
+    with_keyring(|| {
+        let _quiet = if !interactive
+            && SecKeychain::user_interaction_allowed().map_err(|_| StorageError::Locked)?
+        {
+            Some(SecKeychain::disable_user_interaction().map_err(|_| StorageError::Locked)?)
+        } else {
+            None
+        };
+        match keyring_entry(key)?.get_password() {
+            Ok(value) => Ok(value),
+            Err(keyring::Error::PlatformFailure(err))
+                if err
+                    .downcast_ref::<security_framework::base::Error>()
+                    .is_some_and(|e| matches!(e.code(), -25308 | -25315 | -25293 | -128)) =>
+            {
+                Err(StorageError::Locked)
+            }
+            Err(err) => Err(err.into()),
+        }
+    })
+}
+
 pub struct SecretStorage {
+    access: Mutex<HashMap<String, Access>>,
     db: Mutex<Connection>,
     /// When false, the OS keyring is bypassed entirely and every value lives
     /// in the `SQLite` fallback. Tests need this: a test binary is unsigned and
@@ -68,58 +117,141 @@ impl SecretStorage {
         let conn = Connection::open(db_path)?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self {
+            access: Mutex::new(HashMap::new()),
             db: Mutex::new(conn),
             use_keyring,
         })
     }
 
     pub fn get(&self, key: &str) -> Result<Option<String>, StorageError> {
-        // A keyring read triggers an OS access prompt. Skip it entirely when
-        // the index says nothing was ever stored under this key.
-        if !self.has(key)? {
-            return Ok(None);
-        }
+        self.read(key, true)
+    }
 
-        if self.use_keyring {
+    /// Background model discovery and server initialization cannot ask for access.
+    pub fn get_silent(&self, key: &str) -> Result<Option<String>, StorageError> {
+        self.read(key, false)
+    }
+
+    pub fn needs_unlock(&self, key: &str) -> bool {
+        self.access
+            .lock()
+            .get(key)
+            .is_some_and(|a| a.value.is_none())
+    }
+
+    fn read(&self, key: &str, interactive: bool) -> Result<Option<String>, StorageError> {
+        if !self.use_keyring {
+            return self.get_plain(key);
+        }
+        #[cfg(target_os = "macos")]
+        return self.read_with(key, interactive, |allow| read_keychain(key, allow));
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = interactive;
+            if !self.has(key)? {
+                return Ok(None);
+            }
             if let Ok(value) = keyring_entry(key)?.get_password() {
                 return Ok(Some(value));
             }
+            self.get_plain(key)
         }
+    }
 
-        let db = self.db.lock();
-        let mut stmt = db.prepare("SELECT fallback FROM secret_index WHERE key = ?1")?;
-        let row: Option<Vec<u8>> = stmt.query_row(params![key], |r| r.get(0)).ok().flatten();
-        Ok(row.and_then(|bytes| String::from_utf8(bytes).ok()))
+    #[cfg(any(target_os = "macos", test))]
+    fn read_with(
+        &self,
+        key: &str,
+        interactive: bool,
+        load: impl FnOnce(bool) -> Result<String, StorageError>,
+    ) -> Result<Option<String>, StorageError> {
+        // Serialize concurrent reads, but never hold a database lock during OS UI.
+        let mut access = self.access.lock();
+        let row = self
+            .db
+            .lock()
+            .query_row(
+                "SELECT updated_at, fallback FROM secret_index WHERE key = ?1",
+                [key],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)),
+            )
+            .optional()?;
+        let Some((revision, fallback)) = row else {
+            access.remove(key);
+            return Ok(None);
+        };
+        if let Some(bytes) = fallback {
+            access.remove(key);
+            return Ok(String::from_utf8(bytes).ok());
+        }
+        if let Some(entry) = access.get(key).filter(|entry| entry.revision == revision) {
+            if let Some(value) = &entry.value {
+                return Ok(Some(value.to_string()));
+            }
+            if !interactive {
+                return Err(StorageError::Locked);
+            }
+        }
+        access.remove(key);
+        match load(interactive) {
+            Ok(value) => {
+                access.insert(
+                    key.into(),
+                    Access {
+                        revision,
+                        value: Some(Zeroizing::new(value.clone())),
+                    },
+                );
+                Ok(Some(value))
+            }
+            Err(StorageError::Locked) => {
+                access.insert(
+                    key.into(),
+                    Access {
+                        revision,
+                        value: None,
+                    },
+                );
+                Err(StorageError::Locked)
+            }
+            Err(StorageError::Keyring(keyring::Error::NoEntry)) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     pub fn set(&self, key: &str, value: &str) -> Result<(), StorageError> {
-        let keyring_ok = self.use_keyring
-            && keyring_entry(key)
-                .and_then(|entry| entry.set_password(value))
-                .is_ok();
-
-        let fallback = if keyring_ok {
-            None
+        let mut access = self.access.lock();
+        let fallback = if self.use_keyring {
+            match with_keyring(|| keyring_entry(key)?.set_password(value)) {
+                Ok(()) => None,
+                Err(err) if cfg!(target_os = "macos") => return Err(err.into()),
+                Err(_) => Some(value.as_bytes()),
+            }
         } else {
-            Some(value.as_bytes().to_vec())
+            Some(value.as_bytes())
         };
-
-        let db = self.db.lock();
-        db.execute(
-            "INSERT OR REPLACE INTO secret_index(key, fallback, updated_at) VALUES (?1, ?2, ?3)",
+        access.remove(key);
+        self.db.lock().execute(
+            "INSERT INTO secret_index(key, fallback, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET fallback=excluded.fallback,
+             updated_at=MAX(secret_index.updated_at+1, excluded.updated_at)",
             params![key, fallback, now_millis()],
         )?;
         Ok(())
     }
 
     pub fn delete(&self, key: &str) -> Result<(), StorageError> {
-        if self.use_keyring {
-            let _ = keyring_entry(key).and_then(|entry| entry.delete_credential());
+        let mut access = self.access.lock();
+        if self.use_keyring && self.has(key)? && self.get_plain(key)?.is_none() {
+            match with_keyring(|| keyring_entry(key)?.delete_credential()) {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                Err(err) if cfg!(target_os = "macos") => return Err(err.into()),
+                Err(_) => {}
+            }
         }
-
-        let db = self.db.lock();
-        db.execute("DELETE FROM secret_index WHERE key = ?1", params![key])?;
-        Ok(())
+        access.remove(key);
+        self.delete_plain(key)
     }
 
     /// Reads a value the local index owns outright, never touching the keyring.
@@ -204,7 +336,10 @@ mod tests {
             .set_plain("sidex.baseurl.ollama", "http://127.0.0.1:11434/v1")
             .unwrap();
         assert_eq!(
-            storage.get_plain("sidex.baseurl.ollama").unwrap().as_deref(),
+            storage
+                .get_plain("sidex.baseurl.ollama")
+                .unwrap()
+                .as_deref(),
             Some("http://127.0.0.1:11434/v1")
         );
 
@@ -237,15 +372,151 @@ mod tests {
     fn sqlite_fallback_round_trips() {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("secrets.db");
-        let storage = SecretStorage::open(db_path).unwrap();
-
-        // Even if the keyring is unreachable on CI, the fallback row is written.
+        // Exercise the actual fallback, even on a host with an unlocked keyring.
+        let storage = SecretStorage::open_without_keyring(db_path).unwrap();
         storage.set("unit-test-key", "unit-test-value").unwrap();
+        assert_eq!(
+            storage.get_plain("unit-test-key").unwrap().as_deref(),
+            Some("unit-test-value")
+        );
         let keys = storage.keys().unwrap();
         assert!(keys.iter().any(|k| k == "unit-test-key"));
 
         storage.delete("unit-test-key").unwrap();
         let keys = storage.keys().unwrap();
         assert!(!keys.iter().any(|k| k == "unit-test-key"));
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const API: &str = "sidex.apikey.test";
+
+    fn indexed() -> (tempfile::TempDir, SecretStorage) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretStorage::open(dir.path().join("state.db")).unwrap();
+        store
+            .db
+            .lock()
+            .execute("INSERT INTO secret_index VALUES (?1, NULL, 1)", [API])
+            .unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn silent_reads_never_request_ui_and_rejection_cannot_replace_a_saved_secret() {
+        let (_dir, store) = indexed();
+        let attempts = AtomicUsize::new(0);
+        let read = |interactive| {
+            if interactive {
+                attempts.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(StorageError::Locked)
+        };
+        assert!(store.has(API).unwrap());
+        assert!(!store.needs_unlock(API));
+        for _ in 0..4 {
+            assert!(matches!(
+                store.read_with(API, false, read),
+                Err(StorageError::Locked)
+            ));
+        }
+        assert!(store.needs_unlock(API));
+        assert_eq!(attempts.load(Ordering::Relaxed), 0);
+        assert!(store.read_with(API, true, read).is_err());
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert!(store.needs_unlock(API));
+        assert!(store.has(API).unwrap());
+        assert_eq!(store.get_plain(API).unwrap(), None);
+    }
+
+    #[test]
+    fn locked_items_wait_for_unlock_or_an_index_revision_before_retrying() {
+        let (_dir, store) = indexed();
+        assert!(matches!(
+            store.read_with(API, false, |_| Err(StorageError::Locked)),
+            Err(StorageError::Locked)
+        ));
+        assert!(matches!(
+            store.read_with(API, false, |_| panic!("repeated background read")),
+            Err(StorageError::Locked)
+        ));
+        store
+            .db
+            .lock()
+            .execute("UPDATE secret_index SET updated_at=2 WHERE key=?1", [API])
+            .unwrap();
+        assert_eq!(
+            store
+                .read_with(API, false, |interactive| {
+                    assert!(!interactive);
+                    Ok("updated".to_string())
+                })
+                .unwrap()
+                .as_deref(),
+            Some("updated")
+        );
+        assert!(!store.needs_unlock(API));
+    }
+
+    #[test]
+    fn concurrent_requests_share_one_approval_and_respect_other_windows_edits() {
+        let (dir, store) = indexed();
+        let attempts = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let value = store
+                        .read_with(API, true, |interactive| {
+                            assert!(interactive);
+                            attempts.fetch_add(1, Ordering::Relaxed);
+                            Ok("first".to_owned())
+                        })
+                        .unwrap();
+                    assert_eq!(value.as_deref(), Some("first"));
+                });
+            }
+        });
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert!(!store.needs_unlock(API));
+        assert_eq!(
+            store
+                .read_with(API, false, |_| panic!())
+                .unwrap()
+                .as_deref(),
+            Some("first")
+        );
+        let other = SecretStorage::open_without_keyring(dir.path().join("state.db")).unwrap();
+        other.set(API, "second").unwrap();
+        assert_eq!(
+            store
+                .read_with(API, false, |_| panic!())
+                .unwrap()
+                .as_deref(),
+            Some("second")
+        );
+        other.delete(API).unwrap();
+        assert!(store.read_with(API, false, |_| panic!()).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unset_or_sqlite_only_entry_never_queries_the_os() {
+        let (_dir, store) = indexed();
+        let slot = "sidex.apikey.other";
+        assert!(store
+            .read_with(slot, false, |_| panic!())
+            .unwrap()
+            .is_none());
+        store.set_plain(slot, "existing fallback").unwrap();
+        assert_eq!(
+            store
+                .read_with(slot, false, |_| panic!())
+                .unwrap()
+                .as_deref(),
+            Some("existing fallback")
+        );
     }
 }

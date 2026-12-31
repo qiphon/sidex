@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -368,10 +369,12 @@ pub struct ProviderStatus {
     pub id: String,
     pub label: String,
     pub base_url: String,
-    /// True when a usable API key / keyless server was found. Independent of
+    /// True when an API key or keyless server is configured. Independent of
     /// `enabled` — a disabled row still shows the typed key. A Claude Code /
     /// Codex login is NOT this flag; that is the Connect row.
     pub configured: bool,
+    /// True when the saved key needs explicit macOS Keychain authorization.
+    pub requires_unlock: bool,
     /// Which of the four sources supplied it. `None` when unconfigured.
     pub source: Option<String>,
     pub keyless: bool,
@@ -414,15 +417,39 @@ fn resolve_inner(store: &SecretsStore, id: &str) -> Option<ResolvedProvider> {
         if let Some(resolved) = resolve_direct_credential(store, id) {
             return Some(resolved);
         }
+        // Do not silently switch a locked API key to a billed CLI account.
+        if store.inner.needs_unlock(&api_key_slot(id)) {
+            return None;
+        }
     }
     resolve_cli_credential(store, id)
 }
 
-/// Settings / env / keyless resolution, deaf to the off switch. Used by
-/// `providers_status` so the API Keys row still shows the typed key while
-/// the toggle is off — not a CLI login, which has its own Connect row.
-fn resolve_ignoring_enabled(store: &SecretsStore, id: &str) -> Option<ResolvedProvider> {
-    resolve_direct_credential(store, id)
+struct CredentialSource {
+    base_url: String,
+    source: String,
+    env_var: Option<String>,
+}
+
+/// Settings only needs to know which source is configured. In particular
+/// listing a disabled provider must never try to unlock its Keychain entry.
+fn resolve_ignoring_enabled(store: &SecretsStore, id: &str) -> Option<CredentialSource> {
+    let base_url = provider_base_url(store, id)?;
+    let (source, env_var) = if store.inner.has(&api_key_slot(id)).ok()? {
+        (SOURCE_SETTINGS, None)
+    } else {
+        let info = provider_info(id)?;
+        if let Some(var) = info.env_vars.iter()
+            .find(|v| std::env::var(v).is_ok_and(|s| !s.trim().is_empty()))
+        {
+            (SOURCE_ENV, Some((*var).to_string()))
+        } else if info.keyless {
+            (SOURCE_LOCAL, None)
+        } else {
+            return None;
+        }
+    };
+    Some(CredentialSource { base_url, source: source.to_string(), env_var })
 }
 
 fn provider_base_url(store: &SecretsStore, id: &str) -> Option<String> {
@@ -450,54 +477,21 @@ fn provider_base_url(store: &SecretsStore, id: &str) -> Option<String> {
 }
 
 fn resolve_direct_credential(store: &SecretsStore, id: &str) -> Option<ResolvedProvider> {
-    let info = provider_info(id);
-    let base_url = provider_base_url(store, id)?;
-
-    // 1. Explicit key from Settings.
-    if let Ok(Some(key)) = store.inner.get(&api_key_slot(id)) {
-        if !key.trim().is_empty() {
-            return Some(ResolvedProvider {
-                provider: id.to_string(),
-                base_url,
-                api_key: Some(key),
-                source: SOURCE_SETTINGS.to_string(),
-                auth_mode: AUTH_API_KEY.to_string(),
-                account_id: None,
-            });
-        }
-    }
-
-    // 2. Environment.
-    if let Some(info) = info {
-        for var in info.env_vars {
-            if let Ok(val) = std::env::var(var) {
-                if !val.trim().is_empty() {
-                    return Some(ResolvedProvider {
-                        provider: id.to_string(),
-                        base_url,
-                        api_key: Some(val),
-                        source: SOURCE_ENV.to_string(),
-                        auth_mode: AUTH_API_KEY.to_string(),
-                        account_id: None,
-                    });
-                }
-            }
-        }
-    }
-
-    // 3. Loopback servers need no credential at all.
-    if info.is_some_and(|i| i.keyless) {
-        return Some(ResolvedProvider {
-            provider: id.to_string(),
-            base_url,
-            api_key: None,
-            source: SOURCE_LOCAL.to_string(),
-            auth_mode: AUTH_API_KEY.to_string(),
-            account_id: None,
-        });
-    }
-
-    None
+    let resolved = resolve_ignoring_enabled(store, id)?;
+    let api_key = match resolved.source.as_str() {
+        SOURCE_SETTINGS => Some(non_empty(store.inner.get_silent(&api_key_slot(id)).ok()?)?),
+        SOURCE_ENV => Some(non_empty(std::env::var(resolved.env_var?).ok())?),
+        SOURCE_LOCAL => None,
+        _ => return None,
+    };
+    Some(ResolvedProvider {
+        provider: id.to_string(),
+        base_url: resolved.base_url,
+        api_key,
+        source: resolved.source,
+        auth_mode: AUTH_API_KEY.to_string(),
+        account_id: None,
+    })
 }
 
 const SELF_CHECK_CONSENT: &str = "sidex.self-check.ai-enabled";
@@ -604,16 +598,6 @@ pub fn providers_status(store: State<'_, Arc<SecretsStore>>) -> Vec<ProviderStat
             // showing what the provider would resolve to while it's off, so
             // flipping it back on doesn't come with a surprise.
             let resolved = resolve_ignoring_enabled(&store, info.id);
-            let env_var = resolved.as_ref().and_then(|r| {
-                (r.source == SOURCE_ENV)
-                    .then(|| {
-                        info.env_vars
-                            .iter()
-                            .find(|v| std::env::var(v).is_ok_and(|s| !s.trim().is_empty()))
-                            .map(|v| (*v).to_string())
-                    })
-                    .flatten()
-            });
             ProviderStatus {
                 id: info.id.to_string(),
                 label: info.label.to_string(),
@@ -621,13 +605,38 @@ pub fn providers_status(store: State<'_, Arc<SecretsStore>>) -> Vec<ProviderStat
                     .as_ref()
                     .map_or_else(|| info.default_base_url.to_string(), |r| r.base_url.clone()),
                 configured: resolved.is_some(),
+                requires_unlock: store.inner.needs_unlock(&api_key_slot(info.id)),
+                env_var: resolved.as_ref().and_then(|r| r.env_var.clone()),
                 source: resolved.map(|r| r.source),
                 keyless: info.keyless,
-                env_var,
                 enabled: !provider_disabled(&store, info.id),
             }
         })
         .collect()
+}
+
+/// Only an explicit click on a locked, enabled provider may open the system
+/// authorization dialog. Never send its credential to the webview.
+#[tauri::command]
+pub async fn providers_unlock(
+    store: State<'_, Arc<SecretsStore>>,
+    provider: String,
+) -> Result<(), String> {
+    let store = Arc::clone(store.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let slot = api_key_slot(&provider);
+        if provider_info(&provider).is_none() || provider_disabled(&store, &provider)
+            || !store.inner.needs_unlock(&slot)
+        {
+            return Err("此服务未启用或无需解锁。".to_string());
+        }
+        match store.inner.get(&slot) {
+            Ok(Some(value)) if !value.trim().is_empty() => Ok(()),
+            _ => Err("无法解锁钥匙串中的 API 密钥。".to_string()),
+        }
+    })
+    .await
+    .map_err(|_| "钥匙串不可用。".to_string())?
 }
 
 /// Resolve the credential set the model server should run with.
@@ -660,7 +669,7 @@ pub fn providers_save(
 
     match api_key.as_deref().map(str::trim) {
         Some("") | None => {
-            let _ = store.inner.delete(&api_key_slot(&provider));
+            store.inner.delete(&api_key_slot(&provider)).map_err(|e| e.to_string())?;
         }
         Some(key) => store
             .inner
@@ -689,13 +698,14 @@ pub fn providers_save(
 /// The delete action itself, pulled out of `providers_delete` so it's callable
 /// with a plain `&SecretsStore` — both from the command and from tests that
 /// have no `tauri::State` to construct.
-fn delete_provider(store: &SecretsStore, provider: &str) {
-    let _ = store.inner.delete(&api_key_slot(provider));
-    let _ = store.inner.delete_plain(&base_url_slot(provider));
-    let _ = store.inner.delete_plain(&cli_opt_in_slot(provider));
+fn delete_provider(store: &SecretsStore, provider: &str) -> Result<(), sidex_auth::StorageError> {
+    // Preserve the endpoint and off switch if the user denies Keychain access.
+    store.inner.delete(&api_key_slot(provider))?;
+    store.inner.delete_plain(&base_url_slot(provider))?;
+    store.inner.delete_plain(&cli_opt_in_slot(provider))?;
     // Deleting must reset the provider to its true default (on), not leave
     // it stuck off with nothing left to show that in the UI.
-    let _ = store.inner.delete_plain(&provider_off_slot(provider));
+    store.inner.delete_plain(&provider_off_slot(provider))
 }
 
 /// Forget everything stored for a provider, including its CLI opt-in and its
@@ -706,8 +716,7 @@ pub fn providers_delete(
     store: State<'_, Arc<SecretsStore>>,
     provider: String,
 ) -> Result<(), String> {
-    delete_provider(&store, &provider);
-    Ok(())
+    delete_provider(&store, &provider).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1805,7 +1814,7 @@ mod tests {
         let store = test_store();
         let provider = "ollama";
         // Guard against debris from an interrupted earlier run.
-        delete_provider(&store, provider);
+        delete_provider(&store, provider).unwrap();
 
         assert!(
             resolve_inner(&store, provider).is_some(),
@@ -1838,7 +1847,7 @@ mod tests {
 
         set_provider_enabled(&store, provider, false).unwrap();
         assert!(provider_disabled(&store, provider));
-        delete_provider(&store, provider);
+        delete_provider(&store, provider).unwrap();
         assert!(
             !provider_disabled(&store, provider),
             "deleting a provider must reset it to enabled, not leave it stuck off"
@@ -1849,7 +1858,7 @@ mod tests {
     fn cli_connect_and_api_key_toggle_are_independent() {
         let store = test_store();
         let provider = "anthropic";
-        delete_provider(&store, provider);
+        delete_provider(&store, provider).unwrap();
 
         set_provider_enabled(&store, provider, false).unwrap();
         set_cli_opt_in(&store, provider, true).unwrap();
@@ -1877,14 +1886,14 @@ mod tests {
             "disconnecting Claude Code must not change the API key row"
         );
 
-        delete_provider(&store, provider);
+        delete_provider(&store, provider).unwrap();
     }
 
     #[test]
     fn api_keys_status_does_not_treat_a_cli_login_as_a_configured_key() {
         let store = test_store();
         let provider = "anthropic";
-        delete_provider(&store, provider);
+        delete_provider(&store, provider).unwrap();
         set_cli_opt_in(&store, provider, true).unwrap();
 
         let direct = resolve_ignoring_enabled(&store, provider);
@@ -1893,7 +1902,7 @@ mod tests {
             "the API Keys row must not report a Claude Code login as a typed key"
         );
 
-        delete_provider(&store, provider);
+        delete_provider(&store, provider).unwrap();
     }
 
     // -- generic `openai-compatible` connector ---------------------------
@@ -1902,7 +1911,7 @@ mod tests {
     fn generic_openai_compatible_only_resolves_once_a_base_url_is_supplied() {
         let store = test_store();
         let provider = "openai-compatible";
-        delete_provider(&store, provider);
+        delete_provider(&store, provider).unwrap();
 
         assert!(
             resolve_inner(&store, provider).is_none(),
@@ -1926,7 +1935,7 @@ mod tests {
             "must resolve once both a base URL and a key are supplied"
         );
 
-        delete_provider(&store, provider);
+        delete_provider(&store, provider).unwrap();
     }
 
     // -- per-provider header strategy ------------------------------------

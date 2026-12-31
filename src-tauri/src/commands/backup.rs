@@ -17,19 +17,21 @@ impl KeyringVault {
 }
 impl Vault for KeyringVault {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
-        match Self::entry(key)?.get_password() {
+        let entry = Self::entry(key)?;
+        match sidex_auth::storage::with_keyring(|| entry.get_password()) {
             Ok(value) => Ok(Some(value)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(_) => Err("无法读取系统安全凭据库".into()),
         }
     }
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
-        Self::entry(key)?
-            .set_password(value)
+        let entry = Self::entry(key)?;
+        sidex_auth::storage::with_keyring(|| entry.set_password(value))
             .map_err(|_| "无法写入系统安全凭据库".into())
     }
     fn delete(&self, key: &str) -> Result<(), String> {
-        match Self::entry(key)?.delete_credential() {
+        let entry = Self::entry(key)?;
+        match sidex_auth::storage::with_keyring(|| entry.delete_credential()) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(_) => Err("无法清除系统安全凭据".into()),
         }

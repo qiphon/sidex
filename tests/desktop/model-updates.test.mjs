@@ -3,7 +3,7 @@ import { expect, test } from 'bun:test';
 import { chromium } from 'playwright';
 import { installDesktop } from './workbench.mjs';
 
-async function withModels(check) {
+async function withModels(check, locked = false) {
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || Bun.which('chromium') || undefined});
   try {
     const page = await browser.newPage({viewport:{width:1440,height:900}});
@@ -14,7 +14,10 @@ async function withModels(check) {
       return route.fulfill({path: 'dist' + (url.pathname === '/' ? '/index.html' : url.pathname)}).catch(() => route.abort());
     });
     await page.addInitScript(installDesktop, {folder:'/project', files:[], launches:[]});
-    await page.addInitScript(() => {
+    await page.addInitScript(locked => {
+      window.locked = locked;
+      window.unlockCalls = [];
+      window.restarts = 0;
       window.settings = {
         'sidex.models.enabled':['test/b','test/a'],
         'sidex.models.custom':[{id:'test/a',name:'Alpha'},'test/c'],
@@ -35,7 +38,15 @@ async function withModels(check) {
           return;
         }
         if (cmd === 'server_endpoint') return {running:true, port:7433, wsUrl:'ws://127.0.0.1:7433', httpUrl:'http://127.0.0.1:7433'};
-        if (cmd === 'providers_status') return [{id:'test',label:'Test API',enabled:true,configured:true}];
+        if (cmd === 'providers_status') return [{id:'test',label:'Test API',enabled:true,configured:true,source:'settings',requiresUnlock:window.locked}];
+        if (cmd === 'providers_catalog') return [{id:'test',label:'Test API',defaultBaseUrl:'https://example.invalid/',envVars:[],consoleUrl:'',keyless:false}];
+        if (cmd === 'providers_unlock') {
+          window.unlockCalls.push(args.provider);
+          if (!window.allowKeychain) throw Error('cancelled');
+          window.locked = false;
+          return;
+        }
+        if (cmd === 'server_restart') { window.restarts++; return invoke('server_endpoint'); }
         if (cmd === 'providers_list_models') { window.checks++; return models(); }
         if (cmd.startsWith('providers_') || cmd === 'accounts_list') return [];
         return invoke(cmd,args,options);
@@ -43,7 +54,7 @@ async function withModels(check) {
       const fetch = window.fetch;
       window.fetch = (input, ...args) => String(input).endsWith('/v1/models')
         ? Promise.resolve(Response.json(models())) : fetch(input, ...args);
-    });
+    }, locked);
     await page.goto(origin,{waitUntil:'domcontentloaded'});
     await page.waitForFunction(() => window.__sidex_commandService);
     if (!await page.locator('.sc-model-btn').isVisible()) {
@@ -102,3 +113,20 @@ test('a daily change is reviewable from chat and enabling a new model requires a
   await notice.waitFor({state:'hidden'});
   expect(await page.evaluate(() => window.checks)).toBe(2);
 }),90000);
+
+test('locked credentials are only requested by a click and denial leaves a retry', () => withModels(async page => {
+  const settings = page.getByRole('button', { name: '管理钥匙串授权' });
+  await settings.waitFor({timeout:4000});
+  await settings.click();
+  const unlock = page.getByRole('button', { name:'解锁 Test API' });
+  await unlock.waitFor({timeout:4000});
+  expect(await page.evaluate(() => [window.unlockCalls,window.checks])).toEqual([[],0]);
+  await unlock.click();
+  await page.getByText('未能解锁，请重试。').waitFor({timeout:4000});
+  expect(await page.evaluate(() => [window.unlockCalls,window.restarts])).toEqual([['test'],0]);
+  await page.evaluate(() => { window.allowKeychain = true; });
+  await unlock.click();
+  await page.waitForFunction(() => window.restarts === 1 && window.checks === 1, null, {timeout:4000});
+  expect(await page.evaluate(() => window.unlockCalls)).toEqual(['test','test']);
+  expect(await unlock.count()).toBe(0);
+}, true), 30000);

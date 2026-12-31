@@ -49,8 +49,11 @@ export function dismissModelUpdates(storage: Cache, added?: Set<string>): void {
 	save(storage, data);
 }
 
-export function observeModelUpdates(render: (updates: ModelNotice[]) => void) {
-	const update = () => render(pendingModels(localStorage));
+// Keychain access is local to this process, never part of the shared catalog.
+let lockedLabels: string[] = [];
+
+export function observeModelUpdates(render: (updates: ModelNotice[], locked: string[]) => void) {
+	const update = () => render(pendingModels(localStorage), lockedLabels);
 	const otherWindow = (event: StorageEvent) => { if (event.key === CACHE) { update(); } };
 	window.addEventListener(CHANGED, update);
 	window.addEventListener('storage', otherWindow);
@@ -75,18 +78,25 @@ export async function checkForNewModels(invoke: ModelInvoke, storage: Cache, now
 		invoke('providers_status'), invoke('accounts_list').catch(() => []), readModelPreferences(invoke),
 	]);
 	if (!Array.isArray(providers)) { return now + DAY; }
+	const locked = new Map<string, string>();
 	const registered = new Set([...names.keys(), ...(enabled ?? [])]);
 	const active = new Map<string, { label: string; endpoint: string }>();
 	for (const p of providers) {
 		if (!p?.id || !p.configured || !p.enabled) { continue; }
+		if (p.requiresUnlock) {
+			locked.set(p.id, p.label || p.id);
+			continue;
+		}
 		// Keyless loopback defaults show as configured even if the user never selected them.
 		if (p.keyless && ![...registered].some(id => id.startsWith(p.id + '/'))) { continue; }
 		active.set(p.id, { label: p.label || p.id, endpoint: await endpointId(p.baseUrl) });
 	}
+	lockedLabels = [...locked.values()];
+	if (typeof window !== 'undefined') { window.dispatchEvent(new Event(CHANGED)); }
 	// CLI Connect is independent of the API-key switch for the same provider.
 	if (Array.isArray(accounts)) {
 		for (const a of accounts) {
-			if (a?.connected && a.available && !a.expired && !active.has(a.provider)) {
+			if (a?.connected && a.available && !a.expired && !active.has(a.provider) && !locked.has(a.provider)) {
 				active.set(a.provider, { label: a.displayName || a.provider, endpoint: 'cli' });
 			}
 		}
@@ -123,7 +133,8 @@ export async function checkForNewModels(invoke: ModelInvoke, storage: Cache, now
 		const pending = new Set(current.get(p.provider));
 		p.ids = p.ids.filter(id => !registered.has(id) && (!before.has(id) || pending.has(id)));
 	}
-	save(storage, results);
+	// Keep the last baseline while locked. A successful unlock can check immediately.
+	save(storage, [...results, ...[...previous.values()].filter(p => locked.has(p.provider))]);
 	return Math.min(now + DAY, ...results.map(p => p.checkedAt + DAY));
 }
 

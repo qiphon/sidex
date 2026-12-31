@@ -129,8 +129,20 @@ export class SidexChatViewPane extends ViewPane {
 
 		const notice = DOM.append(parent, $('div.sc-model-updates'));
 		notice.setAttribute('role', 'status');
-		this._viewDisposables.add(observeModelUpdates(updates => {
+		this._viewDisposables.add(observeModelUpdates((updates, locked) => {
 			notice.replaceChildren();
+			if (locked.length) {
+				notice.hidden = false;
+				const info = DOM.append(notice, $('div.sc-model-updates-info'));
+				info.textContent = `${locked.join('、')} 需要解锁已保存的 API 密钥。`;
+				const manage = DOM.append(notice, $('button'));
+				manage.textContent = '管理钥匙串授权';
+				manage.onclick = async () => {
+					const { SidexSettingsPanel } = await import('./settings/sidexSettingsPanel.js');
+					SidexSettingsPanel.getInstance().show('models');
+				};
+				return;
+			}
 			notice.hidden = !updates.length;
 			if (!updates.length) { return; }
 			const ids = updates.flatMap(p => p.ids);

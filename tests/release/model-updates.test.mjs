@@ -96,3 +96,18 @@ test('switching a custom provider endpoint creates a separate baseline without s
   await checkForNewModels(invoke,storage,day+200);
   assert.deepEqual(pendingModels(storage).map(p => p.ids),[['a/added']]);
 });
+
+test('a locked provider keeps its catalog without a background authorization or a new daily delay', async () => {
+  const {checkForNewModels, pendingModels} = await api();
+  const {invoke,storage,providers,calls,catalogs} = fixture();
+  await checkForNewModels(invoke,storage,100);
+  providers[0].requiresUnlock = true;
+  catalogs.a.push('a/new');
+  const next = await checkForNewModels(invoke,storage,day+100);
+  assert.ok(next > day+100);
+  assert.deepEqual(calls,['a']);
+  providers[0].requiresUnlock = false;
+  await checkForNewModels(invoke,storage,day+101);
+  assert.deepEqual(calls,['a','a']);
+  assert.deepEqual(pendingModels(storage).map(p => p.ids),[['a/new']]);
+});
