@@ -71,7 +71,7 @@ function harness(intercept) {
 				},
 				close() {
 					this.closed = true;
-				},
+				}
 			};
 			sockets.push(socket);
 			this._ws = socket;
@@ -82,7 +82,7 @@ function harness(intercept) {
 		_buildStreamUrl: () => 'ws://local.invalid',
 		configurationService: { getValue: () => false },
 		_serverModel: 'test',
-		_availableModels: [{ id: 'test' }],
+		_availableModels: [{ id: 'test' }]
 	});
 	Object.defineProperty(chat, 'workspacePath', { value: '/app', configurable: true });
 	chat.connect();
@@ -107,7 +107,7 @@ test('pending creation cannot retarget a user or assistant save or mark a new se
 	await tick();
 	expect(saves().map(m => [m.sessionId, m.content])).toEqual([
 		[first, 'A'],
-		[first, 'reply-A'],
+		[first, 'reply-A']
 	]);
 	b.resolve();
 	await tick();
@@ -117,7 +117,7 @@ test('pending creation cannot retarget a user or assistant save or mark a new se
 			.map(m => [m.sessionId, m.content])
 	).toEqual([
 		[second, 'B'],
-		[second, 'reply-B'],
+		[second, 'reply-B']
 	]);
 	expect(new Set(saves().map(m => m.id)).size).toBe(4);
 });
@@ -228,4 +228,259 @@ test('unread background results do not hold the rollback lock', () => {
 	chat.teams.background.push({ state: { busy: false } });
 	chat.revertToMessage(0);
 	expect(calls.some(c => c.name === 'checkpoint_rollback')).toBe(true);
+});
+
+function hosted(intercept) {
+	const fixture = harness(intercept);
+	const { chat } = fixture;
+	const advertised = { session: 'other', turn: 'round-1', active: false, root: '/other', isOwner: false };
+	const started = [];
+	const events = [];
+	chat._onDidReceiveChunk.fire = event => events.push(event);
+	chat.notificationService = { info: content => events.push({ type: 'notice', content }) };
+	Object.assign(chat.teams, {
+		hosted: true,
+		running: [advertised],
+		async refresh() {},
+		async takeOver(session, turn) {
+			if (session !== advertised.session || turn !== advertised.turn) {
+				return false;
+			}
+			advertised.isOwner = true;
+			return true;
+		},
+		select(session) {
+			advertised.active = session === advertised.session;
+			this.state =
+				session === advertised.session
+					? {
+							root: advertised.root,
+							busy: this.running.includes(advertised),
+							controlled: advertised.isOwner,
+							files: []
+						}
+					: undefined;
+		},
+		async start(...args) {
+			started.push(args);
+			this.state = { root: args[1].root, busy: true, files: [] };
+		}
+	});
+	return { ...fixture, advertised, started, events };
+}
+
+test('hosted prompt is durable before dispatch, private context is absent from its public title', async () => {
+	const write = Promise.withResolvers();
+	const { chat, started } = hosted(name => (name === 'session_save_message' ? write.promise : undefined));
+	const send = chat.sendTeam('<context source="@example">sensitive</context>\n\nreview', 'sensitive comment', {});
+	await tick();
+	expect(started).toEqual([]);
+	write.resolve();
+	expect(await send).toBe(true);
+	expect(started).toHaveLength(1);
+	expect(started[0][0]).toBe(chat.sessionId);
+	expect(started[0][2]).toContain('sensitive comment');
+	expect(started[0][3]).toBeTruthy();
+	expect(started[0][3]).not.toContain('sensitive');
+});
+
+test('failed chat persistence cannot dispatch an orphaned hosted task, retry persists before starting', async () => {
+	let reject = true;
+	const { chat, started, saves } = hosted(name => {
+		if (reject && name === 'session_save_message') {
+			throw new Error('disk error');
+		}
+	});
+	expect(await chat.sendTeam('a short title\nprivate code', '', {})).toBe(false);
+	expect(started).toEqual([]);
+	expect(chat.isStreaming).toBe(false);
+	reject = false;
+	expect(await chat.sendTeam('a short title\nprivate code', '', {})).toBe(true);
+	expect(saves()).toHaveLength(2);
+	expect(saves()[1].id).toBe(saves()[0].id);
+	expect(started[0][3]).toBe('a short title');
+	expect(chat.messages).toHaveLength(1);
+});
+
+test('switching session during the prompt write cannot start a stale turn', async () => {
+	const write = Promise.withResolvers();
+	const { chat, started } = hosted(name => (name === 'session_save_message' ? write.promise : undefined));
+	const pending = chat.sendTeam('A', '', {});
+	await tick();
+	chat.clearMessages();
+	write.resolve();
+	expect(await pending).toBe(false);
+	expect(started).toEqual([]);
+});
+
+test('an unsuccessful hosted start unlocks the composer and keeps the same prompt retryable', async () => {
+	const { chat, saves } = hosted();
+	const response = Promise.withResolvers();
+	chat.teams.start = () => response.promise;
+	const pending = chat.sendTeam('goal', '', {});
+	await tick();
+	expect(chat.isStreaming).toBe(true);
+	response.reject(Error('host unavailable'));
+	expect(await pending).toBe(false);
+	expect(chat.isStreaming).toBe(false);
+	chat.teams.start = async () => {};
+	expect(await chat.sendTeam('goal', '', {})).toBe(true);
+	expect(saves()).toHaveLength(1);
+});
+
+test('a result saved by the host appears once without browser re-persistence', async () => {
+	const { chat, saves } = hosted();
+	await chat.sendTeam('A', '', {});
+	chat.teams.state.busy = false;
+	chat.teams.finish(chat.sessionId, 'done', true);
+	chat.teams.finish(chat.sessionId, 'done', true);
+	chat._persistAllUnpersistedAssistantMessages();
+	await tick();
+	expect(chat.messages.map(m => m.content)).toEqual(['A', 'done']);
+	expect(saves().map(m => m.content)).toEqual(['A']);
+	expect(chat.isStreaming).toBe(false);
+});
+
+test('a remote completion invalidates an in-flight history read without writing again', async () => {
+	const old = Promise.withResolvers();
+	let reads = 0;
+	const { chat, saves } = hosted(name => {
+		if (name === 'session_load')
+			return reads++ ? [{ role: 'assistant', content: 'completed', created_at: 4 }] : old.promise;
+	});
+	const load = chat.loadSessionAsync('other');
+	await tick();
+	chat.teams.finish('other', 'completed', true);
+	old.resolve([]);
+	await load;
+	expect(saves()).toHaveLength(0);
+	expect(chat.messages.map(m => m.content)).toEqual(['completed']);
+});
+
+test('ownership must be acquired before loading and a live solo turn is never disconnected to claim a task', async () => {
+	const { chat, calls, sockets } = hosted();
+	expect(await chat.takeOverTeam('other', 'stale')).toBe(false);
+	chat.sendMessage('local');
+	expect(await chat.takeOverTeam('other', 'round-1')).toBe(false);
+	expect(sockets[0].closed).not.toBe(true);
+	expect(calls.some(c => c.name === 'session_load')).toBe(false);
+});
+
+for (const mode of ['team', 'solo']) {
+	test(mode + ' followups on foreign history start a clean local session after a transfer', async () => {
+		const { chat, started, saves, events } = hosted(name =>
+			name === 'session_load' ? [{ role: 'user', content: 'foreign content', created_at: 100 }] : undefined
+		);
+		expect(await chat.takeOverTeam('other', 'round-1')).toBe(true);
+		expect(chat.sessionId).toBe('other');
+		expect(chat.teams.state.controlled).toBe(true);
+		expect(chat.isStreaming).toBe(true);
+		chat.teams.running = [];
+		chat.teams.state.busy = false;
+		chat.teams.finish('other', 'foreign done', true);
+		if (mode === 'team') {
+			expect(await chat.sendTeam('local', '', {})).toBe(true);
+			expect(started[0][2]).not.toContain('foreign');
+		} else {
+			chat.sendMessage('local');
+		}
+		await tick();
+		expect(chat.sessionId).not.toBe('other');
+		expect(chat.messages.map(m => m.content)).toEqual(['local']);
+		expect(saves().map(s => s.sessionId)).toEqual([chat.sessionId]);
+		expect(events.some(e => e.type === 'notice')).toBe(true);
+	});
+}
+
+test('active remote tasks block history deletion and rollback even if not present in local background', async () => {
+	const { chat, calls } = hosted();
+	chat._enqueueUserMessage('A');
+	chat.revertToMessage(0);
+	await chat.deleteSession('other');
+	expect(calls.some(c => c.name === 'session_delete' || c.name === 'checkpoint_rollback')).toBe(false);
+	chat.teams.running = [];
+	await chat.deleteSession('other');
+	expect(calls.filter(c => c.name === 'session_delete')).toHaveLength(1);
+});
+
+test('host notification uses database message identity, preserving distinct retries with identical text', async () => {
+	const { chat, saves } = hosted(name =>
+		name === 'session_load' ? [{ id: 'result-1', role: 'assistant', content: 'done', created_at: 1 }] : undefined
+	);
+	await chat.loadSessionAsync('other');
+	chat.teams.finish('other', 'done', true, 'result-1');
+	chat.teams.finish('other', 'done', true, 'result-2');
+	chat.teams.finish('other', 'done', true, 'result-2');
+	await tick();
+	expect(saves()).toHaveLength(0);
+	expect(chat.messages.map(m => m.content)).toEqual(['done', 'done']);
+});
+
+test('a lost claim cannot stop a remote operation from a stale window', async () => {
+	const { chat } = hosted();
+	await chat.loadSessionAsync('other');
+	let cancelled = false;
+	chat.teams.active = { cancel: () => (cancelled = true) };
+	chat.stopStreaming();
+	expect(cancelled).toBe(false);
+	expect(chat.isStreaming).toBe(true);
+});
+
+test('a newly hosted conversation does not expose attachment or review context in its history title', async () => {
+	for (const [text, comments] of [
+		['<attachments>private-image</attachments>\nhello', ''],
+		['', '**Code comments** private']
+	]) {
+		const { chat, started, calls } = hosted();
+		expect(await chat.sendTeam(text, comments, {})).toBe(true);
+		const title = calls.find(c => c.name === 'session_create').title;
+		expect(title).toBe(started[0][3]);
+		expect(title).not.toContain('private');
+	}
+});
+
+test('a delayed result must not release a newer solo request in the same conversation', async () => {
+	const { chat, advertised } = hosted();
+	advertised.root = '/app';
+	chat.teams.running = [];
+	await chat.loadSessionAsync('other');
+	chat.sendMessage('solo');
+	chat.teams.finish('other', 'completed', true, 'late-id');
+	expect(chat.isStreaming).toBe(true);
+});
+
+test('failed team creation never writes orphan messages and can be retried', async () => {
+	let fail = true;
+	const { chat, started, saves } = hosted(name => {
+		if (name === 'session_create' && fail) {
+			throw new Error('database closed');
+		}
+	});
+	expect(await chat.sendTeam('hello', '', {})).toBe(false);
+	expect(saves()).toHaveLength(0);
+	expect(started).toHaveLength(0);
+	fail = false;
+	expect(await chat.sendTeam('hello', '', {})).toBe(true);
+	expect(saves()).toHaveLength(1);
+	expect(started).toHaveLength(1);
+});
+
+test('host data arriving while preparing a new task cannot make its active turn look idle', async () => {
+	const { chat } = hosted();
+	chat.teams.refresh = async () => {
+		chat.teams.state = { busy: true, controlled: false };
+	};
+	expect(await chat.sendTeam('local', '', {})).toBe(false);
+	expect(chat.isStreaming).toBe(true);
+});
+
+test('the workspace switch notice survives replacement of the chat message pane', async () => {
+	const { chat } = hosted();
+	const visible = [];
+	chat.notificationService = { info: text => visible.push(text) };
+	chat.teams.running = [];
+	await chat.loadSessionAsync('other');
+	chat.sendMessage('new question');
+	expect(visible).toHaveLength(1);
+	expect(visible[0]).toContain('当前项目');
 });

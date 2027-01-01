@@ -47,3 +47,129 @@
 .sc-team-options p { margin: 0; }
 .sc-team-options button + button { margin-left: 7px; }
 .sc-team-options :disabled { opacity: .55; }
+
+/* One compact directory for the window, separate from the selected conversation. */
+.sc-team-running {
+	--sc-running-border: var(--vscode-widget-border, color-mix(in srgb, currentColor 16%, transparent));
+	box-sizing: border-box;
+	display: flex;
+	flex-direction: column;
+	flex: 0 1 auto;
+	min-height: 30px;
+	max-height: min(26%, 220px);
+	overflow: auto;
+	overscroll-behavior: contain;
+	margin: 3px 12px;
+	border: 1px solid var(--sc-running-border);
+	border-radius: 7px;
+	font-size: 12px;
+	line-height: 1.45;
+	background: var(--vscode-editorWidget-background);
+}
+.sc-team-running[hidden], .sc-team-running [hidden] { display: none !important; }
+.sc-team-running-header, .sc-team-running-row {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	padding: 4px 7px;
+}
+.sc-team-running-header { flex: none; }
+.sc-team-running button, .sc-team-running input {
+	font: inherit;
+	color: inherit;
+	min-width: 0;
+	padding: 3px 6px;
+	border-radius: 5px;
+	box-sizing: border-box;
+}
+.sc-team-running button {
+	border: 1px solid transparent;
+	cursor: pointer;
+	flex: none;
+}
+.sc-team-running button:focus-visible, .sc-team-running input:focus-visible {
+	outline: 1px solid var(--vscode-focusBorder, Highlight) !important;
+	outline-offset: -1px;
+}
+.sc-team-running .sc-team-running-toggle {
+	background: transparent;
+	padding: 2px;
+	font-weight: 600;
+}
+.sc-team-running-toggle::before {
+	content: '›';
+	display: inline-block;
+	font-size: 15px;
+	line-height: 1;
+	margin-right: 7px;
+}
+.sc-team-running-toggle[aria-expanded=true]::before { transform: rotate(90deg); }
+.sc-team-running .sc-team-running-search {
+	flex: 1;
+	background: var(--vscode-input-background);
+	color: var(--vscode-input-foreground, inherit);
+	border: 1px solid var(--sc-running-border);
+}
+.sc-team-running-list {
+	overflow: auto;
+	overscroll-behavior: contain;
+	min-height: 3.75em;
+}
+.sc-team-running-row {
+	border-top: 1px solid var(--sc-running-border);
+}
+.sc-team-running-row.current { background: var(--vscode-list-inactiveSelectionBackground); }
+.sc-team-running-info {
+	flex: 1;
+	min-width: 0;
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr) auto auto;
+	align-items: center;
+	column-gap: 7px;
+	row-gap: 2px;
+}
+.sc-team-running-project, .sc-team-running-title {
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	overflow: hidden;
+}
+.sc-team-running-project {
+	color: var(--vscode-textLink-foreground);
+	max-width: 8em;
+}
+.sc-team-running-tasks {
+	grid-column: 1 / -1;
+	overflow-wrap: anywhere;
+}
+.sc-team-running-progress, .sc-team-running-tasks, .sc-team-running-empty, .sc-team-remote-notice {
+	color: var(--vscode-descriptionForeground, inherit);
+}
+.sc-team-running-pending { color: var(--vscode-editorWarning-foreground); }
+.sc-team-running-progress { font-variant-numeric: tabular-nums; }
+.sc-team-running-error { color: var(--vscode-errorForeground); }
+.sc-team-remote-notice, .sc-team-running-error, .sc-team-running-empty { padding: 3px 9px 6px; }
+.sc-team-running .sc-team-takeover {
+	background: var(--vscode-button-secondaryBackground, transparent);
+	color: var(--vscode-button-secondaryForeground, inherit);
+	border-color: var(--sc-running-border);
+}
+.sc-team-running .sc-team-takeover:disabled {
+	background: transparent;
+	color: var(--vscode-descriptionForeground, inherit);
+	cursor: default;
+	border-color: transparent;
+}
+.sc-team-running button:hover:not(:disabled) {
+	background: var(--vscode-button-secondaryHoverBackground);
+	color: var(--vscode-button-secondaryForeground, inherit);
+}
+
+/* On small floating panels the composer can be taller than the available space.
+   Keep each section reachable instead of shrinking the approval card to zero. */
+.sidex-chat-view:has(> .sc-team-running:not([hidden])) {
+	overflow-y: auto;
+}
+.sc-team-running:has(.sc-team-running-list:not([hidden])) { min-height: 84px; }
+.sc-team-running:has(.sc-team-running-list:not([hidden])):has(.sc-team-remote-notice:not([hidden])) { min-height: 9.5em; }
+.sc-team-running:not([hidden]) ~ .sc-team-cards { min-height: 80px; }
+.sc-team-running:not([hidden]) ~ .sc-messages { min-height: 64px; }

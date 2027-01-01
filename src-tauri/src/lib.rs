@@ -427,8 +427,10 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
                 webview.state::<Arc<WatchStore>>().close_window(webview.label());
             }
         })
+        .manage(commands::team_host::TeamHost::default())
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
+                commands::team_host::destroyed(window.app_handle(), window.label());
                 window.state::<Arc<WatchStore>>().close_window(window.label());
                 window.state::<ExtensionHostPool>().close_window(window.label());
                 window.state::<Arc<TerminalStore>>().close_window(window.label());
@@ -720,6 +722,14 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             cli::uninstall_shell_command,
             // AI Agent
             commands::agent::agent_execute_tool,
+            commands::team_host::team_host_list,
+            commands::team_host::team_host_call,
+            commands::team_host::team_host_ready,
+            commands::team_host::team_host_reply,
+            commands::team_host::team_host_busy,
+            commands::team_host::team_host_dirty,
+            commands::team_host::team_host_claim,
+            commands::team_host::team_host_release,
             commands::agent::agent_team_tool,
             commands::agent::agent_cancel_team_tool,
             // Local account, providers, and the local agent server

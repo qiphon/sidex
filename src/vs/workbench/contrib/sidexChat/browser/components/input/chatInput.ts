@@ -633,7 +633,14 @@ export class ChatInput extends Component {
 
 		// Stop button — custom SVG (circle + square)
 		this._stopBtn = DOM.append(right, $('button.sc-stop-btn'));
-		this._stopBtn.title = 'Stop';
+		const syncControl = () => {
+			const state = this._chatService.teams.state;
+			const readOnly = state?.busy && state.controlled === false;
+			(this._stopBtn as HTMLButtonElement).disabled = !!readOnly;
+			this._stopBtn.title = readOnly ? '请先接管此任务' : 'Stop';
+		};
+		this._register(this._chatService.teams.onChange(syncControl));
+		syncControl();
 		this._stopBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><path d="M5 4C4.44772 4 4 4.44772 4 5V9C4 9.5523 4.44772 10 5 10H9C9.5523 10 10 9.5523 10 9V5C10 4.44772 9.5523 4 9 4H5ZM0 7C0 3.13401 3.13401 0 7 0C10.866 0 14 3.13401 14 7C14 10.866 10.866 14 7 14C3.13401 14 0 10.866 0 7Z"/></svg>';
 		this._stopBtn.style.display = 'none';
 		this.on(this._sendBtn, 'click', () => void this._doSend());

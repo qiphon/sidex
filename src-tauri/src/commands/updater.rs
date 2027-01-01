@@ -131,6 +131,12 @@ async fn watch_restart(app: AppHandle) {
                 return;
             }
             Ok(Some(request)) if !request.answered => {
+                // A background-only process has no UI left to answer. Active
+                // jobs veto restarts rather than being terminated mid-write.
+                if super::team_host::running(&app) || app.get_webview_window("main").is_none() {
+                    let _ = window.respond(&request.id, !super::team_host::running(&app));
+                    continue;
+                }
                 // Repeat until acknowledged, including windows still loading the workbench.
                 preparing = true;
                 let _ = app.emit(PREPARE_EVENT, request.id);
@@ -327,6 +333,9 @@ pub async fn update_quit_and_install(
     app: AppHandle,
     state: tauri::State<'_, UpdateManagerState>,
 ) -> Result<(), String> {
+    if super::team_host::running(&app) {
+        return Err("请先等待本窗口的 AI 协作结束或停止任务，再重启更新。".into());
+    }
     let manager = require_manager(&state)?.clone();
     if !matches!(
         manager.state(),

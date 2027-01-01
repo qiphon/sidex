@@ -11,6 +11,7 @@ import { createDecorator } from '../../../../platform/instantiation/common/insta
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
 import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { isCodeEditor } from '../../../../editor/browser/editorBrowser.js';
@@ -38,6 +39,7 @@ export interface IWorkspaceContext {
 }
 
 export interface IChatMessage {
+	readonly id?: string;
 	role: 'user' | 'assistant' | 'system';
 	content: string;
 	thinkingContent?: string;
@@ -132,6 +134,7 @@ export interface ISidexChatService {
 	readonly onDidChangeStreaming: Event<boolean>;
 
 	readonly teams: TeamHub;
+	takeOverTeam(session: string, turn: string): Promise<boolean>;
 	sendTeam(text: string, comments: string, settings: TeamSettings): Promise<boolean>;
 	connect(): void;
 	disconnect(): void;
@@ -182,6 +185,8 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	private _connectionState: ConnectionState = 'disconnected';
 	private _sessionId: string | null = null;
 	private _dbSessionId: string | null = null;
+	private _sessionWorkspace?: string;
+	private _teamStreaming = false;
 	private _currentAssistantMessage: IChatMessage | null = null;
 	private _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	private _reconnectAttempts = 0;
@@ -227,7 +232,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	// is separate from the local history ID, which exists before the first reply.
 	private _soloSocket?: WebSocket;
 	private readonly _soloSessionIds = new Map<string, string>();
-	private readonly _sessionWrites = new Map<string, Promise<unknown>>();
+	private readonly _sessionWrites = new Map<string, Promise<boolean>>();
 	private readonly _persistedMessages = new Set<IChatMessage>();
 
 	private readonly _onDidReceiveChunk = this._register(new Emitter<IStreamChunk>());
@@ -268,6 +273,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		@IConfigurationService private readonly configurationService: IConfigurationService,
 		@IEditorService private readonly editorService: IEditorService,
 		@IWorkspaceContextService private readonly contextService: IWorkspaceContextService,
+		@INotificationService private readonly notificationService: INotificationService,
 		@IEditorGroupsService private readonly editorGroupsService: IEditorGroupsService,
 		@IExplorerService private readonly explorerService: IExplorerService,
 		@IUpdateService private readonly updateService: IUpdateService,
@@ -278,8 +284,15 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		super();
 		SidexChatService.INSTANCE = this;
 		this._register(this.teams.onChange(() => {
-			if (this.teams.state?.busy) { this._setStreaming(true); }
+			const busy = !!this.teams.state?.busy;
+			if (busy !== this._teamStreaming) {
+				this._teamStreaming = busy;
+				this._setStreaming(busy);
+			}
 		}));
+		this._register(this.teams.onError(text => this._onDidReceiveChunk.fire({ type: 'error', content: text })));
+		const invoke = SidexChatService._getTauriInvoke();
+		if (invoke) { this.teams.connect(invoke); }
 		// Only restore the last selection for legacy profiles without an enabled list.
 		try { this._serverModel = localStorage.getItem(SidexChatService.MODEL_STORAGE_KEY) || ''; } catch { /* unavailable */ }
 
@@ -602,24 +615,49 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		if (!this.teams.state?.busy) { this._setStreaming(false); }
 	}
 
-	readonly teams = this._register(new TeamHub((session, content) => {
-		const result: IChatMessage = { role: 'assistant', content, timestamp: Date.now() };
+	readonly teams = this._register(new TeamHub((session, content, persisted, messageId) => {
+		// The host is the only writer of its results. A concurrent session_load
+		// may already contain this message, or may still return the old rows.
+		if (this._loadingSession?.id === session) { this._loadingSession.changed = true; }
+		const result: IChatMessage = { id: messageId, role: 'assistant', content, timestamp: Date.now() };
 		if (session === this.sessionId) {
+			// A delayed delivery must not splice a result into a newer solo turn.
+			if (persisted && this.isStreaming && !this._teamStreaming && (this._pendingSend || this._ws === this._soloSocket)) { return; }
+			const last = this._messages.at(-1);
+			if (persisted && (messageId ? this._messages.some(m => m.id === messageId)
+				: last?.role === 'assistant' && last.content === content)) { return; }
 			this._messages.push(result);
-			this._persistMessage(result);
+			if (persisted) { this._persistedMessages.add(result); }
+			else { void this._persistMessage(result); }
 			this._onDidChangeMessages.fire(this._messages);
-			this._setStreaming(false);
-			if (this.teams.state?.files.length) {
+			if (!this.teams.state?.busy) { this._setStreaming(false); }
+			if (this.teams.state?.files.length && (!this.teams.state.root || this.teams.state.root === this.workspacePath)) {
 				this._indexing.scheduleRefresh();
 				this._refreshExplorerIfNeeded('write_file');
 			}
-		} else {
-			this._persistMessage(result, session);
+		} else if (!persisted) {
+			void this._persistMessage(result, session);
 		}
 	}));
 
+	async takeOverTeam(session: string, turn: string): Promise<boolean> {
+		if (this.isStreaming && !this.teams.state?.busy) {
+			this._onDidReceiveChunk.fire({ type: 'notice', content: '请先停止或等待当前对话完成，再接管任务。' });
+			return false;
+		}
+		const previous = this.sessionId;
+		const root = this.teams.running.find(item => item.session === session && item.turn === turn)?.root;
+		if (!await this.teams.takeOver(session, turn)) { return false; }
+		if (previous !== this.sessionId || (this.isStreaming && !this.teams.state?.busy)) { return false; }
+		await this.loadSessionAsync(session);
+		if (this.sessionId !== session) { return false; }
+		if (root) { this._sessionWorkspace = root; }
+		return true;
+	}
+
 	async sendTeam(text: string, comments: string, settings: TeamSettings): Promise<boolean> {
 		if (this.isStreaming) { return false; }
+		this._ensureLocalConversation();
 		const root = this.workspacePath;
 		const invoke = SidexChatService._getTauriInvoke();
 		const enabled = (id: string) => this._availableModels.some(m => m.id === id);
@@ -643,6 +681,9 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		const pending = this._beginSend();
 		let cwd = root;
 		try {
+			if (this.teams.hosted) { await this.teams.refresh(); }
+			if (!this._isPending(pending)) { return false; }
+			if (this.teams.state?.busy) { throw new Error('此会话已有正在运行的协作任务。'); }
 			const endpoint = await resolveServerEndpoint();
 			if (!this._isPending(pending)) { return false; }
 			if (!endpoint.running) { throw new Error('本地 AI 服务不可用'); }
@@ -661,26 +702,30 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 				previous, activeFile: comments ? null : ctx.activeFile,
 				selection: comments ? null : ctx.selection?.slice(0, 16000),
 			};
-			this._enqueueUserMessage(userText, true);
+			const save = this._enqueueUserMessage(userText, true);
 			const session = this.sessionId!;
-			this._pendingSend = undefined;
-			this.teams.start(session, {
+			if (this.teams.hosted && !await save) { throw new Error('保存会话失败，未启动后台任务，请重试。'); }
+			if (!this._isPending(pending)) { return false; }
+			await this.teams.start(session, {
 				...settings, root, cwd, mode, model, permission, invoke, storage: localStorage,
 				url: this._buildStreamUrl(),
 				dirty: path => this.textFileService.isDirty(URI.joinPath(URI.file(cwd), path)),
 				enabled: id => root === this.workspacePath && enabled(id),
-			}, userText + '\n\n<context>\n' + JSON.stringify(context) + '\n</context>');
+			}, userText + '\n\n<context>\n' + JSON.stringify(context) + '\n</context>', this._conversationTitle(text));
+			if (this._pendingSend === pending) { this._pendingSend = undefined; }
 			return true;
 		} catch (e) {
 			if (!this._isPending(pending)) { return false; }
-			this._setStreaming(false);
+			this._pendingSend = undefined;
+			this._setStreaming(!!this.teams.state?.busy);
 			return error(String(e));
 		}
 	}
 
 	sendMessage(text: string): void {
 		if (this.isStreaming) { return; }
-		this._enqueueUserMessage(text);
+		this._ensureLocalConversation();
+		void this._enqueueUserMessage(text);
 		const pending = this._beginSend();
 		const send = () => {
 			if (!this._isPending(pending)) { return; }
@@ -716,6 +761,16 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		this.connect();
 	}
 
+	// A controller may inspect or intervene in a task belonging to another
+	// project, but the next user turn must never mix the two workspaces.
+	private _ensureLocalConversation(): void {
+		if (this._sessionWorkspace !== undefined && this._sessionWorkspace !== (this.workspacePath ?? '')) {
+			this.clearMessages();
+			// An inline chat toast would be discarded when the pane switches sessions.
+			this.notificationService.info('上一任务属于其他项目，已在当前项目开启新会话。');
+		}
+	}
+
 	// Turn identity matters when a stopped request finishes preparing after
 	// another send has started in the same conversation and workspace.
 	private _beginSend(): PendingSend {
@@ -739,6 +794,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	 * Do not schedule a second, implicit send on reconnect for a retryable batch. */
 	async sendCodeComments(text: string, comments: string): Promise<boolean> {
 		if (this.isStreaming) { return false; }
+		this._ensureLocalConversation();
 		if (!this._ws || this._connectionState !== 'connected') {
 			this.connect();
 			return false;
@@ -763,18 +819,20 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	}
 
 	/** Show the user's turn immediately, even if the socket is down. */
-	private _enqueueUserMessage(text: string, team = false): void {
+	private _enqueueUserMessage(text: string, team = false): Promise<boolean> {
 		this._ensureSessionId();
+		this._sessionWorkspace = this.workspacePath ?? '';
 
 		const lastMsg = this._messages[this._messages.length - 1];
 		if (lastMsg && lastMsg.role === 'user' && lastMsg.content === text) {
-			return;
+			return this._persistMessage(lastMsg);
 		}
 
 		// Team writes may outlive the current conversation. They must not share
 		// the foreground chat's global rollback checkpoint.
 		const checkpointLabel = team ? undefined : `msg-${Date.now()}`;
 		const userMsg: IChatMessage = {
+			id: crypto.randomUUID(),
 			role: 'user',
 			content: text,
 			timestamp: Date.now(),
@@ -783,8 +841,9 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		this._messages.push(userMsg);
 		this._revertedMessages = [];
 		if (checkpointLabel) { void this._createCheckpoint(checkpointLabel); }
-		this._persistMessage(userMsg);
+		const save = this._persistMessage(userMsg);
 		this._onDidChangeMessages.fire(this._messages);
+		return save;
 	}
 
 	revertToMessage(messageIndex: number): void {
@@ -793,7 +852,8 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			return;
 		}
 
-		if (this.isStreaming || this.teams.state?.busy || this.teams.background.some(r => r.state.busy)) {
+		if (this.isStreaming || this.teams.state?.busy || this.teams.background.some(r => r.state.busy)
+			|| this.teams.running?.length) {
 			this._onDidReceiveChunk.fire({ type: 'notice', content: '请先停止或等待当前和后台任务完成，再回滚修改。' });
 			return;
 		}
@@ -994,6 +1054,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		this._sessionId = null;
 		this._sessionGitStatus = null;
 		this._dbSessionId = null;
+		this._sessionWorkspace = undefined;
 		this._persistedMessages.clear();
 		this._currentAssistantMessage = null;
 		this._lastPromptTokens = 0;
@@ -1038,7 +1099,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			} while (load.changed);
 			this._messages = dbMessages.map(m => {
 				const msg: IChatMessage = {
-					role: m.role as IChatMessage['role'],
+					id: m.id, role: m.role as IChatMessage['role'],
 					content: m.content,
 					timestamp: m.created_at * 1000,
 				};
@@ -1058,6 +1119,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 				this._persistedMessages.add(msg);
 			}
 			this.teams?.select(sessionId, this.workspacePath ?? undefined);
+			this._sessionWorkspace = this.teams?.state?.root ?? this.workspacePath ?? '';
 			this._setStreaming(!!this.teams?.state?.busy);
 			this._onDidChangeMessages.fire(this._messages);
 		} catch { /* ignore */ }
@@ -1070,6 +1132,12 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		const invoke = SidexChatService._getTauriInvoke();
 		if (!invoke) { return; }
 		try {
+			if (this.teams.hosted) { await this.teams.refresh(); }
+			if (this.teams.running?.some(item => item.session === sessionId)
+				|| (this.sessionId === sessionId && (this.teams.state?.busy || this._pendingSend))) {
+				this._onDidReceiveChunk.fire({ type: 'notice', content: '请先停止或等待任务完成，再删除会话。' });
+				return;
+			}
 			if (this._loadingSession?.id === sessionId) { this._loadingSession = undefined; }
 			this.teams.remove(sessionId);
 			await this._sessionWrites.get(sessionId);
@@ -1135,13 +1203,20 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		return g.__TAURI_INVOKE__ ?? g.__TAURI_INTERNALS__?.invoke ?? null;
 	}
 
+	private _conversationTitle(text: string): string {
+		const first = text.trim().split(/\r?\n/, 1)[0];
+		return !first || /^(?:<|!\[|Attached file:|\*\*Code comments|```)/i.test(first)
+			? '对话' : first.slice(0, 50);
+	}
+
 	// Serialize creation and saves per conversation, including results from
 	// background teams. No continuation reads the new selection to route a save.
-	private _persistMessage(msg: IChatMessage, backgroundSession?: string): void {
+	private _persistMessage(msg: IChatMessage, backgroundSession?: string): Promise<boolean> {
 		const invoke = SidexChatService._getTauriInvoke();
-		if (!invoke || this._persistedMessages.has(msg)) { return; }
+		if (!invoke) { return Promise.resolve(false); }
 
 		const sessionId = backgroundSession ?? this._dbSessionId ?? this._ensureSessionId();
+		if (this._persistedMessages.has(msg)) { return this._sessionWrites.get(sessionId) ?? Promise.resolve(true); }
 		if (this._loadingSession?.id === sessionId) { this._loadingSession.changed = true; }
 		if (!backgroundSession) {
 			this._persistedMessages.add(msg);
@@ -1149,26 +1224,34 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 				this._dbSessionId = sessionId;
 				const title = this._messages.find(m => m.role === 'user')?.content || 'Untitled';
 				const create = invoke('session_create', {
-					id: sessionId, title: title.slice(0, 50) + (title.length > 50 ? '...' : ''),
+					id: sessionId, title: this._conversationTitle(title),
 					model: this._serverModel, mode: this._currentMode, workspace: this.workspacePath ?? '',
-				}).catch(() => {
+				}).then(() => true, () => {
 					if (this._dbSessionId === sessionId) { this._dbSessionId = null; }
+					return false;
 				});
 				this._sessionWrites.set(sessionId, create);
 			}
 		}
 		const record = {
-			id: crypto.randomUUID(), sessionId, role: msg.role, content: msg.content,
+			id: msg.id ?? crypto.randomUUID(), sessionId, role: msg.role, content: msg.content,
 			toolCalls: msg.toolCalls ? JSON.stringify(msg.toolCalls) : null,
 			toolCallId: null, createdAt: Math.floor(msg.timestamp / 1000),
 		};
-		const previous = this._sessionWrites.get(sessionId) ?? Promise.resolve();
-		const save = previous.then(() => invoke('session_save_message', record))
-			.catch(() => { this._persistedMessages.delete(msg); })
+		const previous = this._sessionWrites.get(sessionId) ?? Promise.resolve(true);
+		const save = previous.then(async ready => {
+			if (ready) { await invoke('session_save_message', record); }
+			return ready;
+		}).catch(() => false)
+			.then(saved => {
+				if (!saved) { this._persistedMessages.delete(msg); }
+				return saved;
+			})
 			.finally(() => {
 				if (this._sessionWrites.get(sessionId) === save) { this._sessionWrites.delete(sessionId); }
 			});
 		this._sessionWrites.set(sessionId, save);
+		return save;
 	}
 
 	private _persistAllUnpersistedAssistantMessages(): void {
@@ -1204,7 +1287,14 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	}
 
 	stopStreaming(): void {
-		if (this.teams?.state?.busy) { this.teams.active?.cancel(); return; }
+		if (this.teams?.state?.busy) {
+			if (this.teams.state.controlled === false) {
+				this._onDidReceiveChunk.fire({ type: 'notice', content: '请先接管任务，再停止执行。' });
+			} else {
+				this.teams.active?.cancel();
+			}
+			return;
+		}
 		if (!this._pendingSend && this._isStreaming && this._ws) {
 			this.disconnect();
 			this.connect();

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "team-host",
+  "description": "Receive directed task requests in the local SideX team executor.",
+  "windows": ["sidex-team-host"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

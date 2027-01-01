@@ -1,5 +1,6 @@
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import type { ISidexChatService } from './sidexChatService.js';
+import { RunningTeams } from './runningTeams.js';
 import { TeamCards } from './teamCards.js';
 import { teamGoal, type TeamMode } from './teamTransport.js';
 import type { TeamSettings } from './teamSession.js';
@@ -38,11 +39,22 @@ export class TeamControls extends Disposable {
 	constructor(parent: HTMLElement, private readonly service: ISidexChatService, open: (cwd: string, path: string, turn: string, before?: string) => void) {
 		super();
 		const teams = service.teams;
+		const directory = this._register(new RunningTeams(parent, service));
 		const cards = this._register(new TeamCards(parent, {
 			cancel: id => teams.active?.cancel(id),
 			retry: id => { if (!service.isStreaming) { teams.retry(id); } },
 			supplement: (id, text) => teams.active?.supplement(id, text) ?? false,
-			openFile: path => { if (teams.state) { open(teams.state.cwd, path, teams.state.id, teams.active?.original(path)); } },
+			openFile: async path => {
+				const state = teams.state;
+				if (!state || state.controlled === false) { return; }
+				let before: string | undefined;
+				try {
+					before = await teams.active?.original(path);
+				} catch { /* An expired comparison can still open the current file. */ }
+				if (teams.state?.id === state.id && teams.state.controlled !== false && teams.state.files.includes(path)) {
+					open(state.cwd, path, state.id, before);
+				}
+			},
 		}));
 		const bar = document.createElement('div');
 		bar.className = 'sc-team-bar';
@@ -65,8 +77,14 @@ export class TeamControls extends Disposable {
 		this.toggle.onclick = () => this.showSettings(this.config.hidden);
 		const background = document.createElement('button');
 		background.className = 'sc-team-background';
+		const pending = () => teams.running.find(t => t.pending && (!t.active || !t.isOwner));
 		background.onclick = () => {
-			const other = teams.background.find(r => r.state.approvals.length) ?? teams.background.find(r => !r.state.busy) ?? teams.background[0];
+			const review = pending();
+			if (review) {
+				void directory.open(review.session, review.turn);
+				return;
+			}
+			const other = teams.background.find(r => !r.state.busy) ?? teams.background[0];
 			if (other) { service.loadSession(other.session); }
 		};
 		this.note.className = 'sc-team-notice';
@@ -78,11 +96,11 @@ export class TeamControls extends Disposable {
 		parent.append(this.config, this.note, bar);
 		this.buildSettings();
 		const refresh = () => {
+			directory.update();
 			cards.update(teams.state);
-			const others = teams.background;
-			background.hidden = !others.length;
-			background.textContent = others.some(r => r.state.approvals.length) ? '待审批' :
-				others.some(r => !r.state.busy) ? '查看后台结果' : '后台 ' + others.length;
+			const review = pending();
+			background.hidden = !review && !teams.background.some(r => !r.state.busy);
+			background.textContent = review ? (review.isOwner ? '待审批' : '接管审批') : '查看后台结果';
 			this.mode.disabled = service.isStreaming || !!teams.state?.busy;
 		};
 		this._register(teams.onChange(refresh));

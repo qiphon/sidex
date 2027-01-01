@@ -131,7 +131,19 @@ pub async fn agent_team_tool(
         .acquire()
         .await
         .map_err(|e| e.to_string())?;
+    let write_lock = if matches!(request.name.as_str(), "write_file" | "edit_file") {
+        let relative = request
+            .arguments
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("Missing file path")?;
+        let file = std::path::Path::new(&request.cwd).join(relative);
+        Some(super::team_host::require_clean(&app, &file).await?)
+    } else {
+        None
+    };
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = write_lock;
         sidex_agent::team::execute_with_on_write(&ticket, &request, |path| {
             app.state::<CheckpointStore>()
                 .forget_path(&path.to_string_lossy());

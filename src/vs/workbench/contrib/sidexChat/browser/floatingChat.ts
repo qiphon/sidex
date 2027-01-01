@@ -218,8 +218,8 @@ export class FloatingChat extends Disposable implements IWorkbenchContribution {
 	}
 
 	private shouldConfirmClose(): boolean {
-		return this.observing && (this.chat.isStreaming || this.comments.size > 0 ||
-			!!this.team?.running || !!this.team?.pending || !!this.panel.querySelector(prompts + ', .sc-attachment-pills > *') ||
+		return this.observing && ((this.chat.isStreaming && !(this.chat.teams.hosted && this.chat.teams.state?.busy)) ||
+			this.comments.size > 0 || (!this.chat.teams.hosted && (!!this.team?.running || !!this.team?.pending)) || !!this.panel.querySelector(prompts + ', .sc-attachment-pills > *') ||
 			!!this.panel.querySelector<HTMLTextAreaElement>('.sc-textarea')?.value.trim());
 	}
 
@@ -234,12 +234,12 @@ export class FloatingChat extends Disposable implements IWorkbenchContribution {
 			try {
 				if (this.shouldConfirmClose()) {
 					const { confirm } = await import('@tauri-apps/plugin-dialog');
-					if (!await confirm(localize('sidexConfirmClose', 'Closing this window will stop active chat tasks and discard unsent drafts. Continue?'), {
+					if (!await confirm(localize('sidexConfirmClose', 'Unsent drafts will be lost and single-agent replies will stop. Background teams will continue. Close this window?'), {
 						title: 'SideX', kind: 'warning',
 						okLabel: localize('sidexClose', 'Close Window'),
 						cancelLabel: localize('sidexCancelClose', 'Keep Window Open')
 					})) { return; }
-					this.chat.stopStreaming();
+					if (!this.chat.teams.hosted || !this.chat.teams.state?.busy) { this.chat.stopStreaming(); }
 					this.chat.teams.clear();
 				}
 				// Request a normal close, preserving other shutdown handlers and avoiding force-destroy.

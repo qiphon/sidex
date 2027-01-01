@@ -5,7 +5,7 @@ import './media/teamCards.css';
 interface TeamActions {
 	cancel(id: string): void;
 	retry(id: string): void;
-	supplement(id: string, text: string): boolean;
+	supplement(id: string, text: string): boolean | Promise<boolean>;
 	openFile(path: string): void;
 }
 
@@ -80,6 +80,8 @@ export class TeamCards {
 	private readonly draft = element('textarea');
 	private readonly drafts = new Map<string, string>();
 	private readonly note = element('div', 'note');
+	private readonly submit = button('submit', '发送', () => this.send());
+	private sending?: symbol;
 	private target?: string;
 	private state?: TeamState;
 	private turn?: string;
@@ -119,7 +121,7 @@ export class TeamCards {
 		};
 		this.followup.onsubmit = e => { e.preventDefault(); this.send(); };
 		const compose = element('div', 'compose');
-		compose.append(this.draft, button('submit', '发送', () => this.send()), button('close', '取消', () => this.edit()));
+		compose.append(this.draft, this.submit, button('close', '取消', () => this.edit()));
 		this.followup.append(this.note, compose);
 		this.root.append(header, this.error, this.toolbar, this.list, this.followup);
 		parent.append(this.root);
@@ -131,6 +133,8 @@ export class TeamCards {
 		if (!state || state.id !== this.turn) {
 			this.edit();
 			this.drafts.clear();
+			this.sending = undefined;
+			this.submit.disabled = false;
 			this.rows.forEach(r => r.row.remove());
 			this.rows.clear();
 			this.search.value = '';
@@ -147,22 +151,23 @@ export class TeamCards {
 			return;
 		}
 		const { snapshot, busy, restored } = state;
+		const readonly = restored || state.controlled === false;
 		const tasks = snapshot.tasks;
 		const done = tasks.filter(t => t.status === 'completed').length;
 		this.collapse.textContent = '协作 · ' + roundStatus[snapshot.status] + '　' + done + '/' + tasks.length;
 		this.collapse.title = state.cwd;
-		this.main.hidden = !busy || !!restored;
+		this.main.hidden = !busy || readonly;
 		this.error.hidden = !snapshot.error;
 		this.error.textContent = snapshot.error || '';
 		this.totals.textContent = (state.isolated ? '隔离工作区 · ' : '') + usage(snapshot.usage) + '\n' + state.cwd;
-		this.files.replaceChildren(...state.files.map(path => button('file', path, () => this.actions.openFile(path))));
-		this.renderApproval(restored ? undefined : state.approvals[0]);
+		this.files.replaceChildren(...(state.controlled === false ? [] : state.files.map(path => button('file', path, () => this.actions.openFile(path)))));
+		this.renderApproval(readonly ? undefined : state.approvals[0]);
 
 		for (const task of tasks) {
 			this.updateRow(task, state);
 		}
 		this.filterList();
-		if (this.target && (!busy || restored || (this.target !== 'main' && this.rows.get(this.target)?.supplement.hidden))) {
+		if (this.target && (!busy || readonly || (this.target !== 'main' && this.rows.get(this.target)?.supplement.hidden))) {
 			this.edit();
 		}
 	}
@@ -187,13 +192,18 @@ export class TeamCards {
 		this.approvalId = request.id;
 		const detail = element('div', 'detail', this.state!.cwd + '\n' + request.detail);
 		const controls = element('div', 'actions');
-		const decide = (allow: boolean) => {
+		const decide = async (allow: boolean) => {
 			const active = this.state?.approvals[0];
-			if (!active || active.id !== request.id || this.state?.restored || approve.disabled) {
+			if (!active || active.id !== request.id || this.state?.restored || this.state?.controlled === false || approve.disabled || !this.approval.contains(approve)) {
 				return;
 			}
 			approve.disabled = deny.disabled = true;
-			active.decide(allow);
+			try {
+				if (await active.decide(allow) !== false) { return; }
+			} catch { /* Let the user retry an unconfirmed decision. */ }
+			if (this.approval.contains(approve)) {
+				approve.disabled = deny.disabled = false;
+			}
 		};
 		const approve = button('approve', '允许一次', () => decide(true));
 		const deny = button('deny', '拒绝', () => decide(false));
@@ -249,14 +259,16 @@ export class TeamCards {
 		if (item.text.textContent !== text) {
 			item.text.textContent = text;
 		}
-		const active = !state.restored && state.busy && ['queued', 'waiting', 'running'].includes(status);
-		item.cancel.hidden = !active;
+		const active = !state.restored && state.controlled !== false && state.busy && ['queued', 'waiting', 'running'].includes(status);
+		item.cancel.disabled = item.cancel.hidden = !active;
 		item.supplement.hidden = !active || role === 'summary';
-		if (!state.restored && !state.busy && state.snapshot.retryable !== false && ['failed', 'cancelled'].includes(status)) {
+		if (!state.restored && state.controlled !== false && !state.busy && state.snapshot.retryable !== false && ['failed', 'cancelled'].includes(status)) {
+			item.retry.disabled = false;
 			if (!item.retry.parentNode) {
 				item.controls.append(item.retry);
 			}
 		} else {
+			item.retry.disabled = true;
 			item.retry.remove();
 		}
 	}
@@ -277,6 +289,7 @@ export class TeamCards {
 	}
 
 	private edit(id?: string): void {
+		if (id && (!this.state?.busy || this.state.restored || this.state.controlled === false)) { return; }
 		if (this.target) {
 			this.drafts.set(this.target, this.draft.value);
 		}
@@ -290,21 +303,34 @@ export class TeamCards {
 		}
 	}
 
-	private send(): void {
-		const text = this.draft.value.trim();
-		if (!text || !this.target) {
+	private async send(): Promise<void> {
+		const target = this.target;
+		const value = this.draft.value;
+		if (!value.trim() || !target || this.sending || !this.state?.busy || this.state.restored || this.state.controlled === false) { return; }
+		const pending = this.sending = Symbol();
+		this.submit.disabled = true;
+		let delivered = false;
+		try {
+			delivered = await this.actions.supplement(target, value.trim());
+		} catch { /* Keep the draft if ownership changes or the host disconnects. */ }
+		if (this.sending !== pending) { return; }
+		this.sending = undefined;
+		this.submit.disabled = false;
+		if (this.target !== target) {
+			if (delivered && this.drafts.get(target) === value) { this.drafts.delete(target); }
 			return;
 		}
-		if (this.actions.supplement(this.target, text)) {
+		if (!delivered) {
+			this.note.textContent = '未送达，请检查任务状态。';
+		} else if (value === this.draft.value) {
 			this.draft.value = '';
 			this.edit();
-		} else {
-			this.note.textContent = '未送达，请检查任务状态。';
 		}
 	}
 
 	dispose(): void {
 		this.root.remove();
+		this.sending = undefined;
 		this.state = undefined;
 		this.rows.clear();
 		this.drafts.clear();

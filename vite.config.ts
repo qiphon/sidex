@@ -34,8 +34,8 @@ function preloadWorkbench(): import('vite').Plugin {
   return {
     name: 'sidex-preload-workbench',
     apply: 'build',
-    transformIndexHtml(html, { bundle }) {
-      if (!bundle) { return; }
+    transformIndexHtml(html, { bundle, path }) {
+      if (!bundle || path.endsWith('/team-host.html')) { return; }
       const tags: import('vite').HtmlTagDescriptor[] = [];
       const seen = new Set([...html.matchAll(/<link [^>]*href="\/([^"]+)"/g)].map(match => match[1]));
       function preload(fileName: string) {
@@ -91,6 +91,7 @@ function startupChunks(): import('rollup').GetManualChunk {
       // Assign only the intersection. In particular the worker registers its
       // own lifecycle service, which must never run in the workbench.
       for (const [suffix, name] of [
+        ['/teamHostMain.ts', 'teamHostShared'],
         ['/src/main.ts', 'bootstrap'],
         ['/editorWebWorkerMain.ts', 'editorWorkerShared'],
         ['/textMateTokenizationWorker.workerMain.ts', 'textMateShared'],
@@ -387,6 +388,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         index: path.resolve(__dirname, 'index.html'),
+        teamHost: path.resolve(__dirname, 'team-host.html'),
         textMateWorker: path.resolve(__dirname, 'src/vs/workbench/services/textMate/browser/backgroundTokenization/worker/textMateTokenizationWorker.workerMain.ts'),
         editorWorker: path.resolve(__dirname, 'src/vs/editor/common/services/editorWebWorkerMain.ts'),
         extensionHostWorker: path.resolve(__dirname, 'src/vs/workbench/api/worker/extensionHostWorkerMain.ts'),

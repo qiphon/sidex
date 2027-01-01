@@ -35,7 +35,7 @@ export interface TeamApproval {
 	title: string;
 	name: string;
 	detail: string;
-	decide(allow: boolean): void;
+	decide(allow: boolean): void | Promise<boolean>;
 }
 
 export interface TransportOptions {

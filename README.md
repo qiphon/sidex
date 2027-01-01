@@ -27,7 +27,7 @@ SideX 是一款跨平台桌面代码编辑器。它在 Tauri 2 的系统 WebView
 | 编辑与导航 | Monaco 编辑器、TextMate 语法高亮和内置主题。JS/TS 支持定义导航。在 Vue 单文件组件的模板中，可用 Cmd+点击或“转到定义”定位当前缓冲区中的脚本变量、属性或循环绑定。[TS/Vue 高亮](docs/TS_VUE_HIGHLIGHTING.md) |
 | 项目开发 | 资源管理器、文件监控、文本搜索和集成终端。终端通过原生 PTY 运行 shell。源代码管理面板提供差异、暂存、提交和分支操作。 |
 | 扩展 | 可以搜索和安装扩展。SideX 默认查询自己的扩展市场，主服务不可用时可回退到 Open VSX。自定义市场的查询不会发送到默认备用服务。第三方扩展的可用能力取决于宿主已实现的 API。[市场路由](src/vs/platform/extensionManagement/common/marketplaceQuery.ts) · [API 覆盖情况](EXTENSION_API_COVERAGE.md) · [故障排查](docs/MARKETPLACE_TROUBLESHOOTING.md) |
-| AI 对话与代码评论 | 在 **SideX Settings → Models** 中配置并启用模型，在 **General** 中选择默认模型。点击编辑器右下角气泡展开[浮动对话](docs/AI_TEAM_CHAT.md)，可选单 Agent、自动分工或多 Agent。支持多处添加评论后统一发送。[代码评论用法](docs/AI_CODE_COMMENTS.md) |
+| AI 对话与代码评论 | 在 **SideX Settings → Models** 中配置并启用模型，在 **General** 中选择默认模型。点击编辑器右下角气泡展开[浮动对话](docs/AI_TEAM_CHAT.md)，可选单 Agent、自动分工或多 Agent。在聊天顶部查看所有运行中的协作任务，点击「接管」即可换窗口处理，关闭原窗口后任务继续执行。支持多处添加评论后统一发送。[代码评论用法](docs/AI_CODE_COMMENTS.md) |
 | 云盘备份 | 从左下角齿轮进入 **云盘备份**，选择百度网盘、123 云盘、坚果云、群晖 NAS 或自定义 WebDAV。百度保留原有的配置文件登录和设备码授权。其他服务使用 WebDAV 账号和应用密码。可备份配置、扩展和指定文件夹，支持自定义自动备份间隔。 |
 
 ## 技术架构
@@ -107,7 +107,7 @@ Linux 和 Android 系统上的递归监听需要遍历目录，每个窗口最�
 1. [Rust 进程管理器](src-tauri/src/server.rs)选择 `127.0.0.1` 上的可用端口，启动 [`sidex-server`](sidexai/sidex-server/cmd/server/main.go)。服务通过 `/v1/health` 检查后，工作台从 `server_endpoint` 取得地址。
 2. [聊天服务](src/vs/workbench/contrib/sidexChat/browser/sidexChatService.ts)通过 `/v1/stream` 发送消息、模型、权限模式和工作区上下文。[Go 请求处理器](sidexai/sidex-server/internal/api/handler.go)组织模型调用，将文本、工具请求和用量等事件逐步送回界面。
 3. 启用本地工具时，Go 服务通过 `tool_request` 请求执行操作。[工作台执行器](src/vs/workbench/contrib/sidexChat/browser/localToolExecutor.ts)调用 [`agent_execute_tool`](src-tauri/src/commands/agent.rs)，由 [`sidex-agent`](crates/sidex-agent/) 在本机执行。工作台用同一个 `tool_call_id` 返回 `tool_response`，模型据此继续处理。执行写入工具前，Rust 会尝试保存目标文件的原始内容，供检查点回滚。
-4. [多 Agent 调度器](src/vs/workbench/contrib/sidexChat/browser/teamRuntime.ts)在当前窗口按任务依赖和文件范围分派工作，默认并发为 2。每项任务使用独立的模型会话。[Go 角色检查](sidexai/sidex-server/internal/api/team.go)限制工具权限，[Rust 协作工具](crates/sidex-agent/src/team.rs)核验路径和文件版本。收起面板后任务继续运行，待审批操作显示在气泡上。[协作设置与审阅](docs/AI_TEAM_CHAT.md)
+4. [多 Agent 调度器](src/vs/workbench/contrib/sidexChat/browser/teamRuntime.ts)在按需启动的[后台执行页](src/vs/workbench/contrib/sidexChat/browser/teamHost.ts)按任务依赖和文件范围分派工作，默认并发为 2。每项任务使用独立的模型会话。[Go 角色检查](sidexai/sidex-server/internal/api/team.go)限制工具权限，[Rust 协作工具](crates/sidex-agent/src/team.rs)核验路径和文件版本。[本机窗口通信](src-tauri/src/commands/team_peer.rs)让不同项目的窗口共享进度，每轮仅一个窗口可以操作。任务沿用原项目、模型和权限，结果写回原会话。[协作设置与审阅](docs/AI_TEAM_CHAT.md)
 
 ## 数据存储与网络边界
 

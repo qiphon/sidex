@@ -22,6 +22,9 @@ pub fn create_window(
     title: String,
     url: Option<String>,
 ) -> Result<(), String> {
+    if label == super::team_host::LABEL {
+        return Err("Reserved window label".into());
+    }
     let webview_url = match url {
         Some(u) => WebviewUrl::External(u.parse().map_err(|e| format!("Invalid URL: {e}"))?),
         None => WebviewUrl::default(),
@@ -49,6 +52,9 @@ pub fn create_window(
 #[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 pub fn close_window(app: AppHandle, label: String) -> Result<(), String> {
+    if label == super::team_host::LABEL {
+        return Err("Reserved window label".into());
+    }
     let window = app
         .get_webview_window(&label)
         .ok_or_else(|| format!("Window '{label}' not found"))?;

@@ -43,6 +43,8 @@ pub mod backup;
 pub mod storage;
 pub mod syntax;
 pub mod tasks;
+pub mod team_host;
+mod team_peer;
 pub mod terminal;
 pub mod text;
 pub mod textmate;

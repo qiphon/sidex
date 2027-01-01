@@ -4,7 +4,7 @@
 
 1. 在 **SideX Settings → Models** 配置服务并启用模型。打开本地项目，点击编辑区右下角的 AI 气泡。
 2. 选择 **多 Agent**。首次体验建议先选 **Ask**，让两个任务只读调查。例如「分别检查目录扫描和扩展激活对启动耗时的影响，给出各自证据，最后汇总最值得优化的一项」。
-3. 展开任务查看职责、模型、依赖和允许修改的文件。可以筛选或搜索任务、文件和工具。点击收起按钮继续写代码，任务会在本窗口内继续运行。
+3. 展开任务查看职责、模型、依赖和允许修改的文件。可以筛选或搜索任务、文件和工具。点击收起按钮继续写代码，任务会继续运行。
 4. 需要改代码时切换到 **Agent**。默认权限下，写文件前会显示目标和内容，命令还会显示执行目录。请检查具体操作，再选择「允许一次」或「拒绝」。点击任务列表中的已改文件可审阅差异。
 
 ## 面板和会话
@@ -12,7 +12,16 @@
 - 拖动气泡或标题栏调整位置，拖动边缘调整大小，双击标题栏切换最大化。位置和大小保存在本地，缩小窗口后面板仍可到达。
 - 点击状态栏入口或按 Cmd/Ctrl+Shift+I 切换面板。Linux 编辑器获得焦点时沿用该键的格式化行为。命令面板中的 **SideX: Toggle Chat Bubble** 控制气泡可见性。Esc 优先关闭内层菜单或设置。
 - 收起后保留本轮输入、附件、[待发代码评论](AI_CODE_COMMENTS.md)和进度。切到其他会话时，点击「待审批」「后台」或「查看后台结果」返回对应会话。气泡优先提示待处理项，展开不会代为批准。
-- 草稿仅保留在当前窗口。关闭窗口前请留意确认框。重新打开历史可查看已保存的消息、汇总和最近一轮的状态。未完成的任务标为中断，写入、审批和命令不会自动重放。运行中的任务由发起窗口管理。
+- 草稿仅保留在当前窗口。关闭窗口前请留意确认框。重新打开历史可查看已保存的消息、汇总和最近一轮的状态。
+
+## 换窗口继续协作
+
+1. 在同一台电脑、同一系统用户的任意 SideX 窗口打开 AI 气泡。聊天顶部的 **运行中** 列出所有正在执行的多 Agent 会话，包括自动分工的会话。每行显示原项目、会话标题、完成进度、当前执行项和待审批数。待审批会话排在前面。可按项目、会话或任务名搜索，列表可收起、滚动。
+2. 点击 **接管** 打开原会话。每轮只有一个窗口能审批、补充要求、停止或重试。原窗口仍可看进度，也可以重新接管。切换不会重发模型请求或重复执行工具。接管前请核对原项目，悬停项目名可查看完整路径。
+3. 可以先关原窗口，再在另一个窗口接管。未决审批会保留到超时，文件操作等 50 秒，Shell 命令等 120 秒，超时自动拒绝。关闭窗口不会自动批准操作。即使没有编辑窗口，后台也会继续执行，并把汇总写回原会话。
+4. 跨项目接管时，当前任务沿用原工作区或独立工作树、模型、权限和预算。查看其他项目的任务后，发送新的对话消息会回到当前项目的新会话。
+
+普通单 Agent 对话、未发送的草稿及附件仅在当前窗口。彻底退出 SideX、终止后台进程或系统重启会中断正在执行的任务。重新打开历史时，请先核对工作区。SideX 不会自动重放审批、写入或命令。
 
 ## 如何分工
 
@@ -42,11 +51,13 @@
 
 [浮层](../src/vs/workbench/contrib/sidexChat/browser/floatingChat.ts)复用聊天视图并独立于编辑器网格布局。[会话管理](../src/vs/workbench/contrib/sidexChat/browser/teamHub.ts)维护当前和后台任务。[调度器](../src/vs/workbench/contrib/sidexChat/browser/teamRuntime.ts)处理依赖、并发和费用。每次任务尝试经[单独连接](../src/vs/workbench/contrib/sidexChat/browser/teamTransport.ts)访问本地 Go 服务。服务端按[角色](../sidexai/sidex-server/internal/api/team.go)限制工具并加载项目及用户规则。团队调用不自动运行自定义脚本 Hook。审批和本地执行由工作台与 [Rust 文件工具](../crates/sidex-agent/src/team.rs)负责。模型必须能按要求返回结构化分工和审查结论，实际修改还需要工具调用能力。
 
+每个项目窗口可以在独立进程中运行。首次发起协作时，[原生宿主](../src-tauri/src/commands/team_host.rs)按需创建隐藏的[执行页](../src/vs/workbench/contrib/sidexChat/browser/teamHost.ts)，由该页持有模型连接、审批和工具状态。窗口通过[鉴权的本机通信](../src-tauri/src/commands/team_peer.rs)发现任务并按版本获取变化。接管时校验会话、轮次和控制权版本，旧窗口迟到的操作会被拒绝。会话锁防止重复启动，文件工具写入前会检查其他窗口的未保存编辑。原窗口已关闭时，后台在所有任务结束、尝试保存汇总后保留约 10 秒供其他窗口读取结果，然后退出。
+
 构建后可在仓库根目录运行以下检查。桌面测试使用真实工作台，在服务和原生接口边界使用测试替身。
 
 ```sh
 bun test tests/release/team-*.test.mjs tests/release/chat-session-isolation.test.mjs
-bun test --max-concurrency 1 tests/desktop/{floating-chat,ai-team,team-cards,ai-comments,ai-comment-context}.test.mjs
+bun test --max-concurrency 1 tests/desktop/{floating-chat,ai-team,team-cards,team-windows,team-handoff,ai-comments,ai-comment-context}.test.mjs
 cargo test --locked -p sidex-agent
 (cd sidexai/sidex-server && go test -tags fts5 ./...)
 ```

@@ -23,6 +23,7 @@ import { KeybindingWeight } from '../../../../platform/keybinding/common/keybind
 import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
 import { IStatusbarService, StatusbarAlignment } from '../../../services/statusbar/browser/statusbar.js';
+import { IWorkingCopyService } from '../../../services/workingCopy/common/workingCopyService.js';
 import { FloatingChat } from './floatingChat.js';
 import { SidexChatViewPane } from './sidexChatView.js';
 import './sidexChatService.js';
@@ -135,6 +136,40 @@ import { IConfigurationService } from '../../../../platform/configuration/common
 import { ICodeEditorService } from '../../../../editor/browser/services/codeEditorService.js';
 import { InlineEditController } from './inline/inlineEditController.js';
 import { isCodeEditor } from '../../../../editor/browser/editorBrowser.js';
+
+// Install before the first restored document accepts edits. Do not wait
+// for chat, the model server, or the floating panel to be constructed.
+class TeamWorkingCopies extends Disposable implements IWorkbenchContribution {
+	constructor(@IWorkingCopyService workingCopies: IWorkingCopyService) {
+		super();
+		// Another process may own a team even if chat has never been opened
+		// here. Mirror dirty paths without constructing the model/chat service.
+		const native = (globalThis as { __TAURI_INTERNALS__?: { invoke: ModelInvoke } }).__TAURI_INTERNALS__;
+		if (native) {
+			let syncing = false;
+			let changed = false;
+			const sync = async () => {
+				changed = true;
+				if (syncing) { return; }
+				syncing = true;
+				try {
+					while (changed) {
+						changed = false;
+						const paths = workingCopies.dirtyWorkingCopies.filter(c => c.resource.scheme === 'file').map(c => c.resource.fsPath);
+						await native.invoke('team_host_dirty', { paths });
+					}
+				} catch {
+					// A disconnected bridge will reject the next native write.
+				} finally {
+					syncing = false;
+				}
+			};
+			this._register(workingCopies.onDidChangeDirty(sync));
+			void sync();
+		}
+	}
+}
+registerWorkbenchContribution2('sidex.teamWorkingCopies', TeamWorkingCopies, WorkbenchPhase.BlockRestore);
 
 class ModelUpdatesContribution implements IWorkbenchContribution {
 	private readonly scheduler?: IDisposable;

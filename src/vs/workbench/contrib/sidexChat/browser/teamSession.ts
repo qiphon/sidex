@@ -16,15 +16,18 @@ export interface TeamState {
 	isolated: boolean;
 	busy: boolean;
 	restored?: boolean;
+	controlled?: boolean;
+	root?: string;
 	approvals: TeamApproval[];
 	tools: TeamTool[];
 	files: string[];
 }
 
-interface SessionOptions extends Omit<TransportOptions, 'approve' | 'changed'>, TeamSettings {
+export interface SessionOptions extends Omit<TransportOptions, 'approve' | 'changed'>, TeamSettings {
 	model: string;
 	root: string;
 	storage: Storage;
+	canRun?(model: string): Promise<boolean>;
 }
 
 export function teamKey(session: string): string {
@@ -86,7 +89,12 @@ export class TeamSession {
 			concurrency: options.concurrency,
 			budgetUSD: options.budgetUSD,
 			readOnly: options.mode !== 'agent' || options.permission === 'plan_only',
-			run: req => transport.run(req),
+			run: async req => {
+				if (options.canRun && !await options.canRun(req.task.model)) {
+					throw new Error('此模型已停用或不可用');
+				}
+				return transport.run(req);
+			},
 			onChange: snapshot => {
 				this.state.snapshot = snapshot;
 				this.state.busy = ['planning', 'running', 'summarizing'].includes(snapshot.status);
@@ -95,7 +103,7 @@ export class TeamSession {
 			},
 		});
 		this.state = {
-			id: crypto.randomUUID(), cwd: options.cwd, isolated: options.isolated, snapshot: this.runtime.snapshot,
+			id: crypto.randomUUID(), root: options.root, cwd: options.cwd, isolated: options.isolated, snapshot: this.runtime.snapshot,
 			busy: false, approvals: [], tools: [], files: [],
 		};
 	}
@@ -140,4 +148,18 @@ export class TeamSession {
 	cancel(id?: string): void { this.runtime.cancel(id); }
 	retry(id: string): Promise<TeamSnapshot> { return this.runtime.retry(id); }
 	supplement(id: string, text: string): boolean { return this.runtime.supplement(id, text); }
+}
+
+export function teamReport(state: TeamState): string {
+	const { snapshot } = state;
+	const { cwd, isolated, files } = state;
+	const status = {
+		idle: '', planning: '', running: '', summarizing: '', completed: '协作完成',
+		cancelled: '已停止，已执行的操作不会自动撤销', partial: '部分完成', failed: '协作未完成',
+	}[snapshot.status];
+	return [
+		'**' + status + '**', snapshot.error, snapshot.summary,
+		files.length ? '已修改　' + files.map(f => '\u0060' + f + '\u0060').join('、') : '',
+		isolated ? '独立工作树　\u0060' + cwd + '\u0060（保留在本地，未合并）' : '',
+	].filter(Boolean).join('\n\n');
 }

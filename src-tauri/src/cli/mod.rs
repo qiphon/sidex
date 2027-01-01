@@ -70,9 +70,31 @@ fn launch(target: args::Target, add: bool) -> Result<Launch, String> {
     })
 }
 
+// A background task host can outlive its workbench. Release the Unix CLI
+// inbox on main-window destruction so a later launch opens a real editor.
+#[cfg(unix)]
+static PRIMARY: Mutex<Option<instance::Primary>> = Mutex::new(None);
+
+#[cfg(unix)]
+pub(crate) fn release_primary() {
+    PRIMARY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+}
+
 pub struct InstanceGuard {
     #[cfg(unix)]
-    _primary: Option<instance::Primary>,
+    primary: bool,
+}
+
+#[cfg(unix)]
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        if self.primary {
+            release_primary();
+        }
+    }
 }
 
 pub fn start_or_forward(
@@ -96,7 +118,7 @@ pub fn start_or_forward(
             macos_path::prepare(desktop_child);
             return Ok(Some(InstanceGuard {
                 #[cfg(unix)]
-                _primary: None,
+                primary: false,
             }));
         }
         args::Action::Open(target) | args::Action::ReuseWindow(target) => {
@@ -134,8 +156,14 @@ pub fn start_or_forward(
             Ok(request) => enqueue(request),
             Err(_) => false,
         };
+        let owns_inbox = primary.is_some();
+        if let Some(owner) = primary {
+            *PRIMARY
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(owner.listen(receive));
+        }
         Ok(Some(InstanceGuard {
-            _primary: primary.map(|owner| owner.listen(receive)),
+            primary: owns_inbox,
         }))
     }
     #[cfg(not(unix))]
