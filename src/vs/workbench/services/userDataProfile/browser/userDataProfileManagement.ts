@@ -23,7 +23,6 @@ import {
 	IUserDataProfileUpdateOptions
 } from '../../../../platform/userDataProfile/common/userDataProfile.js';
 import {
-	isEmptyWorkspaceIdentifier,
 	IWorkspaceContextService,
 	toWorkspaceIdentifier
 } from '../../../../platform/workspace/common/workspace.js';
@@ -193,6 +192,7 @@ export class UserDataProfileManagementService extends Disposable implements IUse
 		if (!this.userDataProfilesService.profiles.some(p => p.id === profile.id)) {
 			throw new Error(`Profile ${profile.name} does not exist`);
 		}
+		if (this.pendingChange?.id === profile.id) { return this.pendingChange.done; }
 		if (this.userDataProfileService.currentProfile.id === profile.id) {
 			return;
 		}
@@ -202,9 +202,10 @@ export class UserDataProfileManagementService extends Disposable implements IUse
 		}
 		const workspaceIdentifier = toWorkspaceIdentifier(this.workspaceContextService.getWorkspace());
 		await this.userDataProfilesService.setProfileForWorkspace(workspaceIdentifier, profile);
-		if (isEmptyWorkspaceIdentifier(workspaceIdentifier)) {
-			await this.changeCurrentProfile(profile);
-		}
+		// A workspace association can fire onDidChangeProfiles before this await
+		// resumes. Join its storage migration and extension restart before returning.
+		const updated = this.userDataProfilesService.profiles.find(p => p.id === profile.id);
+		if (updated) { await this.changeCurrentProfile(updated); }
 	}
 
 	async getBuiltinProfileTemplates(): Promise<IProfileTemplateInfo[]> {
@@ -230,7 +231,18 @@ export class UserDataProfileManagementService extends Disposable implements IUse
 		return [];
 	}
 
-	private async changeCurrentProfile(profile: IUserDataProfile, reloadMessage?: string): Promise<void> {
+	private pendingChange?: { id: string; done: Promise<void> };
+
+	private changeCurrentProfile(profile: IUserDataProfile, reloadMessage?: string): Promise<void> {
+		if (this.pendingChange?.id === profile.id) { return this.pendingChange.done; }
+		const done = this.applyCurrentProfile(profile, reloadMessage).finally(() => {
+			if (this.pendingChange?.done === done) { this.pendingChange = undefined; }
+		});
+		this.pendingChange = { id: profile.id, done };
+		return done;
+	}
+
+	private async applyCurrentProfile(profile: IUserDataProfile, reloadMessage?: string): Promise<void> {
 		const isRemoteWindow = !!this.environmentService.remoteAuthority;
 
 		const shouldRestartExtensionHosts =

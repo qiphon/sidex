@@ -25,6 +25,9 @@ import { IConfigurationService } from '../../../../platform/configuration/common
 import { columnToEditorGroup, editorGroupToColumn } from '../../../services/editor/common/editorGroupColumn.js';
 import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IUserActivityService } from '../../../services/userActivity/common/userActivityService.js';
+import { WorkbenchProviders, type ProviderEvent } from './workbenchProviders.js';
+import { DesktopTerminalBridge } from './desktopTerminalBridge.js';
+import { ExtensionExecutionBridge } from './extensionExecutionBridge.js';
 import { ExtensionEditorTabs } from './extensionEditorTabs.js';
 import { ExtensionQuickInputs } from './tauriExtensionQuickInput.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
@@ -123,6 +126,8 @@ import { ExtensionIdentifier } from '../../../../platform/extensions/common/exte
 import { IWebviewService } from '../../webview/browser/webview.js';
 import { ICodeEditorService } from '../../../../editor/browser/services/codeEditorService.js';
 import { getCodeEditor, type ICodeEditor } from '../../../../editor/browser/editorBrowser.js';
+import { registerTypescriptCallHierarchy } from './typescriptCallHierarchy.js';
+import { registerDesktopLanguageProvider } from './desktopLanguageProviders.js';
 
 
 
@@ -189,6 +194,8 @@ interface ProviderRegistration {
 type ProviderCapabilities = Record<string, Array<unknown[] | ProviderRegistration>>;
 
 interface WindowRegistrations {
+	workbenchProviders?: ProviderEvent[];
+	executionRegistrations?: Record<string, unknown>[];
 	statusBarItems?: { id: string; text: string; alignment: number; priority: number }[];
 	fileWatches?: { watcherId: number; paths: string[]; pattern: string; recursive: boolean }[];
 	languageConfigurations?: { language: string; configuration: unknown }[];
@@ -204,6 +211,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	static readonly ID = 'workbench.contrib.tauriExtensionHost';
 
+	private _workbenchProviders?: WorkbenchProviders;
+	private _executionBridge?: ExtensionExecutionBridge;
+	private _terminalBridge?: DesktopTerminalBridge;
 	private _ws: WebSocket | undefined;
 	private _port: number | undefined;
 	private _msgId = 0;
@@ -771,6 +781,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			return this._convertLocations(result);
 		};
 		this._wasmProviderRegistrations.push(
+			registerTypescriptCallHierarchy(selector, (model, token, params) => this._nativeTsQuery('wasm_ts_call_hierarchy', model, token, params)),
 			this.languageFeatures.typeDefinitionProvider.register(selector, {
 				provideTypeDefinition: (model, position, token) => locations('wasm_provide_type_definition_all', model, position, token),
 			}),
@@ -1164,6 +1175,12 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private _clearWorkerState(): void {
+		this._workbenchProviders?.dispose();
+		this._workbenchProviders = undefined;
+		this._terminalBridge?.dispose();
+		this._terminalBridge = undefined;
+		this._executionBridge?.dispose();
+		this._executionBridge = undefined;
 		clearTimeout(this._capabilityRetryTimer);
 		this._capabilityRetryTimer = undefined;
 		this._registeredCommands.forEach(registration => registration.dispose());
@@ -1256,6 +1273,12 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._capabilitiesQueried = false;
 				this._extensionMessageRequests.clear();
 				this._rejectPending('connection closed');
+				this._workbenchProviders?.dispose();
+				this._workbenchProviders = undefined;
+				this._terminalBridge?.dispose();
+				this._terminalBridge = undefined;
+				this._executionBridge?.dispose();
+				this._executionBridge = undefined;
 				if (code === 4001) { // server.cjs lost the worker behind this socket
 					this.logService.warn('[ExtHost] Extension worker disconnected; clearing stale registrations');
 					this._clearWorkerState();
@@ -1299,6 +1322,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._handshakeSeen = false;
 		this._extensionMessageRequests.clear();
 		this._rejectPending('disposed');
+		this._workbenchProviders?.dispose();
+		this._workbenchProviders = undefined;
+		this._terminalBridge?.dispose();
+		this._terminalBridge = undefined;
+		this._executionBridge?.dispose();
 		this._providerRegistrations.forEach(group => group.forEach(registration => registration.dispose()));
 		this._wasmProviderRegistrations.forEach(d => d.dispose());
 		this._langConfigDisposables.forEach(d => d.dispose());
@@ -1581,10 +1609,17 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			case 'progress':
 				this._onProgress(msg);
 				break;
+			case 'terminalPtyData':
+			case 'terminalPtyExit':
+				if (!msg.windowId || msg.windowId === this._tabGroups?.windowId) { this._terminalBridge?.ptyMessage(msg); }
+				break;
+			case 'terminalRunCommand':
+			case 'terminalHide':
 			case 'createTerminal':
 			case 'terminalSendText':
 			case 'terminalShow':
 			case 'terminalDispose':
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
 				// Extensions can send activation and run commands before createTerminal resolves.
 				void this._terminalOperations.queue(msg.terminalId, () => this._onTerminalMessage(msg))
 					.catch(error => this.logService.warn(`[ExtHost] ${msg.type} failed:`, error));
@@ -1640,16 +1675,13 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				void this._onStartDebugging(msg);
 				break;
 			case 'stopDebugging':
-				this._onStopDebugging(msg.sessionId);
+				if (!msg.windowId || msg.windowId === this._tabGroups?.windowId) { void this._onStopDebugging(msg.sessionId); }
 				break;
-			case 'debugConsoleAppend':
-				this.logService.trace(`[ExtHost] debugConsole: ${msg.value}`);
+			case 'workbenchProvider':
+				if (!msg.windowId || msg.windowId === this._tabGroups?.windowId) { this._getWorkbenchProviders().accept(msg); }
 				break;
-			case 'executeTask':
-				this.logService.info(`[ExtHost] executeTask: ${msg.name} (${msg.source})`);
-				break;
-			case 'terminateTask':
-				this.logService.info(`[ExtHost] terminateTask: ${msg.id}`);
+			case 'extensionExecution':
+				if (!msg.windowId || msg.windowId === this._tabGroups?.windowId) { this._getExecutionBridge().accept(msg); }
 				break;
 			case 'openExternal':
 				this._onOpenExternal(msg.url);
@@ -1663,26 +1695,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			case 'registerCustomEditorProvider':
 				this.logService.info(`[ExtHost] registerCustomEditorProvider: ${msg.viewType}`);
 				break;
-			case 'registerTaskProvider':
-				this.logService.info(`[ExtHost] registerTaskProvider: ${msg.taskType}`);
-				break;
-			case 'scmSourceControlCreated':
-				this.logService.info(`[ExtHost] scmSourceControlCreated: ${msg.id}`);
-				break;
 			case 'registerChatParticipant':
 				this.logService.info(`[ExtHost] registerChatParticipant: ${msg.id}`);
 				break;
 			case 'registerLanguageModelTool':
 				this.logService.info(`[ExtHost] registerLanguageModelTool: ${msg.name}`);
-				break;
-			case 'registerAuthenticationProvider':
-				this.logService.info(`[ExtHost] registerAuthenticationProvider: ${msg.id}`);
-				break;
-			case 'createCommentController':
-				this.logService.info(`[ExtHost] createCommentController: ${msg.id}`);
-				break;
-			case 'createNotebookController':
-				this.logService.info(`[ExtHost] createNotebookController: ${msg.id}`);
 				break;
 			case 'tryEditorEdit':
 			case 'tryInsertSnippet': {
@@ -2154,6 +2171,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._restoreWindowRegistrations(state);
 				const kiloCmds = state.commands.filter(c => c.startsWith('kilo-code'));
 				this._workerReady = true;
+				if (this.terminalService?.onDidCreateInstance && this._tabGroups) { this._getTerminalBridge(); }
 				this._workerReadySince = Date.now();
 				for (const [key, result] of this._pendingInstalledExtensions) {
 					this._pendingInstalledExtensions.delete(key);
@@ -2176,7 +2194,41 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		);
 	}
 
+	private _getWorkbenchProviders(): WorkbenchProviders {
+		const socket = this._ws;
+		return this._workbenchProviders ??= this.instantiationService.createInstance(WorkbenchProviders,
+			(params: Record<string, unknown>) => socket === this._ws
+				? this._request('workbenchProvider', params, { timeoutMs: 300000 })
+				: Promise.reject(new Error('Extension host disconnected')));
+	}
+
+	private _getTerminalBridge(): DesktopTerminalBridge {
+		const windowId = this._tabGroups!.windowId;
+		return this._terminalBridge ??= new DesktopTerminalBridge(this.terminalService, windowId, event => {
+			this._send({ type: 'terminalEvent', params: { ...event, windowId } });
+		});
+	}
+
+	private _getExecutionBridge(): ExtensionExecutionBridge {
+		const socket = this._ws;
+		const windowId = this._tabGroups?.windowId;
+		return this._executionBridge ??= this.instantiationService.createInstance(ExtensionExecutionBridge, {
+			windowId,
+			send: params => {
+				if (socket === this._ws) { this._send({ type: 'extensionExecution', params: { ...params, windowId } }); }
+			},
+			request: (params, timeoutMs) => socket === this._ws
+				? this._request('extensionExecution', { ...params, windowId }, { timeoutMs })
+				: Promise.reject(new Error('Extension host disconnected')),
+			reply: (requestId, value) => {
+				if (socket === this._ws) { this._send({ type: 'messageResponse', params: { requestId, value } }); }
+			},
+		});
+	}
+
 	private _restoreWindowRegistrations(state: WindowRegistrations): void {
+		if (state.workbenchProviders) { this._getWorkbenchProviders().restore(state.workbenchProviders); }
+		if (state.executionRegistrations) { this._getExecutionBridge().restore(state.executionRegistrations); }
 		// An older worker may omit a field. Only an explicit snapshot can
 		// tell us which registrations disappeared while disconnected.
 		if (state.statusBarItems) {
@@ -2346,6 +2398,14 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			const all = normalizeProviders(entries).flatMap(entry => entry.selector ?? '*');
 			return all.length ? all as LanguageSelector : '*';
 		};
+
+		for (const kind of ['inlineCompletion', 'callHierarchy', 'typeHierarchy'] as const) {
+			for (const entry of normalizeProviders(caps[kind])) {
+				if (entry.providerId !== undefined) {
+					registrations.push(registerDesktopLanguageProvider(kind, entry, this.languageFeatures, (type, params) => this._request(type, params)));
+				}
+			}
+		}
 
 		if (caps.completion) {
 			const triggers = caps.completion.flatMap((entry: any) => entry?.triggerCharacters ?? []);
@@ -3986,7 +4046,12 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					env: msg.env || undefined,
 					name: msg.name || undefined,
 					strictEnv: msg.strictEnv || false,
-					isTransient: msg.isTransient || false,
+					isTransient: msg.isTransient || !!msg.customPty,
+					isExtensionOwnedTerminal: true,
+					hideFromUser: !!msg.hideFromUser,
+					...(msg.customPty ? {
+						customPtyImplementation: (_instanceId: number, cols: number, rows: number) => this._getTerminalBridge().createPty(id, cols, rows)
+					} : {}),
 				},
 				location,
 			});
@@ -3995,6 +4060,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				return;
 			}
 			this._extTerminals.set(id, instance);
+			this._terminalBridge?.track(instance, id);
 			instance.onDisposed(() => {
 				if (this._extTerminals.get(id) === instance) { this._extTerminals.delete(id); }
 			});
@@ -4004,9 +4070,15 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			return;
 		}
 
-		const instance = this._extTerminals.get(id);
+		const instance = this._extTerminals.get(id) ?? this._terminalBridge?.instance(id);
 		if (!instance) { return; }
 		switch (msg.type) {
+			case 'terminalRunCommand':
+				await instance.runCommand(msg.command, true);
+				break;
+			case 'terminalHide':
+				if (this.terminalService.activeInstance === instance) { this.terminalGroupService.hidePanel(); }
+				break;
 			case 'terminalSendText':
 				await instance.sendText(msg.text, msg.addNewLine);
 				break;

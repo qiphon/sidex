@@ -41,6 +41,11 @@ fn main() {
         "extension-entry.cjs",
         "bun-vscode-shim.cjs",
         "vscode-compat.cjs",
+        "language-providers.cjs",
+        "workbench-providers.cjs",
+        "execution-api.cjs",
+        "test-controller.cjs",
+        "terminal-api.cjs",
         "supervisor-watch.cjs",
         "module-source.cjs",
     ];

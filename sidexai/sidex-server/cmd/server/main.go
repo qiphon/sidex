@@ -140,6 +140,7 @@ func main() {
 	log.Printf("Serving the local user on %s", bindAddr)
 
 	protected.HandleFunc("/chat", handler.Chat).Methods("POST", "OPTIONS")
+	protected.HandleFunc("/extension-chat", handler.ExtensionChat).Methods("POST", "OPTIONS")
 	protected.HandleFunc("/stream", handler.Stream).Methods("GET", "OPTIONS")
 	protected.HandleFunc("/sessions", handler.ListSessions).Methods("GET", "OPTIONS")
 	protected.HandleFunc("/sessions/{id}", handler.GetSession).Methods("GET", "OPTIONS")

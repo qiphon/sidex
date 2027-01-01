@@ -1,4 +1,5 @@
 pub mod args;
+mod extensions;
 pub(crate) mod focus;
 #[cfg(unix)]
 mod install;
@@ -6,6 +7,8 @@ mod install;
 mod instance;
 #[cfg(target_os = "macos")]
 mod macos_path;
+mod merge;
+pub mod wait;
 
 use std::{
     collections::VecDeque,
@@ -22,6 +25,42 @@ struct Launch {
     line: Option<u32>,
     column: Option<u32>,
     add: bool,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    paths: Vec<String>,
+    wait_id: Option<String>,
+    profile: Option<String>,
+}
+
+struct PendingWait {
+    receipt: wait::Receiver,
+    requires_merge_result: bool,
+}
+
+static WAITERS: Mutex<std::collections::BTreeMap<String, PendingWait>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+#[tauri::command]
+pub fn finish_cli_wait(wait_id: String, success: bool) -> Result<(), String> {
+    if let Some(waiter) = WAITERS
+        .lock()
+        .map_err(|_| "CLI wait state unavailable")?
+        .remove(&wait_id)
+    {
+        waiter.receipt.finish(success).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn finish_window_waits() {
+    let mut pending = WAITERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (_, waiter) in std::mem::take(&mut *pending) {
+        // A merge tool must not report an unconfirmed result to Git on shutdown.
+        let _ = waiter.receipt.finish(!waiter.requires_merge_result);
+    }
 }
 
 static PENDING: Mutex<VecDeque<Launch>> = Mutex::new(VecDeque::new());
@@ -39,6 +78,21 @@ fn enqueue(launch: Option<Launch>) -> bool {
         };
         if pending.len() >= 128 {
             return false;
+        }
+        if let Some(id) = &launch.wait_id {
+            let Ok(mut waiters) = WAITERS.lock() else {
+                return false;
+            };
+            let Ok(waiter) = wait::Receiver::claim(id) else {
+                return false;
+            };
+            waiters.insert(
+                id.clone(),
+                PendingWait {
+                    receipt: waiter,
+                    requires_merge_result: launch.mode == "merge",
+                },
+            );
         }
         pending.push_back(launch);
     }
@@ -67,6 +121,10 @@ fn launch(target: args::Target, add: bool) -> Result<Launch, String> {
         line: target.line,
         column: target.column,
         add,
+        mode: String::new(),
+        paths: Vec::new(),
+        wait_id: None,
+        profile: None,
     })
 }
 
@@ -108,6 +166,56 @@ pub fn start_or_forward(
     #[cfg(unix)]
     let restarting = matches!(action, args::Action::UpdateRestart);
     let request = match action {
+        args::Action::Extensions(operation) => {
+            extensions::run(operation)?;
+            return Ok(None);
+        }
+        args::Action::Editor(editor) => {
+            let paths = editor
+                .targets
+                .iter()
+                .map(|target| {
+                    target
+                        .path
+                        .to_str()
+                        .map(str::to_owned)
+                        .ok_or("path is not valid UTF-8")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut request = launch(
+                editor.targets.into_iter().next().unwrap_or(args::Target {
+                    path: std::path::PathBuf::new(),
+                    is_directory: false,
+                    line: None,
+                    column: None,
+                }),
+                false,
+            )?;
+            request.paths = paths;
+            request.mode = match editor.mode {
+                args::EditorMode::Open => "open",
+                args::EditorMode::Diff => "diff",
+                args::EditorMode::Merge => "merge",
+            }
+            .into();
+            request.profile = editor.profile;
+            if editor.wait {
+                request.wait_id =
+                    Some(std::env::var(wait::WAIT_ID).map_err(|_| "missing CLI wait id")?);
+            }
+            if editor.new_window {
+                if !enqueue(Some(request)) {
+                    return Err("CLI launch queue unavailable".into());
+                }
+                #[cfg(target_os = "macos")]
+                macos_path::prepare(desktop_child);
+                return Ok(Some(InstanceGuard {
+                    #[cfg(unix)]
+                    primary: false,
+                }));
+            }
+            Some(request)
+        }
         args::Action::NewWindow(target) => {
             // Each desktop process owns its workbench, workspace services and CLI queue.
             EMPTY_NEW_WINDOW.store(target.is_none(), Ordering::Relaxed);
@@ -132,10 +240,6 @@ pub fn start_or_forward(
     {
         let home = dirs::home_dir().ok_or("user home directory unavailable")?;
         let bytes = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
-        // Queue before starting the receiver so a concurrent launch cannot overtake it.
-        if !enqueue(request) {
-            return Err("CLI launch queue unavailable".into());
-        }
         let primary = if restarting {
             instance::claim_after_update(&home)
         } else if new_window {
@@ -150,6 +254,10 @@ pub fn start_or_forward(
             return Ok(None);
         }
 
+        // Queue before starting the receiver so a concurrent launch cannot overtake it.
+        if !enqueue(request) {
+            return Err("CLI launch queue unavailable".into());
+        }
         #[cfg(target_os = "macos")]
         macos_path::prepare(desktop_child && !restarting);
         let receive = |bytes: Vec<u8>| match serde_json::from_slice::<Option<Launch>>(&bytes) {
@@ -195,17 +303,35 @@ pub fn open_system_path(path: std::path::PathBuf) {
 }
 
 #[tauri::command]
-pub fn take_cli_launch() -> Result<Option<serde_json::Value>, String> {
+pub async fn take_cli_launch() -> Result<Option<serde_json::Value>, String> {
     // A bare --new-window must not look like a normal launch with no arguments.
     if EMPTY_NEW_WINDOW.swap(false, Ordering::Relaxed) {
         return Ok(Some(serde_json::json!({ "newWindow": true })));
     }
-    let mut pending = PENDING.lock().map_err(|_| "CLI launch state unavailable")?;
-    pending
+    let Some(request) = PENDING
+        .lock()
+        .map_err(|_| "CLI launch state unavailable")?
         .pop_front()
-        .map(serde_json::to_value)
-        .transpose()
+    else {
+        return Ok(None);
+    };
+    let mut result = serde_json::to_value(&request).map_err(|e| e.to_string())?;
+    if request.mode == "merge" {
+        let draft = tauri::async_runtime::spawn_blocking(move || {
+            let [current, incoming, base, _] = request.paths.as_slice() else {
+                return Err("missing merge inputs".to_owned());
+            };
+            merge::draft(current.as_ref(), incoming.as_ref(), base.as_ref())
+        })
+        .await
         .map_err(|e| e.to_string())
+        .and_then(|result| result);
+        match draft {
+            Ok(contents) => result["mergeDraft"] = contents.into(),
+            Err(error) => result["error"] = error.into(),
+        }
+    }
+    Ok(Some(result))
 }
 
 #[tauri::command]

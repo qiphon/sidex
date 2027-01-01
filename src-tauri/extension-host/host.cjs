@@ -179,6 +179,9 @@ class ExtensionHost extends EventEmitter {
       onTypeFormatting: [],
       semanticTokens: [],
       workspaceSymbol: [],
+      inlineCompletion: [],
+      callHierarchy: [],
+      typeHierarchy: [],
     };
     this._reqId = 0;
     this._nextFormatterId = 0;
@@ -262,6 +265,11 @@ class ExtensionHost extends EventEmitter {
         return this._handleDocumentClosed(id, params);
       case 'provideCompletionItems':
         return this._handleProvideCompletionItems(id, params);
+      case 'terminalEvent':
+        this._acceptTerminalEvent(params);
+        return { id, result: true };
+      case 'desktopLanguageFeature':
+        return this._languageProviders.request(params).then(result => ({ id, result }));
       case 'resolveModuleSource':
         return { id, result: require('./module-source.cjs').resolveModuleSource(require('./typescript/lib/typescript.js'), params.file, params.specifier) };
       case 'resolveVirtualDocument': {
@@ -376,6 +384,10 @@ class ExtensionHost extends EventEmitter {
           try { this._uriHandler.handleUri(params?.uri); } catch {}
         }
         return { id, result: true };
+      case 'workbenchProvider':
+        return this._workbench.handle(params).then(result => ({ id, result }), error => ({ id, error: String(error) }));
+      case 'extensionExecution':
+        return this._execution.handle(params).then(result => ({ id, result }), error => ({ id, error: String(error) }));
       case 'debugFocus':
         this.emit('debugFocus', params);
         return { id, result: true };
@@ -602,6 +614,8 @@ class ExtensionHost extends EventEmitter {
   }
 
   _disposeExtensionRegistrations(id, context) {
+    this._execution?.disposeOwner(id);
+    this._workbench?.disposeOwner(id);
     for (const subscription of context?.subscriptions ?? []) {
       try { subscription.dispose(); }
       catch (error) { log(`dispose error (${id}): ${error.message}`); }
@@ -1203,6 +1217,8 @@ class ExtensionHost extends EventEmitter {
         providerCapabilities: this._providerCapabilities(),
         // Restored windows may attach after activation. Only send live registrations,
         // never replay the events (commands, messages, panels) that created them.
+        workbenchProviders: this._workbench.snapshot(),
+        executionRegistrations: this._execution.snapshot(),
         statusBarItems: [...this._visibleStatusBarItems.values()],
         fileWatches: Array.from(this._fileWatchers.values(), watcher => watcher.registration),
         languageConfigurations: Array.from(this._languageConfigurations, ([language, configs]) =>
@@ -1945,6 +1961,12 @@ class ExtensionHost extends EventEmitter {
       for (const command of commandIds) events.add(`onCommand:${command}`);
       for (const language of raw.contributes?.languages ?? []) {
         if (language?.id) events.add(`onLanguage:${language.id}`);
+      }
+      for (const provider of raw.contributes?.authentication ?? []) {
+        if (provider?.id) events.add(`onAuthenticationRequest:${provider.id}`);
+      }
+      for (const notebook of raw.contributes?.notebooks ?? []) {
+        if (notebook?.type) events.add(`onNotebook:${notebook.type}`);
       }
       for (const views of Object.values(raw.contributes?.views ?? {})) {
         for (const view of views) if (view?.id) events.add(`onView:${view.id}`);
@@ -3490,8 +3512,8 @@ function createVscodeShim() {
     const entry = {
       selector,
       provider,
-      // One extension can register several formatters. Array indexes shift on disposal.
-      providerId: kind === 'formatting' || kind === 'rangeFormatting' ? ++host._nextFormatterId : undefined,
+      // Requests must retain provider identity when other providers are disposed.
+      providerId: kind === 'formatting' || kind === 'rangeFormatting' ? ++host._nextFormatterId : host._languageProviders.allocate(kind),
       // File-wide providers (e.g. inline blame) must not wait for language servers.
       documentWide: kind === 'hover' && [selector].flat().every(s => s?.scheme === 'file' && !s.language && !s.pattern),
       triggerCharacters,
@@ -3505,6 +3527,7 @@ function createVscodeShim() {
         const i = host._providers[kind].indexOf(entry);
         if (i >= 0) {
           host._providers[kind].splice(i, 1);
+          host._languageProviders.disposeProvider(entry);
           notifyProviderChange();
         }
       },
@@ -3605,13 +3628,13 @@ function createVscodeShim() {
       return registerProvider('inlayHint', selector, provider);
     },
     registerCallHierarchyProvider(selector, provider) {
-      return noopDisposable;
+      return registerProvider('callHierarchy', selector, provider);
     },
     registerTypeHierarchyProvider(selector, provider) {
-      return noopDisposable;
+      return registerProvider('typeHierarchy', selector, provider);
     },
     registerInlineCompletionItemProvider(selector, provider) {
-      return noopDisposable;
+      return registerProvider('inlineCompletion', selector, provider);
     },
     registerEvaluatableExpressionProvider(selector, provider) {
       return noopDisposable;
@@ -4306,15 +4329,6 @@ function createVscodeShim() {
     });
   }
 
-  const terminalOpen = new VscEventEmitter();
-  const terminalClose = new VscEventEmitter();
-  const terminalFocus = new VscEventEmitter();
-  let activeTerminal;
-  function focusTerminal(next) {
-    if (activeTerminal === next) return;
-    activeTerminal = next;
-    terminalFocus.fire(next);
-  }
   let windowState = Object.freeze({ focused: true, active: true });
   const windowStateChanged = new VscEventEmitter();
   host._acceptWindowState = ({ focused = windowState.focused, active = windowState.active }) => {
@@ -4487,7 +4501,6 @@ function createVscodeShim() {
   const statusMessages = [];
   let messageItem;
   const window = {
-    get activeTerminal() { return activeTerminal; },
     showInformationMessage: (message, ...args) => showExtensionMessage('info', message, args),
     showWarningMessage: (message, ...args) => showExtensionMessage('warning', message, args),
     showErrorMessage: (message, ...args) => showExtensionMessage('error', message, args),
@@ -4673,7 +4686,6 @@ function createVscodeShim() {
     onDidChangeWindowState: windowStateChanged.event,
     onDidChangeVisibleNotebookEditors: noopEvent,
     onDidChangeActiveNotebookEditor: noopEvent,
-    onDidWriteTerminalData: noopEvent,
     createTextEditorDecorationType(options) {
       const key = `deco-${++host._nextDecorationTypeId}`;
       host._decorationTypes.set(key, options);
@@ -4731,74 +4743,6 @@ function createVscodeShim() {
       host.emit('event', { type: 'progressEnd', location: opts.location, title: opts.title });
       return result;
     },
-    createTerminal(nameOrOptions, shellPath, shellArgs) {
-      const termId = `sidex-term-${++host._reqId}`;
-      let opts = {};
-      if (typeof nameOrOptions === 'object' && nameOrOptions !== null) {
-        opts = nameOrOptions;
-      } else {
-        opts = { name: nameOrOptions || '', shellPath, shellArgs };
-      }
-      host.emit('event', {
-        type: 'createTerminal',
-        terminalId: termId,
-        name: opts.name || '',
-        shellPath: opts.shellPath,
-        shellArgs: opts.shellArgs,
-        cwd: opts.cwd ? (typeof opts.cwd === 'string' ? opts.cwd : opts.cwd.fsPath) : undefined,
-        env: opts.env,
-        strictEnv: opts.strictEnv,
-        hideFromUser: opts.hideFromUser,
-        isTransient: opts.isTransient,
-        location: opts.location,
-        message: opts.message,
-      });
-      const onDidCloseEmitter = new VscEventEmitter();
-      const terminal = {
-        name: opts.name || '',
-        processId: Promise.resolve(undefined),
-        creationOptions: opts,
-        exitStatus: undefined,
-        state: { isInteractedWith: false },
-        shellIntegration: undefined,
-        sendText(text, addNewLine) {
-          host.emit('event', {
-            type: 'terminalSendText',
-            terminalId: termId,
-            text,
-            addNewLine: addNewLine !== false,
-          });
-        },
-        show(preserveFocus) {
-          if (!host._terminals.has(termId)) return;
-          focusTerminal(terminal);
-          host.emit('event', { type: 'terminalShow', terminalId: termId, preserveFocus });
-        },
-        hide() {
-          host.emit('event', { type: 'terminalHide', id: termId });
-        },
-        dispose() {
-          if (!host._terminals.delete(termId)) return;
-          if (activeTerminal === terminal) focusTerminal(undefined);
-          terminalClose.fire(terminal);
-          host.emit('event', { type: 'terminalDispose', terminalId: termId });
-          onDidCloseEmitter.fire(undefined);
-          onDidCloseEmitter.dispose();
-        },
-      };
-      if (!host._terminals) host._terminals = new Map();
-      host._terminals.set(termId, terminal);
-      terminalOpen.fire(terminal);
-      return terminal;
-    },
-    get terminals() {
-      if (!host._terminals) return [];
-      return [...host._terminals.values()];
-    },
-    onDidOpenTerminal: terminalOpen.event,
-    onDidCloseTerminal: terminalClose.event,
-    onDidChangeActiveTerminal: terminalFocus.event,
-    onDidChangeTerminalState: noopEvent,
     registerTreeDataProvider: (viewId, provider) => {
       const registration = host._registerTreeProvider(viewId, provider);
       host.emit('event', { type: 'registerTreeDataProvider', viewId });
@@ -4898,9 +4842,6 @@ function createVscodeShim() {
       host._terminalProfileProviders.set(id, provider);
       return { dispose() { host._terminalProfileProviders?.delete(id); } };
     },
-    onDidChangeTerminalShellIntegration: noopEvent,
-    onDidStartTerminalShellExecution: noopEvent,
-    onDidEndTerminalShellExecution: noopEvent,
     createQuickPick: () => createQuickInput('quickPick'),
     createInputBox: () => createQuickInput('inputBox'),
     createWebviewPanel: (viewType, title, showOptions, options) => {
@@ -5119,192 +5060,24 @@ function createVscodeShim() {
     };
   })();
 
-  const tasks = (() => {
-    const _taskProviders = new Map();
-    const _executions = [];
-    const startEmitter = new VscEventEmitter();
-    const endEmitter = new VscEventEmitter();
-    const processStartEmitter = new VscEventEmitter();
-    const processEndEmitter = new VscEventEmitter();
-    return {
-      registerTaskProvider: (type, provider) => {
-        _taskProviders.set(type, provider);
-        host.emit('event', { type: 'registerTaskProvider', taskType: type });
-        return { dispose() { _taskProviders.delete(type); } };
-      },
-      fetchTasks: (filter) => {
-        const promises = [];
-        for (const [type, provider] of _taskProviders) {
-          if (!filter || !filter.type || filter.type === type) {
-            try {
-              const result = provider.provideTasks(
-                { isCancellationRequested: false, onCancellationRequested: noopEvent }
-              );
-              if (result && typeof result.then === 'function') {
-                promises.push(result.then((t) => t || []));
-              } else {
-                promises.push(Promise.resolve(result || []));
-              }
-            } catch {
-              promises.push(Promise.resolve([]));
-            }
-          }
-        }
-        return Promise.all(promises).then((arrays) => arrays.flat());
-      },
-      executeTask: (task) => {
-        const execId = `sidex-taskexec-${++host._reqId}`;
-        host.emit('event', {
-          type: 'executeTask',
-          id: execId,
-          name: task.name,
-          source: task.source,
-          definition: task.definition,
-        });
-        const execution = { task, terminate() { host.emit('event', { type: 'terminateTask', id: execId }); } };
-        _executions.push(execution);
-        startEmitter.fire({ execution });
-        return Promise.resolve(execution);
-      },
-      get taskExecutions() { return [..._executions]; },
-      onDidStartTask: startEmitter.event,
-      onDidEndTask: endEmitter.event,
-      onDidStartTaskProcess: processStartEmitter.event,
-      onDidEndTaskProcess: processEndEmitter.event,
-    };
-  })();
-
-  const debug = (() => {
-    const _configProviders = new Map();
-    const _adapterFactories = new Map();
-    const _trackerFactories = new Map();
-    const _breakpoints = [];
-    let _activeSession = undefined;
-    const sessionStartEmitter = new VscEventEmitter();
-    const sessionEndEmitter = new VscEventEmitter();
-    const activeSessionEmitter = new VscEventEmitter();
-    const breakpointsEmitter = new VscEventEmitter();
-    const customEventEmitter = new VscEventEmitter();
-    return {
-      registerDebugConfigurationProvider: (type, provider, trigger) => {
-        const key = `${type}:${trigger || 1}`;
-        if (!_configProviders.has(key)) _configProviders.set(key, []);
-        _configProviders.get(key).push(provider);
-        return { dispose() {
-          const arr = _configProviders.get(key);
-          if (arr) {
-            const idx = arr.indexOf(provider);
-            if (idx >= 0) arr.splice(idx, 1);
-          }
-        }};
-      },
-      registerDebugAdapterDescriptorFactory: (type, factory) => {
-        _adapterFactories.set(type, factory);
-        return { dispose() { _adapterFactories.delete(type); } };
-      },
-      registerDebugAdapterTrackerFactory: (type, factory) => {
-        if (!_trackerFactories.has(type)) _trackerFactories.set(type, []);
-        _trackerFactories.get(type).push(factory);
-        return { dispose() {
-          const arr = _trackerFactories.get(type);
-          if (arr) {
-            const idx = arr.indexOf(factory);
-            if (idx >= 0) arr.splice(idx, 1);
-          }
-        }};
-      },
-      registerDebugVisualizationTreeProvider: () => noopDisposable,
-      registerDebugVisualizationProvider: () => noopDisposable,
-      async startDebugging(folder, config, options) {
-        const result = await host._requestWorkbench('startDebugging', {
-          windowId: host._activeWindowId, folder: folder?.uri, config, noDebug: options?.noDebug,
-          parentSessionId: options?.parentSession?.id ?? options?.id,
-        }, 120000);
-        if (result?.error) throw new Error(result.error);
-        return result === true;
-      },
-      stopDebugging: (session) => {
-        host.emit('event', { type: 'stopDebugging', sessionId: session?.id });
-        return Promise.resolve();
-      },
-      addBreakpoints: (bps) => {
-        _breakpoints.push(...bps);
-        breakpointsEmitter.fire({ added: bps, removed: [], changed: [] });
-      },
-      removeBreakpoints: (bps) => {
-        for (const bp of bps) {
-          const idx = _breakpoints.indexOf(bp);
-          if (idx >= 0) _breakpoints.splice(idx, 1);
-        }
-        breakpointsEmitter.fire({ added: [], removed: bps, changed: [] });
-      },
-      get activeDebugSession() { return _activeSession; },
-      get activeDebugConsole() {
-        return {
-          append(value) { host.emit('event', { type: 'debugConsoleAppend', value }); },
-          appendLine(value) { host.emit('event', { type: 'debugConsoleAppend', value: value + '\n' }); },
-        };
-      },
-      get breakpoints() { return [..._breakpoints]; },
-      onDidChangeActiveDebugSession: activeSessionEmitter.event,
-      onDidStartDebugSession: sessionStartEmitter.event,
-      onDidReceiveDebugSessionCustomEvent: customEventEmitter.event,
-      onDidTerminateDebugSession: sessionEndEmitter.event,
-      onDidChangeBreakpoints: breakpointsEmitter.event,
-      asDebugSourceUri: (source, session) => {
-        if (source.path) return VscUri.file(source.path);
-        return VscUri.file('');
-      },
-    };
-  })();
+  const tasks = {};
+  const debug = {
+    async startDebugging(folder, config, options) {
+      const result = await host._requestWorkbench('startDebugging', {
+        windowId: host._activeWindowId, folder: folder?.uri, config, noDebug: options?.noDebug,
+        parentSessionId: options?.parentSession?.id ?? options?.id,
+      }, 120000);
+      if (result?.error) throw new Error(result.error);
+      return result === true;
+    },
+    async stopDebugging(session) {
+      host.emit('event', { type: 'stopDebugging', windowId: host._activeWindowId, sessionId: session?.id });
+    },
+    registerDebugVisualizationTreeProvider: () => noopDisposable,
+    registerDebugVisualizationProvider: () => noopDisposable,
+  };
 
   const notebooks = {
-    createNotebookController: (id, notebookType, label, handler) => {
-      const selectedEmitter = new VscEventEmitter();
-      let _supportedLanguages = undefined;
-      let _supportsExecutionOrder = false;
-      let _description = '';
-      let _detail = '';
-      let _executeHandler = handler || undefined;
-      let _interruptHandler = undefined;
-      host.emit('event', { type: 'createNotebookController', id, notebookType, label });
-      return {
-        id,
-        notebookType,
-        get label() { return label; },
-        get supportedLanguages() { return _supportedLanguages; },
-        set supportedLanguages(v) { _supportedLanguages = v; },
-        get supportsExecutionOrder() { return _supportsExecutionOrder; },
-        set supportsExecutionOrder(v) { _supportsExecutionOrder = v; },
-        get description() { return _description; },
-        set description(v) { _description = v; },
-        get detail() { return _detail; },
-        set detail(v) { _detail = v; },
-        get executeHandler() { return _executeHandler; },
-        set executeHandler(v) { _executeHandler = v; },
-        get interruptHandler() { return _interruptHandler; },
-        set interruptHandler(v) { _interruptHandler = v; },
-        onDidChangeSelectedNotebooks: selectedEmitter.event,
-        createNotebookCellExecution(cell) {
-          let _order = undefined;
-          const token = { isCancellationRequested: false, onCancellationRequested: noopEvent };
-          return {
-            cell,
-            token,
-            get executionOrder() { return _order; },
-            set executionOrder(v) { _order = v; },
-            start(startTime) {},
-            end(success, endTime) {},
-            clearOutput(cell) { return Promise.resolve(); },
-            replaceOutput(output, cell) { return Promise.resolve(); },
-            appendOutput(output, cell) { return Promise.resolve(); },
-            replaceOutputItems(items, output) { return Promise.resolve(); },
-            appendOutputItems(items, output) { return Promise.resolve(); },
-          };
-        },
-        dispose() { selectedEmitter.dispose(); },
-      };
-    },
     registerNotebookCellStatusBarItemProvider: (notebookType, provider) => {
       host.emit('event', { type: 'registerNotebookCellStatusBarItemProvider', notebookType });
       return noopDisposable;
@@ -5320,179 +5093,10 @@ function createVscodeShim() {
     },
   };
 
-  const scm = {
-    createSourceControl(id, label, rootUri) {
-      const sc = {
-        id,
-        label,
-        rootUri: rootUri || undefined,
-        inputBox: {
-          value: '',
-          placeholder: '',
-          enabled: true,
-          visible: true,
-          validateInput: undefined,
-        },
-        count: 0,
-        quickDiffProvider: undefined,
-        commitTemplate: undefined,
-        acceptInputCommand: undefined,
-        statusBarCommands: undefined,
-        onDidChangeCommitTemplate: noopEvent,
-        onDidChangeStatusBarCommands: noopEvent,
-        onInputBoxValueChange: noopEvent,
-        createResourceGroup(id, label) {
-          const group = {
-            id,
-            label,
-            hideWhenEmpty: undefined,
-            resourceStates: [],
-            onDidChange: noopEvent,
-            dispose() {},
-          };
-          return group;
-        },
-        dispose() {},
-      };
-      host.emit('event', { type: 'scmSourceControlCreated', id, label });
-      return sc;
-    },
-    inputBox: { value: '', placeholder: '' },
-    registerGitContextProvider: (provider) => noopDisposable,
-  };
-
-  const comments = {
-    createCommentController: (id, label) => {
-      const threads = [];
-      host.emit('event', { type: 'createCommentController', id, label });
-      return {
-        id,
-        label,
-        options: undefined,
-        commentingRangeProvider: undefined,
-        createCommentThread(uri, range, cmts) {
-          const collapseEmitter = new VscEventEmitter();
-          const thread = {
-            uri,
-            range,
-            comments: cmts || [],
-            collapsibleState: 1,
-            canReply: true,
-            contextValue: '',
-            label: '',
-            state: undefined,
-            dispose() {
-              const idx = threads.indexOf(thread);
-              if (idx >= 0) threads.splice(idx, 1);
-              collapseEmitter.dispose();
-            },
-          };
-          threads.push(thread);
-          return thread;
-        },
-        dispose() { threads.length = 0; },
-      };
-    },
-  };
-
-  const authentication = (() => {
-    const _providers = new Map();
-    const _sessions = new Map();
-    const sessionsEmitter = new VscEventEmitter();
-    return {
-      async getAccounts(providerId) {
-        const sessions = await _providers.get(providerId)?.getSessions(undefined) || [];
-        return [...new Map(sessions.map(({ account }) => [account.id, account])).values()];
-      },
-      getSession: (providerId, scopes, options) => {
-        const key = `${providerId}:${(scopes || []).join(',')}`;
-        const existing = _sessions.get(key);
-        if (existing) return Promise.resolve(existing);
-        const provider = _providers.get(providerId);
-        if (provider) {
-          return provider.getSessions(scopes).then((sessions) => {
-            if (sessions && sessions.length > 0) {
-              _sessions.set(key, sessions[0]);
-              return sessions[0];
-            }
-            if (options && options.createIfNone) {
-              return provider.createSession(scopes).then((session) => {
-                _sessions.set(key, session);
-                return session;
-              });
-            }
-            return undefined;
-          }).catch(() => undefined);
-        }
-        return Promise.resolve(undefined);
-      },
-      registerAuthenticationProvider: (id, label, provider, options) => {
-        _providers.set(id, provider);
-        host.emit('event', { type: 'registerAuthenticationProvider', id, label });
-        if (provider.onDidChangeSessions) {
-          provider.onDidChangeSessions((e) => {
-            sessionsEmitter.fire({ provider: { id, label }, ...e });
-          });
-        }
-        return { dispose() { _providers.delete(id); } };
-      },
-      onDidChangeSessions: sessionsEmitter.event,
-    };
-  })();
-
-  const tests = {
-    createTestController: (id, label) => {
-      const items = new Map();
-      return {
-        id,
-        label,
-        items: {
-          add: (item) => {
-            if (item && item.id) items.set(item.id, item);
-          },
-          delete: (itemId) => {
-            items.delete(itemId);
-          },
-          replace: (arr) => {
-            items.clear();
-            for (const item of arr || []) {
-              if (item && item.id) items.set(item.id, item);
-            }
-          },
-          get: (itemId) => items.get(itemId),
-          forEach: (fn) => items.forEach(fn),
-        },
-        createTestItem: (testId, testLabel, uri) => ({
-          id: testId,
-          label: testLabel,
-          uri,
-          children: new Map(),
-          canResolveChildren: false,
-          range: undefined,
-          busy: false,
-          error: undefined,
-          tags: [],
-        }),
-        createRunProfile: () => ({ dispose() {} }),
-        createTestRun: () => ({
-          enqueued() {},
-          skipped() {},
-          started() {},
-          failed() {},
-          passed() {},
-          appendOutput() {},
-          end() {},
-        }),
-        invalidateTestResults: () => {},
-        refreshHandler: undefined,
-        resolveHandler: undefined,
-        dispose: () => {},
-      };
-    },
-    createTestRunProfile: () => ({ dispose() {} }),
-    onDidChangeTestResults: noopEvent,
-    onDidChangeTestProviders: noopEvent,
-  };
+  const scm = { inputBox: { value: '', placeholder: '' }, registerGitContextProvider: () => noopDisposable };
+  const comments = {};
+  const authentication = {};
+  const tests = {};
 
   const api = {
     Position: VscPosition,
@@ -5616,16 +5220,22 @@ function createVscodeShim() {
     },
     ShellExecution: class {
       constructor(commandLine, args, options) {
-        this.commandLine = commandLine;
-        this.args = args;
-        this.options = options;
+        if (Array.isArray(args)) {
+          this.command = commandLine;
+          this.args = args;
+          this.options = options;
+        } else {
+          this.commandLine = commandLine;
+          this.args = [];
+          this.options = args ?? options;
+        }
       }
     },
     ProcessExecution: class {
       constructor(process, args, options) {
         this.process = process;
-        this.args = args;
-        this.options = options;
+        this.args = Array.isArray(args) ? args : [];
+        this.options = Array.isArray(args) ? options : args ?? options;
       }
     },
     CustomExecution: class {
@@ -6145,9 +5755,7 @@ function createVscodeShim() {
       registerChatSessionItemProvider: (id, provider) => noopDisposable,
     },
     lm: {
-      selectChatModels: (selector) => Promise.resolve([]),
       registerChatModelProvider: () => noopDisposable,
-      get languageModels() { return []; },
       onDidChangeChatModels: noopEvent,
       registerTool: (name, tool) => {
         host.emit('event', { type: 'registerLanguageModelTool', name });
@@ -6158,7 +5766,11 @@ function createVscodeShim() {
   };
 
   window.tabGroups = createTabGroups(host, api);
+  host._execution = require('./execution-api.cjs').install(api, host);
   require('./vscode-compat.cjs').install(api, host);
+  host._workbench = require('./workbench-providers.cjs').install(api, host);
+  host._acceptTerminalEvent = require('./terminal-api.cjs').install(api, host);
+  host._languageProviders = require('./language-providers.cjs').createLanguageProviders(api, host);
   // Missing capabilities must be observable. In particular a synthetic
   // "then" stalls Promise resolution and "__esModule" changes Bun imports.
   return api;

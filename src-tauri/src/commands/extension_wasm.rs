@@ -2861,6 +2861,46 @@ pub async fn wasm_provide_references_all(
     }).await.map_err(|e| e.to_string())?
 }
 
+/// Use the bundled TypeScript provider's live document set, including unsaved edits.
+/// No arbitrary tsserver commands or arguments are accepted from the browser.
+#[tauri::command]
+pub async fn wasm_ts_call_hierarchy(
+    uri: String,
+    language_id: String,
+    version: u32,
+    direction: String,
+    target_uri: String,
+    line: u32,
+    offset: u32,
+    state: State<'_, Arc<WasmExtensionRuntime>>,
+) -> Result<serde_json::Value, String> {
+    let command = match direction.as_str() {
+        "prepare" if target_uri == uri => "prepareCallHierarchy",
+        "incoming" => "provideCallHierarchyIncomingCalls",
+        "outgoing" => "provideCallHierarchyOutgoingCalls",
+        _ => return Err("invalid call hierarchy direction".into()),
+    };
+    if !is_typescript_language(&language_id) || !target_uri.starts_with("file:") || line == 0 || offset == 0 {
+        return Err("invalid call hierarchy location".into());
+    }
+    let slots = state.provider_slots(Some(&language_id))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let slot = slots.get("sidex.typescript-language").ok_or("TypeScript WASM extension is not loaded")?;
+        let mut locked = slot.lock_active().ok_or("provider unloaded")?;
+        let host = locked.store.data_mut();
+        if !host.documents.get(&uri).is_some_and(|doc| doc.version == version && doc.language_id == language_id) {
+            return Err("stale call hierarchy document".to_string());
+        }
+        let request = serde_json::json!({
+            "command": command,
+            "arguments": { "file": target_uri, "line": line, "offset": offset }
+        });
+        let response = host.execute_tsserver_command(&request.to_string())?;
+        let mut response: serde_json::Value = serde_json::from_str(&response).map_err(|e| e.to_string())?;
+        Ok(response["body"].take())
+    }).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn wasm_typescript_diagnostics(
     uri: String,

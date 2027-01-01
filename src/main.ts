@@ -191,6 +191,7 @@ async function boot() {
 	const urlCallbackProvider = new TauriURLCallbackProvider();
 
 	const options: any = {
+		...(session.profile ? { profile: { name: session.profile } } : {}),
 		urlCallbackProvider,
 		initialColorTheme: {
 			themeType: 'dark'
@@ -281,7 +282,7 @@ async function boot() {
 				tmux: { path: 'tmux', icon: 'terminal-tmux' },
 				pwsh: { path: 'pwsh', icon: 'terminal-powershell' }
 			},
-			'terminal.integrated.enablePersistentSessions': false,
+			'terminal.integrated.enablePersistentSessions': true,
 			'editor.formatOnPaste': false,
 			'editor.renderWhitespace': 'selection',
 			'editor.smoothScrolling': false,
@@ -320,6 +321,7 @@ async function boot() {
 		const { listen } = await import('@tauri-apps/api/event');
 		const dispatch = async (request: CliLaunch): Promise<boolean> => {
 			console.info('[SideX-CLI] Received launch request', { directory: request.isDirectory, add: request.add });
+			if (request.error) { throw new Error(request.error); }
 			if (request.isDirectory) {
 				if (request.add) {
 					return (await commands.executeCommand('sidex.cli.addFolder', request.path)) === true;
@@ -329,6 +331,8 @@ async function boot() {
 					navigateToFolder(folder);
 					return false; // keep remaining requests queued for the next page
 				}
+			} else if (request.mode === 'diff' || request.mode === 'merge' || request.waitId) {
+				await commands.executeCommand('sidex.cli.openEditor', request);
 			} else {
 				const selection = request.line ? { startLineNumber: request.line, startColumn: request.column ?? 1 } : undefined;
 				await commands.executeCommand('_workbench.open', URI.file(request.path), [undefined, { selection, pinned: true }]);
@@ -339,6 +343,10 @@ async function boot() {
 			try { return await dispatch(request); }
 			catch (error) {
 				console.error('[SideX-CLI] Opening launch target failed', error);
+				if (request.waitId) {
+					await invoke('finish_cli_wait', { waitId: request.waitId, success: false });
+				}
+				await commands.executeCommand('sidex.cli.showError', String(error));
 				return true; // one failed target must not block other queued requests
 			}
 		};

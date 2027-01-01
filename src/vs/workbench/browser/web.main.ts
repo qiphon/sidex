@@ -504,8 +504,11 @@ export class BrowserMain extends Disposable {
 		);
 		serviceCollection.set(IUserDataProfilesService, userDataProfilesService);
 
-		const currentProfile = await this.getCurrentProfile(workspace, userDataProfilesService, environmentService);
-		await userDataProfilesService.setProfileForWorkspace(workspace, currentProfile);
+		const registryReady = await userDataProfilesService.ready;
+		const currentProfile = await this.getCurrentProfile(workspace, userDataProfilesService, environmentService, registryReady);
+		if (registryReady && userDataProfilesService.getProfileForWorkspace(workspace)?.id !== currentProfile.id) {
+			await userDataProfilesService.setProfileForWorkspace(workspace, currentProfile);
+		}
 		const userDataProfileService = new UserDataProfileService(currentProfile);
 		serviceCollection.set(IUserDataProfileService, userDataProfileService);
 
@@ -832,7 +835,8 @@ export class BrowserMain extends Disposable {
 	private async getCurrentProfile(
 		workspace: IAnyWorkspaceIdentifier,
 		userDataProfilesService: BrowserUserDataProfilesService,
-		environmentService: BrowserWorkbenchEnvironmentService
+		environmentService: BrowserWorkbenchEnvironmentService,
+		registryReady: boolean
 	): Promise<IUserDataProfile> {
 		const profileName = environmentService.options?.profile?.name ?? environmentService.profile;
 		if (profileName) {
@@ -840,7 +844,9 @@ export class BrowserMain extends Disposable {
 			if (profile) {
 				return profile;
 			}
-			return userDataProfilesService.createNamedProfile(profileName, undefined, workspace);
+			if (registryReady) {
+				return userDataProfilesService.createNamedProfile(profileName, undefined, workspace);
+			}
 		}
 		return userDataProfilesService.getProfileForWorkspace(workspace) ?? userDataProfilesService.defaultProfile;
 	}

@@ -29,6 +29,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::WorkspaceResult;
 
+mod editor;
+pub use editor::{EditorSearchOptions, EditorTextMatch};
+
 const BINARY_CHECK_BYTES: usize = 8192;
 const DEFAULT_MAX_RESULTS: usize = 500;
 const DEFAULT_MAX_FILE_SIZE: u64 = 5 * 1024 * 1024;
@@ -1075,20 +1078,25 @@ pub struct QuickOpenOptions {
     pub prune_directories: Vec<String>,
 }
 
-pub fn quick_open_file_candidates(root: &Path, options: &QuickOpenOptions) -> Result<Vec<String>, String> {
-    if !root.is_dir() { return Err("Quick Open root is not a directory".into()); }
+fn workspace_walker(root: &Path, options: &QuickOpenOptions) -> WalkBuilder {
     let use_ignores = !options.disregard_ignore_files;
-    let prune = options.prune_directories.clone();
-    let mut paths = Vec::new();
-    for result in WalkBuilder::new(root)
-        .hidden(false)
+    let mut walk = WalkBuilder::new(root);
+    walk.hidden(false)
         .ignore(use_ignores)
         .git_ignore(use_ignores)
         .git_exclude(use_ignores)
         .git_global(use_ignores && !options.disregard_global_ignore_files)
         .parents(use_ignores && !options.disregard_parent_ignore_files)
         .require_git(false)
-        .follow_links(!options.ignore_symlinks)
+        .follow_links(!options.ignore_symlinks);
+    walk
+}
+
+pub fn quick_open_file_candidates(root: &Path, options: &QuickOpenOptions) -> Result<Vec<String>, String> {
+    if !root.is_dir() { return Err("Quick Open root is not a directory".into()); }
+    let prune = options.prune_directories.clone();
+    let mut paths = Vec::new();
+    for result in workspace_walker(root, options)
         .filter_entry(move |entry| {
             entry.depth() == 0 || !entry.file_type().is_some_and(|ft| ft.is_dir()) ||
                 !prune.iter().any(|name| entry.file_name() == std::ffi::OsStr::new(name))

@@ -8,7 +8,7 @@ import { startupSpan } from '../../../../../startup-log.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { URI } from '../../../../base/common/uri.js';
-import { basenameOrAuthority, dirname } from '../../../../base/common/resources.js';
+import { basenameOrAuthority, dirname, relativePath } from '../../../../base/common/resources.js';
 import { IModelService } from '../../../../editor/common/services/model.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
@@ -23,12 +23,15 @@ import { InstantiationType, registerSingleton } from '../../../../platform/insta
 import {
 	IFileMatch,
 	IFileQuery,
+	IFolderQuery,
 	ISearchComplete,
 	ISearchProgressItem,
 	ISearchQuery,
 	ISearchResultProvider,
 	ISearchService,
 	ITextQuery,
+	ITextSearchResult,
+	resolvePatternsForProvider,
 	QueryType,
 	SearchProviderType,
 	SearchRange
@@ -47,6 +50,45 @@ interface RustTextMatch {
 	line_content: string;
 	column: number;
 	match_length: number;
+	preview_column?: number;
+	end_line_number?: number;
+	end_column?: number;
+	context?: { line_number: number; text: string }[];
+}
+
+function textSearchOptions(query: ITextQuery, folder: IFolderQuery, maxResults: number) {
+	const exclude = new Set<string>();
+	const siblings = new Map<string, string>();
+	const groups = folder.excludePattern?.length ? folder.excludePattern : [{ pattern: {}, folder: undefined }];
+	for (const group of groups) {
+		const relative = group.folder && relativePath(folder.folder, group.folder)?.replace(/\\/g, '/');
+		if (relative === '..' || relative?.startsWith('../')) { continue; }
+		const expressions = { ...query.excludePattern, ...group.pattern };
+		for (const [glob, enabled] of Object.entries(expressions)) {
+			const pattern = relative && glob in group.pattern ? relative + '/' + glob : glob;
+			if (enabled === true) { exclude.add(pattern); }
+			else if (typeof enabled === 'object') { siblings.set(pattern, enabled.when); }
+		}
+	}
+	return {
+		max_results: maxResults,
+		preview_chars: query.previewOptions?.charsPerLine,
+		case_sensitive: query.contentPattern.isCaseSensitive ?? false,
+		is_regex: query.contentPattern.isRegExp ?? false,
+		whole_word: query.contentPattern.isWordMatch ?? false,
+		word_separators: query.contentPattern.wordSeparators,
+		is_multiline: query.contentPattern.isMultiline ?? false,
+		context_lines: query.surroundingContext ?? 0,
+		max_file_size: query.maxFileSize,
+		include: resolvePatternsForProvider(query.includePattern, folder.includePattern),
+		exclude: [...exclude],
+		sibling_excludes: [...siblings].map(([pattern, when]) => ({ pattern, when })),
+		ignore_glob_case: !!(folder.ignoreGlobCase || query.ignoreGlobCase),
+		disregard_ignore_files: folder.disregardIgnoreFiles ?? false,
+		disregard_global_ignore_files: folder.disregardGlobalIgnoreFiles ?? true,
+		disregard_parent_ignore_files: folder.disregardParentIgnoreFiles ?? true,
+		ignore_symlinks: folder.ignoreSymlinks ?? false
+	};
 }
 
 class TauriSearchProvider extends Disposable implements ISearchResultProvider {
@@ -79,67 +121,49 @@ class TauriSearchProvider extends Disposable implements ISearchResultProvider {
 		token?: CancellationToken
 	): Promise<ISearchComplete> {
 		const results: IFileMatch[] = [];
-		let limitHit = false;
+		let remaining = query.maxResults ?? 500;
+		for (const folder of query.folderQueries) {
+			if (token?.isCancellationRequested) { break; }
 
-		for (const fq of query.folderQueries) {
-			if (token?.isCancellationRequested) {
-				break;
-			}
+			// Request one extra hit to distinguish an exact count from a truncated search.
+			const matches = await invoke<RustTextMatch[]>('search_text', {
+				root: folder.folder.fsPath,
+				query: query.contentPattern.pattern,
+				options: textSearchOptions(query, folder, remaining + 1)
+			}).catch(error => { throw error instanceof Error ? error : new Error(String(error)); });
+			if (token?.isCancellationRequested) { break; }
 
-			try {
-				const matches = await invoke<RustTextMatch[]>('search_text', {
-					root: fq.folder.fsPath,
-					query: query.contentPattern.pattern,
-					options: {
-						max_results: query.maxResults ?? 500,
-						case_sensitive: query.contentPattern.isCaseSensitive ?? false,
-						is_regex: query.contentPattern.isRegExp ?? false,
-						include: query.includePattern ? Object.keys(query.includePattern) : [],
-						exclude: query.excludePattern ? Object.keys(query.excludePattern) : []
-					}
+			const byFile = new Map<string, ITextSearchResult[]>();
+			const limitHit = matches.length > remaining;
+			for (const match of matches.slice(0, remaining)) {
+				const entries = byFile.get(match.path) ?? [];
+				const first = match.line_number - 1;
+				const last = (match.end_line_number ?? match.line_number) - 1;
+				const end = match.end_column ?? match.column + match.match_length;
+				const preview = match.preview_column ?? match.column;
+				const previewEnd = first === last ? preview + match.match_length : end;
+				// The native editor search reports UTF-16 columns, just like Monaco.
+				entries.push({
+					previewText: match.line_content,
+					rangeLocations: [{
+						source: new SearchRange(first, match.column, last, end),
+						preview: new SearchRange(0, preview, last - first, previewEnd)
+					}]
 				});
-
-				const byFile = new Map<string, RustTextMatch[]>();
-				for (const m of matches) {
-					const arr = byFile.get(m.path);
-					if (arr) {
-						arr.push(m);
-					} else {
-						byFile.set(m.path, [m]);
-					}
+				for (const line of match.context ?? []) {
+					entries.push({ lineNumber: line.line_number, text: line.text });
 				}
-
-				for (const [filePath, fileMatches] of byFile) {
-					const resource = URI.file(filePath);
-					const textResults = fileMatches.map(m => {
-						const line = m.line_number - 1;
-						const start = m.column;
-						const end = m.column + m.match_length;
-						return {
-							previewText: m.line_content,
-							rangeLocations: [
-								{
-									source: new SearchRange(line, start, line, end),
-									preview: new SearchRange(0, start, 0, end)
-								}
-							]
-						};
-					});
-
-					const fileMatch: IFileMatch = { resource, results: textResults };
-					onProgress?.(fileMatch);
-					results.push(fileMatch);
-				}
-
-				if (matches.length >= (query.maxResults ?? 500)) {
-					limitHit = true;
-				}
-			} catch (err) {
-				this.logService.error('[SideX-Search] textSearch failed:', err);
+				byFile.set(match.path, entries);
 			}
+			for (const [path, entries] of byFile) {
+				const fileMatch: IFileMatch = { resource: URI.file(path), results: entries };
+				onProgress?.(fileMatch);
+				results.push(fileMatch);
+			}
+			if (limitHit) { return { results, limitHit: true, messages: [] }; }
+			remaining -= matches.length;
 		}
-
-		return { results, limitHit, messages: [] };
+		return { results, limitHit: false, messages: [] };
 	}
 
 	async fileSearch(query: IFileQuery, token?: CancellationToken): Promise<ISearchComplete> {

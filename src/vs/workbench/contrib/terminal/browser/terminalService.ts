@@ -461,7 +461,10 @@ export class TerminalService extends Disposable implements ITerminalService {
 			mark('code/terminal/willReplay');
 			const instances =
 				(await this._reconnectedTerminalGroups?.then(groups => groups.map(e => e.terminalInstances).flat())) ?? [];
-			await Promise.all(instances.map(e => new Promise<void>(r => Event.once(e.onProcessReplayComplete)(r))));
+			// The WebView reattaches live PTYs without replaying a saved terminal buffer.
+			if (!(globalThis as any).__SIDEX_TAURI__ || isPersistentRemote) {
+				await Promise.all(instances.map(e => new Promise<void>(r => Event.once(e.onProcessReplayComplete)(r))));
+			}
 			mark('code/terminal/didReplay');
 			mark('code/terminal/willGetPerformanceMarks');
 			await Promise.all(
@@ -639,6 +642,11 @@ export class TerminalService extends Disposable implements ITerminalService {
 		if (layoutInfo && (layoutInfo.tabs.length > 0 || layoutInfo?.background?.length)) {
 			mark('code/terminal/willRecreateTerminalGroups');
 			this._reconnectedTerminalGroups = this._recreateTerminalGroups(layoutInfo);
+			// The desktop panel can receive focus before shell profiles finish loading.
+			// Do not signal Connected with an empty panel and create an extra shell.
+			if ((globalThis as any).__SIDEX_TAURI__) {
+				await this._reconnectedTerminalGroups;
+			}
 			const revivedInstances = await this._reviveBackgroundTerminalInstances(layoutInfo.background || []);
 			this._backgroundedTerminalInstances = revivedInstances.map(instance => ({ instance }));
 			mark('code/terminal/didRecreateTerminalGroups');
@@ -721,12 +729,23 @@ export class TerminalService extends Disposable implements ITerminalService {
 		const group = lastInstance?.then(instance => {
 			const g = this._terminalGroupService.getGroupForInstance(instance);
 			g?.resizePanes(tabLayout.terminals.map(terminal => terminal.relativeSize));
+			const active = g?.terminalInstances.findIndex(t => t.shellLaunchConfig.attachPersistentProcess?.id === tabLayout.activePersistentProcessId);
+			if (active !== undefined && active >= 0) { g?.setActiveInstanceByIndex(active); }
 			return g;
 		});
 		return group;
 	}
 
 	private _attachProcessLayoutListeners(): void {
+		if ((globalThis as any).__SIDEX_TAURI__) {
+			const cwd = this._register(this.createOnInstanceCapabilityEvent(TerminalCapability.CwdDetection, cap => cap.onDidChangeCwd));
+			this._register(cwd.event(({ instance, data }) => {
+				const backend = this._primaryBackend;
+				if (instance.persistentProcessId && backend && 'updateCwd' in backend && typeof backend.updateCwd === 'function') {
+					backend.updateCwd(instance.persistentProcessId, data);
+				}
+			}));
+		}
 		this._register(this.onDidChangeActiveGroup(() => this._saveState()));
 		this._register(this.onDidChangeActiveInstance(() => this._saveState()));
 		this._register(this.onDidChangeInstances(() => this._saveState()));
@@ -877,9 +896,14 @@ export class TerminalService extends Disposable implements ITerminalService {
 	}
 
 	private _onWillShutdown(e: WillShutdownEvent): void {
-		// Don't touch processes if the shutdown was a result of reload as they will be reattached
-		const shouldPersistTerminals =
-			this._terminalConfigurationService.config.enablePersistentSessions && e.reason === ShutdownReason.RELOAD;
+		// BrowserLifecycleService reports QUIT even on WebView reload. Native
+		// window destruction still terminates its own entire process tree.
+		const desktop = (globalThis as any).__SIDEX_TAURI__ && !this._environmentService.remoteAuthority;
+		const shouldPersistTerminals = this._terminalConfigurationService.config.enablePersistentSessions &&
+			(e.reason === ShutdownReason.RELOAD || desktop);
+		if (desktop && shouldPersistTerminals) {
+			this._saveLayout();
+		}
 
 		for (const instance of [
 			...this._terminalGroupService.instances,
@@ -907,6 +931,10 @@ export class TerminalService extends Disposable implements ITerminalService {
 		if (!this._terminalConfigurationService.config.enablePersistentSessions) {
 			return;
 		}
+		this._saveLayout();
+	}
+
+	private _saveLayout(): void {
 		const tabs = this._terminalGroupService.groups.map(g =>
 			g.getLayoutInfo(g === this._terminalGroupService.activeGroup)
 		);

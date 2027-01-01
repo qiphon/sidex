@@ -8,6 +8,7 @@
  *  so the status bar and untitled-editor flows still get a crisp answer.
  *--------------------------------------------------------------------------------------------*/
 
+import { IModelService } from '../../../../editor/common/services/model.js';
 import { URI } from '../../../../base/common/uri.js';
 import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
@@ -35,7 +36,10 @@ export class LanguageDetectionService implements ILanguageDetectionService {
 
 	private readonly _invoke: Promise<TauriCore['invoke'] | undefined>;
 
-	constructor(@IFileService private readonly fileService: IFileService) {
+	constructor(
+		@IFileService private readonly fileService: IFileService,
+		@IModelService private readonly modelService: IModelService,
+	) {
 		this._invoke = loadInvoke();
 	}
 
@@ -62,13 +66,21 @@ export class LanguageDetectionService implements ILanguageDetectionService {
 				content,
 				supported: supportedLangs
 			});
-			return detected ?? undefined;
+			return detected && (!supportedLangs || supportedLangs.includes(detected)) ? detected : undefined;
 		} catch {
 			return undefined;
 		}
 	}
 
 	private async peekContent(resource: URI): Promise<string | undefined> {
+		const model = this.modelService.getModel(resource);
+		if (model && !model.isDisposed()) {
+			// Read only the visible model prefix, including unsaved and untitled buffers.
+			const end = model.getPositionAt(CONTENT_PEEK_BYTES);
+			return model.getValueInRange({
+				startLineNumber: 1, startColumn: 1, endLineNumber: end.lineNumber, endColumn: end.column
+			}).slice(0, CONTENT_PEEK_BYTES);
+		}
 		try {
 			const buffer = await this.fileService.readFile(resource, {
 				position: 0,

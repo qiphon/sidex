@@ -1,0 +1,38 @@
+.sidex-notebook {
+	box-sizing: border-box;
+	overflow: auto;
+	padding: 16px 24px 72px;
+	color: var(--vscode-editor-foreground);
+	background: var(--vscode-editor-background);
+}
+.sidex-notebook section { margin-top: 16px; padding: 12px; border: 1px solid var(--vscode-panel-border); border-radius: 5px; }
+.sidex-notebook section:focus-within { border-color: var(--vscode-focusBorder); }
+.sidex-notebook button {
+	font: inherit;
+	padding: 5px 12px;
+	border: 1px solid var(--vscode-button-border, transparent);
+	border-radius: 4px;
+	color: var(--vscode-button-foreground);
+	background: var(--vscode-button-background);
+	cursor: pointer;
+	margin-right: 8px;
+}
+.sidex-notebook button:hover { background: var(--vscode-button-hoverBackground); }
+.sidex-notebook button:disabled { opacity: .65; cursor: default; }
+.sidex-notebook textarea, .sidex-notebook pre {
+	display: block;
+	box-sizing: border-box;
+	width: 100%;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	padding: 10px;
+	font: var(--monaco-monospace-font, 14px monospace);
+}
+.sidex-notebook textarea {
+	margin-top: 8px;
+	background: var(--vscode-input-background);
+	color: var(--vscode-input-foreground);
+	border: 0;
+	resize: vertical;
+}
+.sidex-notebook img { max-width: 100%; }

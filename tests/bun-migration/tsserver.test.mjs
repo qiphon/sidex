@@ -37,6 +37,17 @@ for (const runtime of runtimes) {
       await t.test('path-alias definition',async()=>same((await q('definition',3,2)).body[0].file,a));
       await t.test('node_modules definition',async()=>same((await q('definition',4,2)).body[0].file,d));
       await t.test('references across unopened files',async()=>assert.ok((await q('references',3,2)).body.refs.some(ref=>path.normalize(ref.file)===path.normalize(c))));
+      await t.test('cross-file call hierarchy in both directions',async()=>{
+        const prepared = (await q('prepareCallHierarchy', 3, 2)).body;
+        const first = Array.isArray(prepared) ? prepared[0] : prepared;
+        same(first.file, a);
+        const queryItem = (command, item) => request(command, {file: item.file, ...item.selectionSpan.start});
+        const incoming = (await queryItem('provideCallHierarchyIncomingCalls', first)).body;
+        const caller = incoming.find(call => path.normalize(call.from.file) === path.normalize(b));
+        assert.equal(caller.fromSpans[0].start.line, 3);
+        const outgoing = (await queryItem('provideCallHierarchyOutgoingCalls', caller.from)).body;
+        assert.ok(outgoing.some(call => call.to.name === 'thing' && call.fromSpans[0].start.line === 3));
+      });
       await t.test('hover',async()=>assert.match((await q('quickinfo',3,2)).body.displayString,/thing.*number/));
       await t.test('type definition',async()=>same((await q('typeDefinition',5,14)).body[0].file,a));
       await t.test('implementation',async()=>assert.ok((await q('implementation',5,14)).body.some(ref=>path.normalize(ref.file)===path.normalize(a))));

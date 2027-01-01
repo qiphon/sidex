@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::OnceLock};
 
 use sidex_workspace::search::{
-    FilePathSearchCache, FileSearchOptions as CrateFileSearchOptions, SearchEngine,
+    EditorSearchOptions, EditorTextMatch, FilePathSearchCache, FileSearchOptions as CrateFileSearchOptions, SearchEngine,
     SearchOptions as CrateSearchOptions, SearchQuery as CrateSearchQuery,
 };
 
@@ -13,33 +13,12 @@ pub struct FileMatch {
     pub score: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct TextMatch {
-    pub path: String,
-    pub line_number: usize,
-    pub line_content: String,
-    pub column: usize,
-    pub match_length: usize,
-}
-
 #[derive(Debug, Deserialize)]
 pub struct SearchFileOptions {
     pub max_results: Option<usize>,
     pub include_hidden: Option<bool>,
     pub include: Option<Vec<String>>,
     pub exclude: Option<Vec<String>>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SearchTextOptions {
-    pub max_results: Option<usize>,
-    pub case_sensitive: Option<bool>,
-    pub is_regex: Option<bool>,
-    #[allow(dead_code)]
-    pub include_hidden: Option<bool>,
-    pub include: Option<Vec<String>>,
-    pub exclude: Option<Vec<String>>,
-    pub max_file_size: Option<u64>,
 }
 
 #[tauri::command]
@@ -90,44 +69,14 @@ pub async fn quick_open_file_candidates(
 pub async fn search_text(
     root: String,
     query: String,
-    options: Option<SearchTextOptions>,
-) -> Result<Vec<TextMatch>, String> {
-    let opts_ref = options.as_ref();
-    let query_len = query.len();
-
-    let crate_query = CrateSearchQuery {
-        pattern: query,
-        is_regex: opts_ref.and_then(|o| o.is_regex).unwrap_or(false),
-        case_sensitive: opts_ref.and_then(|o| o.case_sensitive).unwrap_or(false),
-        whole_word: false,
-        max_results: opts_ref.and_then(|o| o.max_results),
-    };
-
-    let crate_opts = CrateSearchOptions {
-        include_patterns: opts_ref.and_then(|o| o.include.clone()).unwrap_or_default(),
-        exclude_patterns: opts_ref.and_then(|o| o.exclude.clone()).unwrap_or_default(),
-        max_results: opts_ref.and_then(|o| o.max_results),
-        max_file_size: opts_ref.and_then(|o| o.max_file_size),
-        context_lines: None,
-    };
-
-    let results = tauri::async_runtime::spawn_blocking(move || {
-        SearchEngine::search_with_options(Path::new(&root), &crate_query, &crate_opts)
+    options: Option<EditorSearchOptions>,
+) -> Result<Vec<EditorTextMatch>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        SearchEngine::search_with_options_for_editor(Path::new(&root), &query, &options.unwrap_or_default())
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-
-    Ok(results
-        .into_iter()
-        .map(|r| TextMatch {
-            path: r.path.to_string_lossy().into_owned(),
-            line_number: r.line_number,
-            line_content: r.line_text,
-            column: r.match_start,
-            match_length: r.match_end.saturating_sub(r.match_start).max(query_len),
-        })
-        .collect())
+    .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------

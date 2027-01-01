@@ -12,7 +12,7 @@ import { IConfigurationService } from '../../../../platform/configuration/common
 import { ISCMResourceGroup } from '../common/scm.js';
 import { conflictEdit, MergeChoice, scanConflicts } from './gitMergeConflicts.js';
 
-const accept = 'git.acceptConflictChange';
+let nextCliMerge = 0;
 const choices: [MergeChoice, string][] = [
 	['current', localize('git.acceptCurrent', 'Accept Current Change')],
 	['incoming', localize('git.acceptIncoming', 'Accept Incoming Change')],
@@ -22,14 +22,16 @@ const choices: [MergeChoice, string][] = [
 export class GitMergeController extends Disposable {
 	private readonly active = this._register(new DisposableStore());
 	private files = new ResourceSet();
+	private readonly accept: string;
 
 	constructor(
-		private readonly group: ISCMResourceGroup,
+		private readonly group: ISCMResourceGroup | URI,
 		@ICodeEditorService private readonly editors: ICodeEditorService,
 		@ILanguageFeaturesService private readonly languages: ILanguageFeaturesService,
 		@IConfigurationService private readonly config: IConfigurationService
 	) {
 		super();
+		const accept = this.accept = URI.isUri(group) ? `sidex.cli.acceptConflict.${++nextCliMerge}` : 'git.acceptConflictChange';
 		this._register(CommandsRegistry.registerCommand(accept, (_, uri: URI, version: number, start: number, choice: MergeChoice) => {
 			const editor = editors.getFocusedCodeEditor();
 			const model = editor?.getModel();
@@ -46,12 +48,12 @@ export class GitMergeController extends Disposable {
 				editor.pushUndoStop();
 			}
 		}));
-		this._register(group.onDidChangeResources(() => this.update()));
+		if (!URI.isUri(group)) { this._register(group.onDidChangeResources(() => this.update())); }
 		this.update();
 	}
 
 	private update(): void {
-		const files = this.group.resources.map(r => r.sourceUri);
+		const files = URI.isUri(this.group) ? [this.group] : this.group.resources.map(r => r.sourceUri);
 		if (files.length === this.files.size && files.every(uri => this.files.has(uri))) {
 			return;
 		}
@@ -61,7 +63,7 @@ export class GitMergeController extends Disposable {
 			return;
 		}
 
-		this.active.add(this.languages.codeLensProvider.register({ scheme: 'file' }, {
+		this.active.add(this.languages.codeLensProvider.register({ scheme: files[0].scheme }, {
 			provideCodeLenses: model => {
 				if (!this.files.has(model.uri) || this.config.getValue('merge-conflict.codeLens.enabled', { resource: model.uri }) === false) {
 					return undefined;
@@ -71,7 +73,7 @@ export class GitMergeController extends Disposable {
 				return {
 					lenses: conflicts.flatMap(block => choices.map(([choice, title]) => ({
 						range: new Range(block.start + 1, 1, block.start + 1, 1),
-						command: { id: accept, title, arguments: [model.uri, version, block.start, choice] }
+						command: { id: this.accept, title, arguments: [model.uri, version, block.start, choice] }
 					}))),
 					dispose: () => {}
 				};

@@ -60,3 +60,31 @@ test('a missing, malformed or non-local project cannot trap the workbench at sta
   expect((await resolveDesktopSession(new URLSearchParams(), null, offline)).target).toBeUndefined();
   expect((await resolveDesktopSession(new URLSearchParams({ folder }), null, offline)).target.uri).toBe(folder);
 });
+
+test('CLI profiles survive startup and wait only settles for the intended editor', async () => {
+  const { boot } = desktop();
+  const req = { path: '/project/a.txt', profile: 'Frontend', mode: 'diff', paths: ['/project/a.txt', '/project/b.txt'], waitId: 'abc' };
+  expect(await boot({}, req)).toMatchObject({ profile: 'Frontend', pending: req });
+  const { trackCliEditor } = await import('../../src/desktop-session.ts');
+  const input = {};
+  const others = {};
+  const events = new Set();
+  const editorService = {
+    editors: [input, others],
+    onDidCloseEditor: listener => { events.add(listener); return { dispose: () => events.delete(listener) }; }
+  };
+  const finished = [];
+  trackCliEditor(editorService, input, () => finished.push('abc'));
+  const close = async editor => {
+    for (const listener of events) listener({ editor });
+    await new Promise(resolve => setTimeout(resolve, 5));
+  };
+  await close(others);
+  await close(input); // also open in another group
+  expect(finished).toEqual([]);
+  editorService.editors = [];
+  await close(input);
+  await close(input);
+  expect(finished).toEqual(['abc']);
+  expect(events.size).toBe(0);
+});

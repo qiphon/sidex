@@ -7,6 +7,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 pub struct PtyHandle {
     owner: String,
+    reconnect_id: Option<String>,
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn portable_pty::Child + Send>,
@@ -135,6 +136,7 @@ pub fn terminal_spawn(
     env: Option<HashMap<String, String>>,
     cols: Option<u16>,
     rows: Option<u16>,
+    reconnect_id: Option<String>,
 ) -> Result<u32, String> {
     let pty_system = native_pty_system();
 
@@ -187,6 +189,7 @@ pub fn terminal_spawn(
                         env,
                         cols,
                         rows,
+                        reconnect_id,
                     );
                 }
             }
@@ -299,6 +302,7 @@ pub fn terminal_spawn(
             id,
             PtyHandle {
                 owner: window.label().to_owned(),
+                reconnect_id,
                 writer,
                 master: pair.master,
                 child,
@@ -423,6 +427,28 @@ pub fn terminal_kill(state: State<'_, Arc<TerminalStore>>, terminal_id: u32) -> 
 
     drop(terminals);
     handle.terminate()
+}
+
+/// A reloaded WebView may attach only to its own original, still-running shell.
+/// The random session identifier prevents reuse after application or PID restart.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn terminal_reconnect(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<TerminalStore>>,
+    terminal_id: u32,
+    pid: u32,
+    reconnect_id: String,
+) -> Result<bool, String> {
+    let mut terminals = state.terminals.lock().map_err(|e| e.to_string())?;
+    let Some(handle) = terminals.get_mut(&terminal_id) else {
+        return Ok(false);
+    };
+    Ok(handle.owner == window.label()
+        && !reconnect_id.is_empty()
+        && handle.reconnect_id.as_ref() == Some(&reconnect_id)
+        && handle.child.process_id() == Some(pid)
+        && handle.child.try_wait().map_err(|e| e.to_string())?.is_none())
 }
 
 #[tauri::command]
@@ -638,61 +664,20 @@ pub fn setup_zsh_dotdir(app: tauri::AppHandle) -> Result<String, String> {
     let resource_dir = crate::desktop_resources::resource_dir(&app)?;
     let scripts_dir = resource_dir.join("shell-integration");
 
-    let zshrc_content = format!(
-        r#"# SideX Shell Integration - Auto-generated
-VSCODE_SHELL_INTEGRATION=1
-VSCODE_INJECTION=1
-if [[ -f "{scripts}/shellIntegration-rc.zsh" ]]; then
-    USER_ZDOTDIR="${{ZDOTDIR:-$HOME}}"
-    . "{scripts}/shellIntegration-rc.zsh"
-fi
-"#,
-        scripts = scripts_dir.to_string_lossy()
-    );
-
-    let zshrc_path = zdotdir.join(".zshrc");
-    std::fs::write(&zshrc_path, zshrc_content)
-        .map_err(|e| format!("Failed to write .zshrc: {e}"))?;
-
-    let zshenv_content = format!(
-        r#"# SideX Shell Integration - Auto-generated
-USER_ZDOTDIR="${{ZDOTDIR:-$HOME}}"
-if [[ -f "{scripts}/shellIntegration-env.zsh" ]]; then
-    . "{scripts}/shellIntegration-env.zsh"
-fi
-"#,
-        scripts = scripts_dir.to_string_lossy()
-    );
-
-    let zshenv_path = zdotdir.join(".zshenv");
-    std::fs::write(&zshenv_path, zshenv_content)
-        .map_err(|e| format!("Failed to write .zshenv: {e}"))?;
-
-    let zprofile_content = format!(
-        r#"# SideX Shell Integration - Auto-generated
-if [[ -f "{scripts}/shellIntegration-profile.zsh" ]]; then
-    . "{scripts}/shellIntegration-profile.zsh"
-fi
-"#,
-        scripts = scripts_dir.to_string_lossy()
-    );
-
-    let zprofile_path = zdotdir.join(".zprofile");
-    std::fs::write(&zprofile_path, zprofile_content)
-        .map_err(|e| format!("Failed to write .zprofile: {e}"))?;
-
-    let zlogin_content = format!(
-        r#"# SideX Shell Integration - Auto-generated
-if [[ -f "{scripts}/shellIntegration-login.zsh" ]]; then
-    . "{scripts}/shellIntegration-login.zsh"
-fi
-"#,
-        scripts = scripts_dir.to_string_lossy()
-    );
-
-    let zlogin_path = zdotdir.join(".zlogin");
-    std::fs::write(&zlogin_path, zlogin_content)
-        .map_err(|e| format!("Failed to write .zlogin: {e}"))?;
+    // Use the bundled scripts directly. They restore USER_ZDOTDIR and source
+    // the user's dotfiles before registering shell integration hooks.
+    for (source, target) in [
+        ("shellIntegration-rc.zsh", ".zshrc"),
+        ("shellIntegration-env.zsh", ".zshenv"),
+        ("shellIntegration-profile.zsh", ".zprofile"),
+        ("shellIntegration-login.zsh", ".zlogin"),
+    ] {
+        let script = std::fs::read(scripts_dir.join(source)).map_err(|e| e.to_string())?;
+        let dest = zdotdir.join(target);
+        if std::fs::read(&dest).ok().as_deref() != Some(script.as_slice()) {
+            std::fs::write(dest, script).map_err(|e| e.to_string())?;
+        }
+    }
 
     Ok(zdotdir.to_string_lossy().to_string())
 }

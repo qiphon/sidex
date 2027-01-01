@@ -1,0 +1,386 @@
+'use strict';
+
+function range(r) {
+  return r
+    ? {
+        startLineNumber: r.start.line + 1,
+        startColumn: r.start.character + 1,
+        endLineNumber: r.end.line + 1,
+        endColumn: r.end.character + 1
+      }
+    : null;
+}
+function location(loc) {
+  if (loc) return { uri: loc.uri, range: range(loc.range) };
+}
+function message(m) {
+  return {
+    type: 0,
+    message: m.message ?? String(m),
+    expected: m.expectedOutput,
+    actual: m.actualOutput,
+    location: location(m.location),
+    contextValue: m.contextValue
+  };
+}
+
+function install(api, { register, emit, next, currentWindow, request }) {
+  const sessions = new Set();
+  const requests = new WeakMap();
+  const profiles = new WeakMap();
+  const paths = new WeakMap();
+  const controllers = new Map();
+  const results = new api.EventEmitter();
+
+  function createTestController(id, label) {
+    if (!id || id.includes('\0') || controllers.has(id)) throw new Error('Invalid or duplicate test controller ' + id);
+    const runProfiles = new Map();
+    const items = new Map();
+    let disposed = false,
+      queued = false;
+    let rootResolved = false;
+    const expanded = new WeakSet();
+    function changed() {
+      if (queued || disposed) return;
+      queued = true;
+      queueMicrotask(flush);
+    }
+    function flush() {
+      if (!queued || disposed) return;
+      queued = false;
+      emit('testController', { handle: registration.handle, ...describe() });
+    }
+    function collection(parent) {
+      const values = new Map();
+      return {
+        get size() {
+          return values.size;
+        },
+        [Symbol.iterator]: () => values.entries(),
+        get: key => values.get(key),
+        forEach: (fn, thisArg) => values.forEach(item => fn.call(thisArg, item, this)),
+        add(item) {
+          for (let p = parent; p; p = p.parent) if (p === item) throw new Error('Cyclic test tree');
+          if (values.get(item.id) === item) return;
+          const old = values.get(item.id);
+          if (old) old.parent = undefined;
+          values.set(item.id, item);
+          item.parent = parent;
+          changed();
+        },
+        replace(list) {
+          const ids = new Set(list.map(i => i.id));
+          if (ids.size !== list.length) throw new Error('Duplicate test ids');
+          for (const old of values.values()) old.parent = undefined;
+          values.clear();
+          for (const item of list) this.add(item);
+          changed();
+        },
+        delete(key) {
+          const item = values.get(key);
+          if (item) {
+            values.delete(key);
+            item.parent = undefined;
+            changed();
+          }
+        }
+      };
+    }
+    function createItem(key, name, uri) {
+      if (!key || key.includes('\0')) throw new Error('Invalid test id');
+      const item = { id: key, uri };
+      item.children = collection(item);
+      for (const [k, initial] of Object.entries({
+        label: name,
+        range: undefined,
+        canResolveChildren: false,
+        busy: false,
+        tags: [],
+        description: undefined,
+        error: undefined,
+        sortText: undefined
+      })) {
+        let value = initial;
+        Object.defineProperty(item, k, {
+          enumerable: true,
+          get: () => value,
+          set: v => {
+            if (value !== v) {
+              value = v;
+              changed();
+            }
+          }
+        });
+      }
+      return item;
+    }
+    function describe() {
+      const tree = [];
+      items.clear();
+      function visit(collection, prefix) {
+        for (const [key, item] of collection) {
+          const path = prefix + '\0' + key;
+          paths.set(item, path);
+          items.set(path, item);
+          tree.push({
+            id: path,
+            label: item.label,
+            uri: item.uri,
+            range: range(item.range),
+            busy: item.busy,
+            tags: item.tags.map(t => id + '\0' + t.id),
+            description: item.description ?? null,
+            error: item.error ?? null,
+            sortText: item.sortText ?? null,
+            expand: item.canResolveChildren ? (expanded.has(item) ? 3 : 1) : 0
+          });
+          visit(item.children, path);
+        }
+      }
+      visit(controller.items, id);
+      return {
+        id,
+        label: controller.label,
+        canRefresh: !!controller.refreshHandler,
+        expand: controller.resolveHandler && !rootResolved ? 1 : 3,
+        items: tree,
+        profiles: [...runProfiles].map(([profileId, p]) => ({
+          controllerId: id,
+          profileId,
+          label: p.label,
+          group: 1 << p.kind,
+          isDefault: p.isDefault,
+          tag: p.tag ? id + '\0' + p.tag.id : null,
+          hasConfigurationHandler: !!p.configureHandler,
+          supportsContinuousRun: p.supportsContinuousRun
+        }))
+      };
+    }
+    function createRunProfile(name, kind, runHandler, isDefault = false, tag, supportsContinuousRun = false) {
+      const profileId = next();
+      const changedDefault = new api.EventEmitter();
+      const profile = new Proxy(
+        {
+          label: name,
+          kind,
+          runHandler,
+          isDefault,
+          tag,
+          supportsContinuousRun,
+          onDidChangeDefault: changedDefault.event,
+          dispose() {
+            runProfiles.delete(profileId);
+            changedDefault.dispose();
+            changed();
+          }
+        },
+        {
+          set(target, key, value) {
+            if (target[key] !== value) {
+              target[key] = value;
+              changed();
+              if (key === 'isDefault') changedDefault.fire(value);
+            }
+            return true;
+          }
+        }
+      );
+      profiles.set(profile, { profileId, controllerId: id });
+      runProfiles.set(profileId, profile);
+      changed();
+      return profile;
+    }
+    function createTestRun(req, name = controller.label, persist = true) {
+      flush();
+      const parent = requests.get(req);
+      const windowId = parent?.windowId ?? currentWindow();
+      const runId = parent?.runId ?? 'sidex-run-' + next();
+      const taskId = 'sidex-test-' + next();
+      const source = new api.CancellationTokenSource();
+      const ended = new api.EventEmitter();
+      const common = { windowId, runId, taskId, id };
+      const own = !parent?.runId;
+      const profile = profiles.get(req.profile);
+      const done = Promise.withResolvers();
+      const state = { ...common, source, controllerId: id, done: done.promise };
+      sessions.add(state);
+      parent?.tasks.add(state);
+      emit('testStart', {
+        ...common,
+        name,
+        own,
+        persist,
+        include: req.include?.map(i => paths.get(i)) ?? [id],
+        exclude: req.exclude?.map(i => paths.get(i)) ?? [],
+        profile: profile && { group: 1 << req.profile.kind, id: profile.profileId },
+        continuous: !!req.continuous,
+        preserveFocus: !!req.preserveFocus
+      });
+      function report(item, result, duration, messages) {
+        if (!sessions.has(state)) return;
+        flush();
+        const testId = paths.get(item);
+        if (!testId) throw new Error('Test item must belong to a controller');
+        emit('testState', {
+          ...common,
+          testId,
+          state: result,
+          duration,
+          messages: messages && [].concat(messages).map(message)
+        });
+      }
+      function end() {
+        if (!sessions.delete(state)) return;
+        emit('testEnd', { ...common, own });
+        source.dispose();
+        ended.fire();
+        ended.dispose();
+        done.resolve();
+      }
+      state.end = end;
+      return {
+        name,
+        token: source.token,
+        isPersisted: persist,
+        onDidDispose: ended.event,
+        end,
+        enqueued: item => report(item, 1),
+        started: item => report(item, 2),
+        passed: (item, d) => report(item, 3, d),
+        failed: (item, m, d) => report(item, 4, d, m),
+        skipped: item => report(item, 5),
+        errored: (item, m, d) => report(item, 6, d, m),
+        appendOutput(output, loc, item) {
+          if (!sessions.has(state)) return;
+          flush();
+          emit('testOutput', { ...common, output, location: location(loc), testId: item && paths.get(item) });
+        }
+      };
+    }
+    const controller = new Proxy(
+      {
+        id,
+        label,
+        items: collection(),
+        createTestItem: createItem,
+        createRunProfile,
+        createTestRun,
+        invalidateTestResults(list) {
+          flush();
+          emit('testRetire', { id, ids: list ? [].concat(list).map(i => paths.get(i)) : [id] });
+        },
+        dispose() {
+          registration.dispose();
+        }
+      },
+      {
+        set(target, key, value) {
+          target[key] = value;
+          changed();
+          return true;
+        }
+      }
+    );
+    const context = {
+      controller,
+      items,
+      runProfiles,
+      flush,
+      async expand(testId, levels) {
+        const item = items.get(testId);
+        if (!item && testId !== id) return;
+        if (item ? item.canResolveChildren && !expanded.has(item) : !rootResolved) {
+          await controller.resolveHandler?.(item);
+          if (item) expanded.add(item);
+          else rootResolved = true;
+          changed();
+          flush();
+        }
+        if (levels === 0) return;
+        for (const [, child] of item?.children ?? controller.items) await this.expand(paths.get(child), levels - 1);
+      },
+      close() {
+        disposed = true;
+        controllers.delete(id);
+        for (const p of runProfiles.values()) p.dispose();
+        for (const s of sessions) if (s.controllerId === id) cancelState(s);
+      }
+    };
+    const registration = register('testController', context, describe);
+    controllers.set(id, context);
+    return controller;
+  }
+  Object.assign(api.tests, {
+    createTestController,
+    onDidChangeTestResults: results.event,
+    async runTests(req, token) {
+      if (token?.isCancellationRequested) return;
+      const p = profiles.get(req.profile);
+      if (!p) throw new Error('Select a registered test profile');
+      controllers.get(p.controllerId).flush();
+      return request('requestTests', {
+        group: 1 << req.profile.kind,
+        targets: [{ ...p, testIds: req.include?.map(i => paths.get(i)) ?? [p.controllerId] }],
+        exclude: req.exclude?.map(i => paths.get(i)),
+        continuous: req.continuous,
+        preserveFocus: req.preserveFocus
+      });
+    }
+  });
+  return {
+    async refreshTests(_, ctx, token) {
+      await ctx.controller.refreshHandler?.(token);
+      ctx.flush();
+    },
+    async expandTest(msg, ctx) {
+      await ctx.expand(msg.testId, msg.levels);
+    },
+    async configureTest(msg, ctx) {
+      await ctx.runProfiles.get(msg.profileId)?.configureHandler?.();
+    },
+    async runTests(msg, ctx, token) {
+      ctx.flush();
+      const profile = ctx.runProfiles.get(msg.profileId);
+      if (!profile) throw new Error('Test profile was removed');
+      const include = msg.include.includes(ctx.controller.id)
+        ? undefined
+        : msg.include.map(i => ctx.items.get(i)).filter(Boolean);
+      if (include?.length === 0) return;
+      const req = new api.TestRunRequest(
+        include,
+        (msg.exclude ?? []).map(i => ctx.items.get(i)).filter(Boolean),
+        profile,
+        !!msg.continuous
+      );
+      const source = new api.CancellationTokenSource();
+      const state = { ...msg, source, controllerId: ctx.controller.id, tasks: new Set() };
+      requests.set(req, state);
+      sessions.add(state);
+      const cancel = token.onCancellationRequested(() => cancelState(state));
+      try {
+        await profile.runHandler(req, source.token);
+        await Promise.all([...state.tasks].map(s => s.done));
+      } finally {
+        for (const task of state.tasks) task.end();
+        requests.delete(req);
+        cancel.dispose();
+        sessions.delete(state);
+        source.dispose();
+      }
+    },
+    cancelTests({ windowId, runId, taskId }) {
+      for (const s of sessions)
+        if (s.windowId === windowId && (!runId || runId === s.runId) && (!taskId || taskId === s.taskId))
+          cancelState(s);
+    },
+    completedTest() {
+      results.fire();
+    }
+  };
+  function cancelState(state) {
+    if (!state.source.token.isCancellationRequested) state.source.cancel();
+    for (const task of state.tasks ?? []) cancelState(task);
+    state.end?.();
+  }
+}
+module.exports = { install };

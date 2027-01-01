@@ -30,6 +30,8 @@ SideX 是一款跨平台桌面代码编辑器。它在 Tauri 2 的系统 WebView
 | AI 对话与代码评论 | 在 **SideX Settings → Models** 中配置并启用模型，在 **General** 中选择默认模型。点击编辑器右下角气泡展开[浮动对话](docs/AI_TEAM_CHAT.md)，可选单 Agent、自动分工或多 Agent。在聊天顶部查看所有运行中的协作任务，点击「接管」即可换窗口处理，关闭原窗口后任务继续执行。彻底退出或重启后，在原项目的「待恢复」中点击[恢复](docs/AI_TEAM_CHAT.md#退出或重启后继续)，已保存完成的子任务会跳过。支持多处添加评论后统一发送。[代码评论用法](docs/AI_CODE_COMMENTS.md) |
 | 云盘备份 | 从左下角齿轮进入 **云盘备份**，选择百度网盘、123 云盘、坚果云、群晖 NAS 或自定义 WebDAV。百度保留原有的配置文件登录和设备码授权。其他服务使用 WebDAV 账号和应用密码。可备份配置、扩展和指定文件夹，支持自定义自动备份间隔。 |
 
+工作区搜索、调用层级、终端恢复、Notebook 内核、扩展接口和多设备设置同步的使用方法与限制见[工作台指南](docs/WORKBENCH_PARITY.md)。
+
 ## 技术架构
 
 工作台在系统 WebView 中运行，通过 Tauri 的进程间通信（IPC）调用 Rust 命令。JavaScript 扩展宿主和 AI 服务是独立的本机进程，工作台通过不同的 WebSocket 端点连接它们。Rust 主进程还通过 Wasmtime 加载 WASM 语言组件。

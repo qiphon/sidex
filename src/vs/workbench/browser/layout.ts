@@ -3852,6 +3852,12 @@ class LayoutStateModel extends Disposable {
 		this.stateCache.set(key.name, value);
 		const isZenMode = this.getRuntimeValue(LayoutStateKeys.ZEN_MODE_ACTIVE);
 
+		// The terminal layout can be persisted before the WebView gets a shutdown
+		// event. Remember its panel visibility in the same workspace on changes.
+		if (!isZenMode && key.name === LayoutStateKeys.PANEL_HIDDEN.name) {
+			this.saveKeyToStorage(key);
+		}
+
 		if (key.scope === StorageScope.PROFILE) {
 			if (!isZenMode || !key.zenModeIgnore) {
 				this.saveKeyToStorage<T>(key);

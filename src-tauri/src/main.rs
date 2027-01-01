@@ -8,9 +8,12 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[path = "cli/wait.rs"]
+pub mod wait;
+
 const DESKTOP_CHILD: &str = "--sidex-desktop-child";
 
-fn spawn_desktop(args: &[String]) -> std::io::Result<()> {
+fn spawn_desktop(args: &[String], wait: bool) -> std::io::Result<()> {
     let executable = std::env::current_exe()?;
     // Tauri records the launch path before main and rejects macOS symlinks.
     // Start the child inside the real .app, preserving the shell's working directory.
@@ -43,7 +46,31 @@ fn spawn_desktop(args: &[String]) -> std::io::Result<()> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
         child.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
-    child.spawn().map(|_| ())
+    let ticket = wait.then(wait::Ticket::create).transpose()?;
+    if let Some(ticket) = &ticket {
+        child.env(wait::WAIT_ID, ticket.id());
+    } else {
+        child.env_remove(wait::WAIT_ID);
+    }
+    let mut process = child.spawn()?;
+    let Some(ticket) = ticket else { return Ok(()) };
+    loop {
+        if let Some(success) = ticket.result()? {
+            return if success {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(
+                    "editor closed without completing the request",
+                ))
+            };
+        }
+        if process.try_wait()?.is_some() && !ticket.claimed() {
+            return Err(std::io::Error::other(
+                "desktop exited before accepting --wait",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 fn launched_from_shell(executable: Option<&OsStr>) -> bool {
@@ -87,6 +114,8 @@ fn main() {
         Ok(Action::Help) => {
             println!("SideX
 Usage: sidex [PATH] | -n, --new-window [PATH] | -r, --reuse-window PATH | --add DIRECTORY | -g FILE:LINE[:COLUMN] | --install-shell-command | --uninstall-shell-command | --help | --version
+    [-w, --wait] [-r | -n] [-g] FILE | -d, --diff LEFT RIGHT | -m, --merge CURRENT INCOMING BASE RESULT
+    --profile NAME [PATH] | --list-extensions [--show-versions] | --install-extension ID_OR_VSIX | --uninstall-extension ID
 Files and folders open in a new window by default.
 Use --reuse-window to open a path in the running editor on macOS or Linux.");
             return;
@@ -122,11 +151,19 @@ Use --reuse-window to open a path in the running editor on macOS or Linux.");
             }
             return;
         }
-        Ok(_)
+        Ok(action @ Action::Extensions(_)) => {
+            if let Err(error) = cli::start_or_forward(action, false) {
+                eprintln!("[SideX-CLI] {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Ok(action)
             if !desktop_child
                 && (!args.is_empty() || launched_from_shell(executable.as_deref())) =>
         {
-            if let Err(e) = spawn_desktop(&args) {
+            let wait = matches!(action, Action::Editor(ref editor) if editor.wait);
+            if let Err(e) = spawn_desktop(&args, wait) {
                 eprintln!("[SideX-CLI] Cannot start SideX: {e}");
                 std::process::exit(1);
             }

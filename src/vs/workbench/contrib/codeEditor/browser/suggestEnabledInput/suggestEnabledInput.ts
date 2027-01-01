@@ -46,10 +46,12 @@ function extractOptions(args: unknown[]): {
 	parent: HTMLElement | undefined;
 	placeholder?: string;
 	ariaLabel?: string;
+	value?: string;
 } {
 	let parent: HTMLElement | undefined;
 	let placeholder: string | undefined;
 	let ariaLabel: string | undefined;
+	let value: string | undefined;
 
 	for (const arg of args) {
 		if (!parent && arg instanceof HTMLElement) {
@@ -58,6 +60,12 @@ function extractOptions(args: unknown[]): {
 		}
 		if (arg && typeof arg === 'object') {
 			const opts = arg as Record<string, unknown>;
+			if (!parent && opts.parent instanceof HTMLElement) { parent = opts.parent; }
+			if (opts.suggestOptions && typeof opts.suggestOptions === 'object') {
+				const nested = opts.suggestOptions as Record<string, unknown>;
+				if (typeof nested.value === 'string') { value = nested.value; }
+				if (typeof nested.placeholderText === 'string') { placeholder = nested.placeholderText; }
+			}
 			if (typeof opts.placeholderText === 'string') {
 				placeholder = opts.placeholderText;
 			}
@@ -69,7 +77,7 @@ function extractOptions(args: unknown[]): {
 		}
 	}
 
-	return { parent, placeholder, ariaLabel };
+	return { parent, placeholder, ariaLabel, value };
 }
 
 export class SuggestEnabledInput extends Widget {
@@ -91,7 +99,7 @@ export class SuggestEnabledInput extends Widget {
 	constructor(...args: unknown[]) {
 		super();
 
-		const { parent, placeholder, ariaLabel } = extractOptions(args);
+		const { parent, placeholder, ariaLabel, value } = extractOptions(args);
 
 		this.element = document.createElement('div');
 		this.element.className = 'suggest-input-container monaco-inputbox idle';
@@ -99,6 +107,7 @@ export class SuggestEnabledInput extends Widget {
 
 		this.inputElement = document.createElement('input');
 		this.inputElement.type = 'text';
+		this.inputElement.value = value ?? '';
 		this.inputElement.className = 'suggest-input-input';
 		this.inputElement.setAttribute('style', INPUT_STYLES);
 
@@ -177,6 +186,13 @@ export class SuggestEnabledInputWithHistory extends SuggestEnabledInput {
 
 	constructor(...args: unknown[]) {
 		super(...args);
+		for (const arg of args) {
+			if (arg && typeof arg === 'object' && 'history' in arg && Array.isArray(arg.history)) {
+				for (const value of arg.history) {
+					if (typeof value === 'string') { this.addToHistory(value); }
+				}
+			}
+		}
 
 		this.inputElement.addEventListener('keydown', e => {
 			if (e.key === 'ArrowUp' && this._history.length > 0) {
@@ -187,6 +203,10 @@ export class SuggestEnabledInputWithHistory extends SuggestEnabledInput {
 				this._step(-1);
 			}
 		});
+	}
+
+	getHistory(): string[] {
+		return this._history.slice();
 	}
 
 	addToHistory(value: string): void {

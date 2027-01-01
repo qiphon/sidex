@@ -9,7 +9,33 @@ pub struct Target {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub enum EditorMode {
+    Open,
+    Diff,
+    Merge,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Editor {
+    pub mode: EditorMode,
+    pub targets: Vec<Target>,
+    pub wait: bool,
+    pub profile: Option<String>,
+    pub new_window: bool,
+    pub reuse: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExtensionAction {
+    List(bool),
+    Install(String),
+    Uninstall(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum Action {
+    Editor(Editor),
+    Extensions(ExtensionAction),
     Start,
     UpdateRestart,
     NewWindow(Option<Target>),
@@ -24,6 +50,9 @@ pub enum Action {
 
 impl Action {
     pub fn opens_new_window(&self) -> bool {
+        if let Self::Editor(edit) = self {
+            return !edit.reuse;
+        }
         // --goto also produces Open, but targets the running editor.
         matches!(
             self,
@@ -38,7 +67,132 @@ where
     S: AsRef<str>,
 {
     let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
-    let (path, line, column) = match args.as_slice() {
+    match args.as_slice() {
+        [flag] if flag == "--list-extensions" => {
+            return Ok(Action::Extensions(ExtensionAction::List(false)))
+        }
+        [flag, versions] if flag == "--list-extensions" && versions == "--show-versions" => {
+            return Ok(Action::Extensions(ExtensionAction::List(true)))
+        }
+        [flag, value] if flag == "--install-extension" || flag == "--uninstall-extension" => {
+            if flag == "--install-extension" && value.to_ascii_lowercase().ends_with(".vsix") {
+                let path = cwd.join(value);
+                if !path.is_file() {
+                    return Err("VSIX file not found".into());
+                }
+                return Ok(Action::Extensions(ExtensionAction::Install(
+                    path.to_str().ok_or("invalid VSIX path")?.to_owned(),
+                )));
+            }
+            let Some((publisher, name)) = value.split_once('.') else {
+                return Err("expected publisher.name".into());
+            };
+            if [publisher, name].iter().any(|part| {
+                part.is_empty()
+                    || !part
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            }) {
+                return Err("invalid extension id".into());
+            }
+            return Ok(Action::Extensions(if flag == "--install-extension" {
+                ExtensionAction::Install(value.to_ascii_lowercase())
+            } else {
+                ExtensionAction::Uninstall(value.to_ascii_lowercase())
+            }));
+        }
+        _ => {}
+    }
+    if args.iter().take_while(|a| *a != "--").any(|arg| {
+        matches!(
+            arg.as_str(),
+            "-w" | "--wait" | "-m" | "--merge" | "-d" | "--diff" | "--profile"
+        )
+    }) {
+        return parse_editor(&args, cwd);
+    }
+    parse_simple(&args, cwd)
+}
+
+fn parse_editor(args: &[String], cwd: &Path) -> Result<Action, String> {
+    let mut params = args.iter();
+    let mut mode = EditorMode::Open;
+    let (mut wait, mut new_window, mut reuse, mut goto) = (false, false, false, false);
+    let mut profile = None;
+    let mut paths = Vec::new();
+    while let Some(arg) = params.next() {
+        match arg.as_str() {
+            "--" => {
+                paths.extend(params);
+                break;
+            }
+            "-w" | "--wait" => wait = true,
+            "-n" | "--new-window" => new_window = true,
+            "-r" | "--reuse-window" => reuse = true,
+            "-g" | "--goto" => goto = true,
+            "-d" | "--diff" if mode == EditorMode::Open => mode = EditorMode::Diff,
+            "-m" | "--merge" if mode == EditorMode::Open => mode = EditorMode::Merge,
+            "--profile" if profile.is_none() => {
+                let name = params
+                    .next()
+                    .filter(|n| !n.trim().is_empty() && !n.starts_with('-'))
+                    .ok_or("expected profile name")?;
+                profile = Some(name.clone());
+            }
+            flag if flag.starts_with('-') => return Err(format!("unsupported option {flag}")),
+            _ => paths.push(arg),
+        }
+    }
+    if (reuse && (new_window || profile.is_some())) || (goto && mode != EditorMode::Open) {
+        return Err("conflicting launch options".into());
+    }
+    match mode {
+        EditorMode::Diff if paths.len() != 2 => return Err("--diff requires LEFT RIGHT".into()),
+        EditorMode::Merge if paths.len() != 4 => {
+            return Err("--merge requires CURRENT INCOMING BASE RESULT".into())
+        }
+        EditorMode::Open if paths.len() > 1 || (paths.is_empty() && (goto || reuse)) => {
+            return Err("expected one target".into())
+        }
+        _ => {}
+    }
+    let mut targets = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        if mode == EditorMode::Merge && index == 3 && !cwd.join(path).exists() {
+            let output = cwd.join(path);
+            if !output.parent().is_some_and(Path::is_dir) || output.is_symlink() {
+                return Err("invalid output path".into());
+            }
+            targets.push(Target {
+                path: output,
+                is_directory: false,
+                line: None,
+                column: None,
+            });
+            continue;
+        }
+        let flag = if goto { "--goto" } else { "--" };
+        let Action::Open(target) = parse_simple(&[flag.into(), (*path).clone()], cwd)? else {
+            unreachable!()
+        };
+        if target.is_directory && mode != EditorMode::Open {
+            return Err("diff and merge require files".into());
+        }
+        targets.push(target);
+    }
+    reuse |= goto && !new_window && profile.is_none();
+    Ok(Action::Editor(Editor {
+        mode,
+        wait,
+        targets,
+        profile,
+        new_window,
+        reuse,
+    }))
+}
+
+fn parse_simple(args: &[String], cwd: &Path) -> Result<Action, String> {
+    let (path, line, column) = match args {
         [] => return Ok(Action::Start),
         [flag] if flag == "--sidex-update-restart" => return Ok(Action::UpdateRestart),
         [flag] if flag == "--help" || flag == "-h" => return Ok(Action::Help),

@@ -317,3 +317,53 @@ test('Bun interop does not mistake the VS Code API for an ES module or thenable'
   assert.equal(await Promise.resolve(api), api);
   assert.equal(api.nonexistentExtensionFeature, undefined);
 });
+
+test('desktop kernel lifecycle uses real notebook cells, serializes output and releases documents on close', async () => {
+  const ctrl = api.notebooks.createNotebookController('fixture-kernel', 'jupyter-notebook', 'Fixture', async ([cell]) => {
+    const execution = ctrl.createNotebookCellExecution(cell);
+    execution.start();
+    execution.executionOrder = 7;
+    await execution.replaceOutput(new api.NotebookCellOutput([api.NotebookCellOutputItem.text(cell.document.getText())]));
+    execution.end(true);
+  });
+  const key = host._workbench.snapshot().find(p => p.id === ctrl.id).key;
+  const uri = 'file:///example/real.ipynb';
+  try {
+    const result = await host._workbench.handle({ op: 'run', key, uri, index: 0, cells: [{ kind: 2, languageId: 'python', value: 'print(1)' }] });
+    assert.equal(result.success, true);
+    assert.equal(result.order, 7);
+    assert.equal(result.outputs[0][0].value, 'print(1)');
+    const doc = api.window.activeNotebookEditor.document;
+    await host._workbench.handle({ op: 'close', key, uri });
+    assert.equal(doc.isClosed, true);
+    assert.equal(api.workspace.notebookDocuments.includes(doc), false);
+    assert.notEqual(api.window.activeNotebookEditor?.document, doc);
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test('discovering notebook kernels and accounts lazily activates only their contributing extensions', async () => {
+  const f = fixture('sidex-lazy-providers-');
+  const auth = loadExtension(f, 'lazy-auth', `
+    exports.activate = ctx => ctx.subscriptions.push(globalThis.__sidex_vscode_shim__.authentication.registerAuthenticationProvider(
+      'lazyLogin', 'Account', { getSessions: async () => [{account:{id:'a', label:'Example'}}] }
+    ));
+  `, { activationEvents: [], contributes: { authentication: [{ id: 'lazyLogin', label: 'Account' }] } });
+  const kernel = loadExtension(f, 'lazy-kernel', `
+    exports.activate = ctx => ctx.subscriptions.push(globalThis.__sidex_vscode_shim__.notebooks.createNotebookController(
+      'lazyController', 'jupyter-notebook', 'Kernel'
+    ));
+  `, { activationEvents: [], contributes: { notebooks: [{ type: 'jupyter-notebook', displayName: 'Test' }] } });
+  try {
+    assert.equal(api.extensions.getExtension(auth).isActive, false);
+    assert.deepEqual(await api.authentication.getAccounts('lazyLogin'), [{ id: 'a', label: 'Example' }]);
+    assert.equal(api.extensions.getExtension(kernel).isActive, false);
+    const controllers = await host._workbench.handle({ op: 'kernels' });
+    assert.ok(controllers.some(c => c.id === 'lazyController'));
+  } finally {
+    host._workbench.disposeOwner(auth);
+    host._workbench.disposeOwner(kernel);
+    f.dispose();
+  }
+});

@@ -430,6 +430,7 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
         .manage(commands::team_host::TeamHost::default())
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
+                if window.label() == "main" { cli::finish_window_waits(); }
                 commands::team_host::destroyed(window.app_handle(), window.label());
                 window.state::<Arc<WatchStore>>().close_window(window.label());
                 window.state::<ExtensionHostPool>().close_window(window.label());
@@ -712,6 +713,7 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
         })
         .invoke_handler(tauri::generate_handler![
             cli::take_cli_launch,
+            cli::finish_cli_wait,
             cli::install_shell_command,
             cli::uninstall_shell_command,
             // AI Agent
@@ -813,6 +815,7 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             commands::terminal_resize,
             commands::terminal_kill,
             commands::terminal_get_pid,
+            commands::terminal_reconnect,
             commands::exec,
             commands::get_default_shell,
             commands::check_shell_exists,
@@ -1028,6 +1031,7 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             commands::wasm_provide_definition_all,
             commands::wasm_provide_references_all,
             commands::wasm_typescript_diagnostics,
+            commands::wasm_ts_call_hierarchy,
             commands::wasm_provide_rename_all,
             commands::wasm_provide_type_definition_all,
             commands::wasm_provide_implementation_all,
@@ -1179,6 +1183,7 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             // PTY shells, build tasks, debug adapters, and the extension
             // host would otherwise outlive the editor as orphans.
             if let tauri::RunEvent::Exit = event {
+                cli::finish_window_waits();
                 if let Some(store) = app_handle.try_state::<Arc<TaskProcessStore>>() {
                     store.kill_all();
                 }

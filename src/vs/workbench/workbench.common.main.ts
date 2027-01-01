@@ -96,3 +96,12 @@ import '../editor/browser/services/renameSymbolTrackerService.js';
 //#endregion
 
 registerCommonServices();
+
+// Desktop navigation and settings
+import './contrib/callHierarchy/browser/callHierarchy.contribution.js';
+import './contrib/typeHierarchy/browser/typeHierarchy.contribution.js';
+import './contrib/codeEditor/browser/outline/documentSymbolsOutline.js';
+import './contrib/outline/browser/outline.contribution.js';
+import './contrib/languageDetection/browser/languageDetection.contribution.js';
+import './contrib/userDataProfile/browser/userDataProfile.contribution.js';
+import './contrib/notebook/browser/notebook.contribution.js';

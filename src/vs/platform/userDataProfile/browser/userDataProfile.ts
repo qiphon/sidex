@@ -3,6 +3,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { BroadcastDataChannel } from '../../../base/browser/broadcast.js';
+import { raceTimeout } from '../../../base/common/async.js';
 import { revive } from '../../../base/common/marshalling.js';
 import { UriDto } from '../../../base/common/uri.js';
 import { IEnvironmentService } from '../../environment/common/environment.js';
@@ -29,6 +30,9 @@ interface TauriBindings {
 }
 
 async function loadTauri(): Promise<TauriBindings | undefined> {
+	if (!('__TAURI_INTERNALS__' in globalThis)) {
+		return undefined;
+	}
 	try {
 		const [core, event] = await Promise.all([import('@tauri-apps/api/core'), import('@tauri-apps/api/event')]);
 		return { invoke: core.invoke, listen: event.listen };
@@ -40,7 +44,8 @@ async function loadTauri(): Promise<TauriBindings | undefined> {
 export class BrowserUserDataProfilesService extends UserDataProfilesService implements IUserDataProfilesService {
 	private readonly changesBroadcastChannel: BroadcastDataChannel<BroadcastedProfileChanges>;
 	private readonly _tauri: Promise<TauriBindings | undefined>;
-	/** True while hydrateFromDisk is writing to localStorage — prevents re-entrant saves. */
+	/** False if startup must use the cache without writing it back over an unread registry. */
+	readonly ready: Promise<boolean>;
 	private _isHydrating = false;
 
 	constructor(
@@ -81,7 +86,7 @@ export class BrowserUserDataProfilesService extends UserDataProfilesService impl
 			})
 		);
 
-		void this.hydrateFromDisk();
+		this.ready = this.hydrateFromDisk();
 		void this.subscribeToDiskChanges();
 	}
 
@@ -105,37 +110,45 @@ export class BrowserUserDataProfilesService extends UserDataProfilesService impl
 		}
 	}
 
-	private async hydrateFromDisk(): Promise<void> {
-		const tauri = await this._tauri;
-		if (!tauri) {
-			return;
-		}
-
-		// Guard against re-entrant saves triggered by localStorage writes below.
-		// Without this flag, writing to localStorage causes the UserDataProfilesService
-		// base class to call saveStoredProfiles/saveStoredProfileAssociations → mirrorToDisk
-		// → Rust emits PROFILES_CHANGED_EVENT → hydrateFromDisk fires again → infinite loop.
+	private async hydrateFromDisk(): Promise<boolean> {
 		if (this._isHydrating) {
-			return;
+			return false;
 		}
 		this._isHydrating = true;
 		try {
-			const [profiles, associations] = await Promise.all([
+			const { PROFILES_KEY, PROFILE_ASSOCIATIONS_KEY } = UserDataProfilesService;
+			const oldProfiles = localStorage.getItem(PROFILES_KEY);
+			const oldAssociations = localStorage.getItem(PROFILE_ASSOCIATIONS_KEY);
+			// Race only the reads. A late IPC reply must never mutate the selected profile.
+			const snapshot = await raceTimeout(this._tauri.then(tauri => tauri ? Promise.all([
 				tauri.invoke<StoredUserDataProfile[]>('profiles_load'),
 				tauri.invoke<StoredProfileAssociations>('profiles_load_associations')
-			]);
-
-			const encodedProfiles = JSON.stringify(profiles ?? []);
-			const encodedAssociations = JSON.stringify(associations ?? {});
-
-			if (localStorage.getItem(UserDataProfilesService.PROFILES_KEY) !== encodedProfiles) {
-				localStorage.setItem(UserDataProfilesService.PROFILES_KEY, encodedProfiles);
+			]) : null), 1000);
+			if (snapshot === null) {
+				return true; // Browser only, localStorage is authoritative.
 			}
-			if (localStorage.getItem(UserDataProfilesService.PROFILE_ASSOCIATIONS_KEY) !== encodedAssociations) {
-				localStorage.setItem(UserDataProfilesService.PROFILE_ASSOCIATIONS_KEY, encodedAssociations);
+			if (!snapshot || !Array.isArray(snapshot[0]) || !snapshot[1]) {
+				this.logService.warn('[sidex-profiles] registry unavailable, using cached profiles');
+				return false;
 			}
+			// A local edit or another window may have updated either half while we read.
+			if (oldProfiles !== localStorage.getItem(PROFILES_KEY) || oldAssociations !== localStorage.getItem(PROFILE_ASSOCIATIONS_KEY)) {
+				this._profilesObject = undefined;
+				return false;
+			}
+			const encodedProfiles = JSON.stringify(snapshot[0]);
+			const encodedAssociations = JSON.stringify(snapshot[1]);
+			if (oldProfiles !== encodedProfiles) {
+				localStorage.setItem(PROFILES_KEY, encodedProfiles);
+			}
+			if (oldAssociations !== encodedAssociations) {
+				localStorage.setItem(PROFILE_ASSOCIATIONS_KEY, encodedAssociations);
+			}
+			this._profilesObject = undefined;
+			return true;
 		} catch (error) {
 			this.logService.warn('[sidex-profiles] hydrate failed', error);
+			return false;
 		} finally {
 			this._isHydrating = false;
 		}
@@ -191,9 +204,7 @@ export class BrowserUserDataProfilesService extends UserDataProfilesService impl
 
 	protected override saveStoredProfiles(storedProfiles: StoredUserDataProfile[]): void {
 		localStorage.setItem(UserDataProfilesService.PROFILES_KEY, JSON.stringify(storedProfiles));
-		if (!this._isHydrating) {
-			void this.mirrorToDisk('profiles_save', { profiles: storedProfiles });
-		}
+		void this.mirrorToDisk('profiles_save', { profiles: storedProfiles });
 	}
 
 	protected override getStoredProfileAssociations(): StoredProfileAssociations {
@@ -210,8 +221,6 @@ export class BrowserUserDataProfilesService extends UserDataProfilesService impl
 
 	protected override saveStoredProfileAssociations(storedProfileAssociations: StoredProfileAssociations): void {
 		localStorage.setItem(UserDataProfilesService.PROFILE_ASSOCIATIONS_KEY, JSON.stringify(storedProfileAssociations));
-		if (!this._isHydrating) {
-			void this.mirrorToDisk('profiles_save_associations', { value: storedProfileAssociations });
-		}
+		void this.mirrorToDisk('profiles_save_associations', { value: storedProfileAssociations });
 	}
 }

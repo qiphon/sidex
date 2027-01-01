@@ -256,17 +256,9 @@ function installNotebooks(api, host) {
       dispose() {
         if (serializers.get(type) !== entry) return;
         serializers.delete(type);
-        for (const [key, { doc, cells }] of documents) {
+        for (const [key, { doc }] of documents) {
           if (doc.notebookType !== type) continue;
-          documents.delete(key);
-          doc.isClosed = true;
-          for (const cell of cells) closeCell(cell);
-          if (editors.delete(doc)) visible(window.visibleNotebookEditors);
-          if (window.activeNotebookEditor?.document === doc) {
-            window.activeNotebookEditor = undefined;
-            focused(undefined);
-          }
-          closed(doc);
+          closeNotebook(key);
         }
       }
     };
@@ -358,6 +350,45 @@ function installNotebooks(api, host) {
     opened(doc);
     return doc;
   }
+
+  function closeNotebook(key) {
+    const { doc, cells } = documents.get(key);
+    documents.delete(key);
+    doc.isClosed = true;
+    for (const cell of cells) closeCell(cell);
+    if (editors.delete(doc)) visible(window.visibleNotebookEditors);
+    if (window.activeNotebookEditor?.document === doc) {
+      window.activeNotebookEditor = undefined;
+      focused(undefined);
+    }
+    closed(doc);
+  }
+  host._closeWorkbenchNotebook = key => {
+    if (documents.get(key)?.desktop) closeNotebook(key);
+  };
+
+  // Reuse the standard notebook document, events and cell document proxies for desktop executions.
+  host._openWorkbenchNotebook = async (raw, type, data) => {
+    const uri = Uri.parse(raw);
+    const entry = documents.get(uri.toString());
+    if (entry?.doc.isDirty && !entry.desktop) throw new Error('Save notebook edits before executing');
+    if (entry?.desktop && entry.cells.length === data.cells.length &&
+        entry.cells.every((c, i) => c.document.getText() === data.cells[i].value && c.kind === data.cells[i].kind &&
+          c.document.languageId === data.cells[i].languageId) && JSON.stringify(entry.doc.metadata) === JSON.stringify(data.metadata || {})) {
+      return entry.doc;
+    }
+    if (entry) closeNotebook(uri.toString());
+    const doc = await load(uri, type, data);
+    documents.get(uri.toString()).desktop = true;
+    await window.showNotebookDocument(doc);
+    return doc;
+  };
+  host._notebookOutputsChanged = cell => {
+    const notebook = cell.notebook;
+    notebook.isDirty = true;
+    notebook.version++;
+    changed({ notebook, contentChanges: [], cellChanges: [{ cell, outputs: cell.outputs }] });
+  };
 
   workspace.openNotebookDocument = async (arg, content) => {
     if (typeof arg === 'string')

@@ -1,11 +1,15 @@
+import type { IEditorService } from './vs/workbench/services/editor/common/editorService.js';
+import type { EditorInput } from './vs/workbench/common/editor/editorInput.js';
 import type { invoke } from '@tauri-apps/api/core';
 import { URI } from './vs/base/common/uri.js';
 
-export type CliLaunch = { path: string; isDirectory: boolean; line: number | null; column: number | null; add: boolean };
+export type CliLaunch = { path: string; isDirectory: boolean; line: number | null; column: number | null; add: boolean;
+	mode?: 'open' | 'diff' | 'merge'; paths?: string[]; waitId?: string; profile?: string; mergeDraft?: string; error?: string;
+};
 export type StartupRequest = CliLaunch | { newWindow: true } | null;
 
 type Target = { kind: 'folder' | 'workspace'; uri: string };
-type DesktopSession = { target?: Target; pending?: CliLaunch; newWindow?: boolean };
+type DesktopSession = { target?: Target; pending?: CliLaunch; newWindow?: boolean; profile?: string };
 
 const key = 'sidex.lastWorkspace';
 
@@ -44,6 +48,7 @@ export async function resolveDesktopSession(
 		return { newWindow: true };
 	}
 
+	if (launch && !launch.path) { return { newWindow: true, profile: launch.profile }; }
 	const folder = params.get('folder');
 	const workspace = params.get('workspace');
 	let target: Target | undefined;
@@ -70,5 +75,28 @@ export async function resolveDesktopSession(
 			// Opening an explicit target must still work when storage is unavailable.
 		}
 	}
-	return { target, pending };
+	return { target, pending, profile: launch?.profile };
+}
+
+/** Only the requested editor (including both sides of a diff) can release a wait.
+ * Defer until the editor groups finish processing moves and Save As replacements. */
+export function trackCliEditor(service: IEditorService, input: EditorInput, done: () => void): void {
+	let current = input;
+	let settled = false;
+	const listener = service.onDidCloseEditor(({ editor }) => {
+		if (current !== editor) { return; }
+		setTimeout(() => {
+			if (settled || current !== editor) { return; }
+			const path = current.resource;
+			const replacement = service.editors.find(other => current === other || current.matches(other) ||
+				(path?.scheme === 'untitled' && path.with({ scheme: 'file' }).toString() === other.resource?.toString()));
+			if (replacement) {
+				current = replacement;
+				return;
+			}
+			settled = true;
+			listener.dispose();
+			done();
+		}, 0);
+	});
 }

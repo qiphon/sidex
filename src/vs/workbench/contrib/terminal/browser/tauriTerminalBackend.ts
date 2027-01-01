@@ -3,6 +3,9 @@
  *  Bridges VSCode's terminal infrastructure to Tauri's PTY commands.
  *--------------------------------------------------------------------------------------------*/
 
+import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
+import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
+import { generateUuid } from '../../../../base/common/uuid.js';
 import { runtimeErrors } from '../../../../../runtime-errors.js';
 import { TerminalInputQueue } from './terminalInputQueue.js';
 import { terminalShellArgs } from '../../../../../terminal-shell-args.js';
@@ -71,10 +74,58 @@ function getShellBasename(shellPath: string): string {
 }
 
 let nextPtyId = 1;
+interface Session {
+	id: number;
+	cwd: string;
+	title: string;
+	cols: number;
+	rows: number;
+}
+interface LiveSession {
+	backendId: number;
+	pid: number;
+	reconnectId: string;
+}
+interface Layout {
+	tabs: { isActive: boolean; activePersistentProcessId: number | undefined; terminals: { relativeSize: number; terminal: Session }[] }[];
+}
+
+async function integrationArgs(shell: string, args: string[] | undefined, env: Record<string, string>, nonce?: string) {
+	// Preserve all custom launchers, scripts and arguments verbatim.
+	if (!_invoke || (args?.length && !(args.length === 1 && ['-l', '--login'].includes(args[0])))) { return args; }
+	try {
+		if (shell === 'zsh' && env.HOME) {
+			const directory = await _invoke('setup_zsh_dotdir');
+			if (typeof directory !== 'string') { return args; }
+			env.USER_ZDOTDIR = env.ZDOTDIR || env.HOME;
+			env.ZDOTDIR = directory;
+		} else if (shell === 'bash') {
+			const directory = await _invoke('get_shell_integration_dir');
+			if (typeof directory !== 'string') { return args; }
+			if (!args || args.length === 1) { env.VSCODE_SHELL_LOGIN = '1'; }
+			args = ['--init-file', directory + '/shellIntegration-bash.sh'];
+		} else {
+			return args;
+		}
+		env.VSCODE_INJECTION = '1';
+		if (nonce) { env.VSCODE_NONCE = nonce; }
+	} catch { /* Shell integration is optional in a development checkout. */ }
+	return args;
+}
 
 class TauriPty extends Disposable implements ITerminalChildProcess {
 	readonly id: number;
-	readonly shouldPersist = false;
+	private readonly _onProcessReplayComplete = this._register(new Emitter<void>());
+	readonly onProcessReplayComplete = this._onProcessReplayComplete.event;
+	private _detached = false;
+	private _closed = false;
+	private _live?: LiveSession;
+	get session(): Session {
+		return { id: this.id, title: this.title, cwd: this.cwd, cols: this._cols, rows: this._rows };
+	}
+	get live(): LiveSession | undefined { return this._live; }
+	title: string;
+	cwd: string;
 
 	private readonly _onProcessData = this._register(new Emitter<IProcessDataEvent | string>());
 	readonly onProcessData = this._onProcessData.event;
@@ -101,10 +152,16 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 		private readonly _cwd: string,
 		private _cols: number,
 		private _rows: number,
-		private readonly _env?: IProcessEnvironment
+		private readonly _env?: IProcessEnvironment,
+		readonly shouldPersist = false,
+		private readonly _options?: ITerminalProcessOptions,
+		private readonly _restore?: { session: Session; live?: LiveSession },
+		private readonly _forget?: () => void,
 	) {
 		super();
-		this.id = nextPtyId++;
+		this.id = _restore?.session.id ?? nextPtyId++;
+		this.title = _restore?.session.title || _shellLaunchConfig.name || getShellBasename(_shellLaunchConfig.executable || 'terminal');
+		this.cwd = _cwd;
 	}
 
 	async start(): Promise<ITerminalLaunchError | ITerminalLaunchResult | undefined> {
@@ -132,9 +189,17 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 				envToPass['LANG'] = 'en_US.UTF-8';
 			}
 
-			const shellArgs = terminalShellArgs(shell, args, isMacintosh);
+			let shellArgs = terminalShellArgs(shell, args, isMacintosh);
 			const shellBasename = shell ? shell.split('/').pop() || '' : '';
 
+			const live = this._restore?.live;
+			const reconnect = !!live && await _invoke('terminal_reconnect', {
+				terminalId: live.backendId, pid: live.pid, reconnectId: live.reconnectId
+			}).catch(() => false) === true;
+			if (!reconnect && this._options?.shellIntegration?.enabled && !this._shellLaunchConfig.strictEnv && !isWindows) {
+				shellArgs = await integrationArgs(shellBasename, shellArgs, envToPass, this._options.shellIntegration.nonce);
+			}
+			const reconnectId = this.shouldPersist ? generateUuid() : undefined;
 			const dataBuffer: string[] = [];
 			let attached = false;
 
@@ -156,7 +221,8 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 				}
 			});
 
-			const backendId = (await _invoke('terminal_spawn', {
+			const backendId = reconnect && live ? live.backendId : (await _invoke('terminal_spawn', {
+				reconnectId,
 				shell: shell ?? null,
 				args: shellArgs ?? null,
 				cwd: this._cwd || null,
@@ -165,6 +231,7 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 				rows: this._rows
 			})) as number;
 			this._backendId = backendId;
+			if (this._closed) { this.shutdown(true); return undefined; }
 
 			attached = true;
 			for (const data of dataBuffer) {
@@ -177,10 +244,11 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 				pid = (await _invoke('terminal_get_pid', { terminalId: backendId })) as number;
 			} catch {}
 
+			if (reconnectId) { this._live = reconnect && live ? live : { backendId, pid, reconnectId }; }
 			this._onProcessReady.fire({ pid, cwd: this._cwd, windowsPty: undefined });
 			this._onDidChangeProperty.fire({ type: ProcessPropertyType.InitialCwd, value: this._cwd });
 
-			const shellName = shellBasename || 'terminal';
+			const shellName = this._restore?.session.title || shellBasename || 'terminal';
 			this._onDidChangeProperty.fire({
 				type: ProcessPropertyType.Title,
 				value: shellName
@@ -189,16 +257,27 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 			return undefined;
 		} catch (e: any) {
 			runtimeErrors.record('terminal.spawn', e);
+			this.shutdown(true);
 			return { message: e?.message || 'Failed to spawn terminal' };
+		} finally {
+			this._onProcessReplayComplete.fire();
 		}
 	}
 
+	async detach(): Promise<void> {
+		this._detached = this.shouldPersist && !!this._live;
+		this.shutdown(false);
+	}
+
 	shutdown(_immediate: boolean): void {
+		this._closed = true;
 		this._inputQueue.close();
+		if (!this._detached) { this._forget?.(); }
 		try {
-			if (this._backendId !== undefined && _invoke) {
+			if (!this._detached && this._backendId !== undefined && _invoke) {
 				_invoke('terminal_kill', { terminalId: this._backendId }).catch(() => {});
 			}
+			this._backendId = undefined;
 			this._unlisten?.();
 			this._unlistenExit?.();
 		} catch {
@@ -228,7 +307,7 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 		return this._cwd;
 	}
 	async getCwd(): Promise<string> {
-		return this._cwd;
+		return this.cwd;
 	}
 	sendSignal(_signal: string): void {}
 	clearBuffer(): void {}
@@ -236,7 +315,7 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 
 	async refreshProperty<T extends ProcessPropertyType>(property: T): Promise<IProcessPropertyMap[T]> {
 		if (property === ProcessPropertyType.Cwd || property === ProcessPropertyType.InitialCwd) {
-			return this._cwd as IProcessPropertyMap[T];
+			return (property === ProcessPropertyType.Cwd ? this.cwd : this._cwd) as IProcessPropertyMap[T];
 		}
 		throw new Error(`Unhandled property: ${property}`);
 	}
@@ -249,7 +328,7 @@ class TauriPty extends Disposable implements ITerminalChildProcess {
 	}
 }
 
-class TauriTerminalBackend extends Disposable implements ITerminalBackend {
+export class TauriTerminalBackend extends Disposable implements ITerminalBackend {
 	readonly remoteAuthority = undefined;
 	readonly isResponsive = true;
 
@@ -271,8 +350,21 @@ class TauriTerminalBackend extends Disposable implements ITerminalBackend {
 	);
 	readonly onDidRequestDetach = this._onDidRequestDetach.event;
 
-	constructor() {
+	private readonly _processes = new Map<number, TauriPty>();
+	private readonly _restored = new Map<number, Session>();
+	private readonly _savedLive = new Map<number, LiveSession>();
+	private _layout?: ITerminalsLayoutInfoById;
+	private readonly _workspaceId: string;
+	private readonly _key: string;
+
+	constructor(
+		private readonly _storage?: IStorageService,
+		workspace?: IWorkspaceContextService,
+		private readonly _configuration?: IConfigurationService,
+	) {
 		super();
+		this._workspaceId = workspace?.getWorkspace().id ?? '';
+		this._key = 'sidex.terminal.layout.v1.' + this._workspaceId;
 		this._whenReadyPromise = new Promise<void>(resolve => {
 			this._resolveReady = resolve;
 		});
@@ -307,14 +399,28 @@ class TauriTerminalBackend extends Disposable implements ITerminalBackend {
 			const env = await this.getEnvironment();
 			resolvedCwd = env['HOME'] || '/';
 		}
-		return new TauriPty(shellLaunchConfig, resolvedCwd, cols, rows, _env);
+		const persist = _shouldPersist && !shellLaunchConfig.isFeatureTerminal && !shellLaunchConfig.isTransient &&
+			!shellLaunchConfig.isExtensionOwnedTerminal && !shellLaunchConfig.customPtyImplementation;
+		const process = new TauriPty(shellLaunchConfig, resolvedCwd, cols, rows, _env, persist, _options, undefined,
+			() => this._processes.delete(process.id));
+		if (persist) { this._processes.set(process.id, process); }
+		return process;
 	}
 
-	async attachToProcess(_id: number): Promise<ITerminalChildProcess | undefined> {
-		return undefined;
+	async attachToProcess(id: number): Promise<ITerminalChildProcess | undefined> {
+		const session = this._restored.get(id);
+		if (!session) { return undefined; }
+		this._restored.delete(id);
+		const executable = await this.getDefaultSystemShell();
+		const env = await this.getEnvironment();
+		const process = new TauriPty({ executable }, session.cwd, session.cols, session.rows, env, true,
+			{ shellIntegration: { enabled: this._configuration?.getValue('terminal.integrated.shellIntegration.enabled') !== false } } as ITerminalProcessOptions,
+			{ session, live: this._savedLive.get(id) }, () => this._processes.delete(id));
+		this._processes.set(id, process);
+		return process;
 	}
-	async attachToRevivedProcess(_id: number): Promise<ITerminalChildProcess | undefined> {
-		return undefined;
+	async attachToRevivedProcess(id: number): Promise<ITerminalChildProcess | undefined> {
+		return this.attachToProcess(id);
 	}
 	async listProcesses(): Promise<IProcessDetails[]> {
 		return [];
@@ -477,12 +583,51 @@ class TauriTerminalBackend extends Disposable implements ITerminalBackend {
 	async getShellEnvironment(): Promise<IProcessEnvironment | undefined> {
 		return this.getEnvironment();
 	}
-	async setTerminalLayoutInfo(_layoutInfo?: ITerminalsLayoutInfoById): Promise<void> {}
-	async updateTitle(_id: number, _title: string, _titleSource: TitleEventSource): Promise<void> {}
+	async setTerminalLayoutInfo(layout?: ITerminalsLayoutInfoById): Promise<void> {
+		this._layout = layout;
+		await this.persistTerminalState();
+	}
+	updateCwd(id: number, cwd: string): void {
+		const process = this._processes.get(id);
+		if (process && cwd && process.cwd !== cwd) { process.cwd = cwd; void this.persistTerminalState(); }
+	}
+	async updateTitle(id: number, title: string, source: TitleEventSource): Promise<void> {
+		// Never persist command lines from automatic terminal titles.
+		const process = this._processes.get(id);
+		if (process && source === TitleEventSource.Api) { process.title = title; await this.persistTerminalState(); }
+	}
 	async updateIcon(_id: number, _userInitiated: boolean, _icon: TerminalIcon, _color?: string): Promise<void> {}
 	async setNextCommandId(_id: number, _commandLine: string, _commandId: string): Promise<void> {}
 	async getTerminalLayoutInfo(): Promise<ITerminalsLayoutInfo | undefined> {
-		return undefined;
+		const raw = this._storage?.get(this._key, StorageScope.WORKSPACE);
+		if (!raw) { return undefined; }
+		try {
+			// Reconnect tokens only live in the same WebView's session storage.
+			const sessions: [number, LiveSession][] = JSON.parse(globalThis.sessionStorage?.getItem(this._key) ?? '[]');
+			for (const [id, live] of sessions) { this._savedLive.set(id, live); }
+		} catch { /* A cold launch still recovers the split layout. */ }
+		try {
+			const layout: Layout = JSON.parse(raw);
+			const neverRevive = this._configuration?.getValue('terminal.integrated.persistentSessionReviveProcess') === 'never';
+			const tabs = layout.tabs.map(tab => ({
+				...tab, terminals: tab.terminals.flatMap(({ terminal, relativeSize }) => {
+					const { id, title, cwd } = terminal;
+					const live = this._savedLive.get(id);
+					if (!Number.isSafeInteger(id) || id <= 0 || typeof cwd !== 'string' || (neverRevive && !live)) { return []; }
+					nextPtyId = Math.max(nextPtyId, id + 1);
+					this._restored.set(id, terminal);
+					return [{ relativeSize, terminal: {
+						id, title, cwd, pid: live?.pid ?? 0, workspaceId: this._workspaceId, workspaceName: '',
+						titleSource: TitleEventSource.Process, isOrphan: true, hasChildProcesses: false,
+						shellIntegrationNonce: generateUuid(), icon: undefined, fixedDimensions: undefined, environmentVariableCollections: undefined
+					} }];
+				})
+			})).filter(tab => tab.terminals.length);
+			return { tabs, background: [] };
+		} catch {
+			this._restored.clear();
+			return undefined;
+		}
 	}
 	async getPerformanceMarks(): Promise<any[]> {
 		return [];
@@ -492,7 +637,27 @@ class TauriTerminalBackend extends Disposable implements ITerminalBackend {
 		return undefined;
 	}
 	async acceptDetachInstanceReply(_requestId: number, _persistentProcessId?: number): Promise<void> {}
-	async persistTerminalState(): Promise<void> {}
+	async persistTerminalState(): Promise<void> {
+		const sessions = new Map<number, LiveSession>();
+		const tabs = this._layout?.tabs.map(tab => ({
+			...tab,
+			terminals: tab.terminals.flatMap(({ terminal, relativeSize }) => {
+				const process = this._processes.get(terminal);
+				if (!process?.shouldPersist) { return []; }
+				if (process.live) { sessions.set(terminal, process.live); }
+				return [{ relativeSize, terminal: process.session }];
+			})
+		})).filter(tab => tab.terminals.length);
+		if (tabs?.length) {
+			this._storage?.store(this._key, JSON.stringify({ tabs }), StorageScope.WORKSPACE, StorageTarget.MACHINE);
+		} else {
+			this._storage?.remove(this._key, StorageScope.WORKSPACE);
+		}
+		try {
+			if (sessions.size) { globalThis.sessionStorage?.setItem(this._key, JSON.stringify([...sessions])); }
+			else { globalThis.sessionStorage?.removeItem(this._key); }
+		} catch { /* The persisted layout is usable without a live session. */ }
+	}
 	restartPtyHost(): void {}
 
 	async installAutoReply(_match: string, _reply: string): Promise<void> {}
@@ -510,13 +675,15 @@ export class TauriTerminalBackendContribution implements IWorkbenchContribution 
 		@ITerminalInstanceService terminalInstanceService: ITerminalInstanceService,
 		@ITerminalService terminalService: ITerminalService,
 		@IConfigurationService configurationService: IConfigurationService,
-		@ITaskService taskService: ITaskService
+		@ITaskService taskService: ITaskService,
+		@IStorageService storage: IStorageService,
+		@IWorkspaceContextService workspace: IWorkspaceContextService
 	) {
 		if (!(globalThis as any).__SIDEX_TAURI__) {
 			return;
 		}
 
-		const backend = new TauriTerminalBackend();
+		const backend = new TauriTerminalBackend(storage, workspace, configurationService);
 		Registry.as<ITerminalBackendRegistry>(TerminalExtensions.Backend).registerTerminalBackend(backend);
 		terminalInstanceService.didRegisterBackend(backend);
 		terminalService.registerProcessSupport(true);

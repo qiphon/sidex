@@ -137,3 +137,79 @@ test('native workspace text scanning runs as a blocking worker task', () => {
   assert.match(command, /pub async fn search_text\(/);
   assert.match(command, /spawn_blocking\(move \|\|[\s\S]*SearchEngine::search_with_options/);
 });
+
+test('native Find in Files maps search options, multiline ranges and context to the workbench', async t => {
+  const root = URI.file('/workspace');
+  const calls = [];
+  const { service } = createSearch(t, async (command, args) => {
+    calls.push({ command, ...args });
+    return [
+      { path: '/workspace/component.ts', line_number: 3, line_content: '中文😀 foo\nbar 名', column: 5,
+        end_line_number: 4, end_column: 3, match_length: 7,
+        context: [{ line_number: 2, text: 'before' }, { line_number: 5, text: 'after' }] }
+    ];
+  });
+  const result = await service.textSearch({
+    type: QueryType.Text,
+    contentPattern: { pattern: 'foo\\nbar', isRegExp: true, isWordMatch: true, wordSeparators: '_+', isMultiline: true },
+    surroundingContext: 2, maxFileSize: 12345, maxResults: 8,
+    includePattern: { '**/*.js': false, '**/*.ts': true },
+    excludePattern: { '**/build': true, '**/keep': true },
+    folderQueries: [{
+      folder: root, disregardIgnoreFiles: true, disregardGlobalIgnoreFiles: false,
+      disregardParentIgnoreFiles: true, ignoreSymlinks: true, ignoreGlobCase: true,
+      excludePattern: [{ pattern: { '**/keep': false, '**/exclude': true, '**/*.js': { when: '$(basename).ts' } } }]
+    }]
+  }, new CancellationTokenSource().token);
+  const options = calls[0].options;
+  assert.equal(options.whole_word, true);
+  assert.equal(options.word_separators, '_+');
+  assert.equal(options.is_multiline, true);
+  assert.equal(options.context_lines, 2);
+  assert.equal(options.max_file_size, 12345);
+  assert.equal(options.disregard_ignore_files, true);
+  assert.equal(options.disregard_global_ignore_files, false);
+  assert.equal(options.disregard_parent_ignore_files, true);
+  assert.equal(options.ignore_symlinks, true);
+  assert.equal(options.ignore_glob_case, true);
+  assert.deepEqual(options.include, ['**/*.ts']);
+  assert.deepEqual(options.exclude, ['**/build', '**/exclude']);
+  assert.deepEqual(options.sibling_excludes, [{ pattern: '**/*.js', when: '$(basename).ts' }]);
+  const entries = result.results[0].results;
+  const { source, preview } = entries.find(r => r.rangeLocations).rangeLocations[0];
+  const coords = r => [r.startLineNumber, r.startColumn, r.endLineNumber, r.endColumn];
+  assert.deepEqual(coords(source), [2, 5, 3, 3]);
+  assert.deepEqual(coords(preview), [0, 5, 1, 3]);
+  assert.deepEqual(entries.filter(r => !r.rangeLocations), [{ lineNumber: 2, text: 'before' }, { lineNumber: 5, text: 'after' }]);
+});
+
+test('native Find in Files does not publish stale results from cancelled scans or false limits', async t => {
+  const root = URI.file('/workspace');
+  const cts = new CancellationTokenSource();
+  let cancel = false;
+  const { service } = createSearch(t, async () => {
+    if (cancel) cts.cancel();
+    return [{ path: '/workspace/closed.ts', line_number: 1, line_content: '中文fooABCD', column: 2, match_length: 3 }];
+  });
+  const progress = [];
+  const run = () => service.textSearch({ ...query(root), maxResults: 1 }, cts.token, p => progress.push(p));
+  const result = await run();
+  const hit = result.results[0].results[0];
+  const range = hit.rangeLocations[0].source;
+  assert.equal(hit.previewText.slice(range.startColumn, range.endColumn), 'foo');
+  assert.equal(result.limitHit, false);
+  cancel = true;
+  await run().catch(e => assert.equal(e.name, 'Canceled'));
+  assert.equal(progress.length, 1);
+});
+
+test('clipping long lines adjusts only preview columns, preserving the replacement location', async t => {
+  const { service } = createSearch(t, async () => [{
+    path: '/workspace/min.js', line_number: 1, line_content: '中文foo', column: 8002,
+    match_length: 3, end_column: 8005, end_line_number: 1, preview_column: 2
+  }]);
+  const result = await service.textSearch(query(URI.file('/workspace')), new CancellationTokenSource().token);
+  const { source, preview } = result.results[0].results[0].rangeLocations[0];
+  assert.deepEqual([source.startColumn, source.endColumn], [8002, 8005]);
+  assert.deepEqual([preview.startColumn, preview.endColumn], [2, 5]);
+});
