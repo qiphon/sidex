@@ -146,7 +146,7 @@ export class ExtensionExecutionBridge extends Disposable {
 				tests.update(msg);
 				break;
 			}
-			case 'testStart': case 'testOutput': case 'testState': case 'testEnd': case 'testRetire': case 'requestTests':
+			case 'testStart': case 'testCoverage': case 'testOutput': case 'testState': case 'testEnd': case 'testRetire': case 'requestTests':
 				return this.testService().event(msg);
 		}
 		return undefined;
@@ -166,7 +166,7 @@ export class ExtensionExecutionBridge extends Disposable {
 				return { tasks, extension: { identifier: { value: identifier }, name: identifier, extensionLocation: URI.file('/') } };
 			},
 			$resolveTask: (handle: number, task: object) => this.call({ action: 'resolveTask', handle, task }),
-			$onDidStartTask: (dto: object) => notify('start', dto),
+			$onDidStartTask: (dto: object, terminalId: number, resolvedDefinition: object) => notify('start', { ...dto, terminalId, resolvedDefinition }),
 			$onDidStartTaskProcess: (dto: object) => notify('processStarted', dto),
 			$onDidEndTaskProcess: (dto: object) => notify('processEnded', dto),
 			$OnDidEndTask: (dto: object) => notify('end', dto),

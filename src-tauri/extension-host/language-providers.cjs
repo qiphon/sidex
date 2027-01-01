@@ -6,7 +6,9 @@ function createLanguageProviders(api, host) {
   const sessions = new Map();
   const pending = new Map();
   let nextId = 0;
-  const kinds = new Set(['inlineCompletion', 'callHierarchy', 'typeHierarchy']);
+  const kinds = new Set(['inlineCompletion', 'callHierarchy', 'typeHierarchy',
+    'linkedEditing', 'multiDocumentHighlight', 'semanticTokensRange', 'evaluatableExpression', 'inlineValues', 'documentDrop', 'documentPaste',
+    'onTypeFormatting', 'workspaceSymbol', 'semanticTokens', 'signatureHelp']);
 
   function itemDto(session, item) {
     let id = session.ids.get(item);
@@ -43,11 +45,110 @@ function createLanguageProviders(api, host) {
     return (result ?? []).map(type => itemDto(session, type));
   }
 
+  function toRange({ start, end }) {
+    return new api.Range(start.line, start.character, end.line, end.character);
+  }
+
+  // Workspace symbols can carry private state which must survive resolution.
+  // Bound retained queries just like hierarchy sessions.
+  async function workspaceSymbols(entry, params, token) {
+    const { provider } = entry;
+    function serialize(item, sessionId, index) {
+      return {
+        name: item.name, kind: item.kind, tags: item.tags, containerName: item.containerName,
+        location: { uri: item.location.uri.toString(), range: item.location.range }, sessionId, index,
+      };
+    }
+    if (params.action === 'resolve') {
+      const session = sessions.get(params.sessionId);
+      if (session?.entry !== entry) return;
+      const item = session.items[params.index];
+      const resolved = item && await provider.resolveWorkspaceSymbol(item, token);
+      return resolved && !token.isCancellationRequested ? serialize(resolved) : undefined;
+    }
+    const result = await provider.provideWorkspaceSymbols(params.query, token);
+    if (!result?.length || token.isCancellationRequested) return [];
+    if (provider.resolveWorkspaceSymbol) {
+      if (sessions.size >= 64) sessions.delete(sessions.keys().next().value);
+      sessions.set(params.requestId, { entry, items: result });
+    }
+    return result.map((item, index) => serialize(item, provider.resolveWorkspaceSymbol ? params.requestId : undefined, index));
+  }
+
+  async function extraProvider(entry, doc, params, pos, token) {
+    const { provider } = entry;
+    switch (params.kind) {
+      case 'signatureHelp': {
+        const context = params.context;
+        if (context.activeSignatureHelp) {
+          context.activeSignatureHelp = Object.assign(new api.SignatureHelp(), context.activeSignatureHelp);
+        }
+        const result = await provider.provideSignatureHelp(doc, pos, token, context);
+        return result && {
+          activeParameter: result.activeParameter ?? 0, activeSignature: result.activeSignature ?? 0,
+          signatures: result.signatures.map(({ label, documentation, parameters, activeParameter }) => ({
+            label, documentation, activeParameter,
+            parameters: (parameters ?? []).map(p => ({ label: p.label, documentation: p.documentation })),
+          })),
+        };
+      }
+      case 'onTypeFormatting': {
+        const edits = await provider.provideOnTypeFormattingEdits(doc, pos, params.ch, params.options, token);
+        return edits?.map(({ range, newText }) => ({ range, newText }));
+      }
+      case 'semanticTokens':
+      case 'semanticTokensRange': {
+        const result = params.kind === 'semanticTokens'
+          ? await provider.provideDocumentSemanticTokens(doc, token)
+          : await provider.provideDocumentRangeSemanticTokens(doc, toRange(params.range), token);
+        return result && { data: Array.from(result.data), resultId: result.resultId };
+      }
+      case 'linkedEditing': {
+        const result = await provider.provideLinkedEditingRanges(doc, pos, token);
+        const pattern = result?.wordPattern;
+        return result && { ranges: result.ranges, pattern: pattern && { source: pattern.source, flags: pattern.flags } };
+      }
+      case 'evaluatableExpression': {
+        const result = await provider.provideEvaluatableExpression(doc, pos, token);
+        return result && { range: result.range, expression: result.expression };
+      }
+      case 'inlineValues': {
+        const context = { frameId: params.frameId, stoppedLocation: toRange(params.stoppedLocation) };
+        const values = await provider.provideInlineValues(doc, toRange(params.range), context, token);
+        return values?.map(item => {
+          const { range, text, variableName, caseSensitiveLookup, expression } = item;
+          if (typeof text === 'string') return { type: 'text', range, text };
+          if (typeof caseSensitiveLookup === 'boolean') return { type: 'variable', range, variableName, caseSensitiveLookup };
+          return { type: 'expression', range, expression };
+        });
+      }
+      case 'multiDocumentHighlight': {
+        const others = params.others.filter(item => host._textDocuments.get(item.uri)?.version === item.version)
+          .map(item => host._makeDocumentProxy(item.uri));
+        const results = await provider.provideMultiDocumentHighlights(doc, pos, others, token);
+        return results?.map(item => ({ uri: item.uri.toString(),
+          highlights: item.highlights.map(({ kind, range }) => ({ kind, range })) }));
+      }
+      case 'documentDrop':
+      case 'documentPaste':
+        return require('./transfer-providers.cjs').provideTransferEdit(api, host, entry, doc, params, token);
+    }
+  }
+
   async function provide(entry, params, token) {
     const { uri, position, version, kind } = params;
+    if (kind === 'workspaceSymbol') return workspaceSymbols(entry, params, token);
+    if (params.action === 'disposeTransfer' && (kind === 'documentDrop' || kind === 'documentPaste')) {
+      return extraProvider(entry, undefined, params, undefined, token);
+    }
     const doc = host._makeDocumentProxy(uri);
     if (!host._textDocuments.has(uri) || doc.version !== version || !host._matchSelector(entry.selector, doc)) return;
-    const pos = new api.Position(position.line, position.character);
+    const pos = position && new api.Position(position.line, position.character);
+    if (kind !== 'inlineCompletion' && kind !== 'callHierarchy' && kind !== 'typeHierarchy') {
+      const result = await extraProvider(entry, doc, params, pos, token);
+      if (!token.isCancellationRequested && host._textDocuments.get(uri)?.version === version) return result;
+      return;
+    }
     const { provider } = entry;
     if (kind === 'inlineCompletion') {
       const selected = params.selected;
@@ -99,7 +200,10 @@ function createLanguageProviders(api, host) {
       const source = new api.CancellationTokenSource();
       pending.set(requestId, { entry, source });
       try {
-        return action === 'provide' ? await provide(entry, params, source.token) : await expand(entry, params, source.token);
+        if ((kind === 'callHierarchy' || kind === 'typeHierarchy') && action !== 'provide') {
+          return await expand(entry, params, source.token);
+        }
+        return await provide(entry, params, source.token);
       } finally {
         pending.delete(requestId);
         source.dispose();

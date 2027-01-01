@@ -44,7 +44,7 @@ function registerSettings(): void {
 		},
 		'oxc.fmt.configPath': {
 			type: ['string', 'null'], default: null,
-			description: localize('oxfmt.path', 'Oxfmt configuration file. Use an absolute path, a path relative to the workspace folder, or ~/ for your home directory. Leave unset to discover project settings automatically.')
+			description: localize('oxfmt.path', 'Oxfmt configuration file. Use an absolute path, a local file URI, a path relative to the workspace folder, or ~/ for your home directory. Leave unset to discover project settings automatically.')
 		},
 		'oxc.fmt.disableNestedConfig': {
 			type: 'boolean', default: false,
@@ -110,32 +110,47 @@ class OxfmtContribution extends Disposable {
 				displayName: 'Oxfmt (SideX)',
 				provideDocumentFormattingEdits: async (model, _options, token) => {
 					const version = model.getVersionId();
-					const stale = () => token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== version || !provider.value;
 					const resource = model.uri;
 					const text = model.getValue();
+					const overrides = { resource, overrideIdentifier: model.getLanguageId() };
+					const registration = provider.value;
+					let settingsChanged = false;
+					const listener = config.onDidChangeConfiguration(event => {
+						if (event.affectsConfiguration('oxc.fmt', overrides) || event.affectsConfiguration('editor.defaultFormatter', overrides)) {
+							settingsChanged = true;
+						}
+					});
+					const stale = () => {
+						const trusted = trust.isWorkspaceTrusted();
+						if (!trusted || !registration || provider.value !== registration || settingsChanged || token.isCancellationRequested
+							|| model.isDisposed() || model.getVersionId() !== version || model.getLanguageId() !== overrides.overrideIdentifier) {
+							reportFormatDetails(token, { result: 'cancelled', reason: !trusted ? 'untrusted' : settingsChanged ? 'settings-changed' : 'stale' });
+							return true;
+						}
+						return false;
+					};
 					try {
 						const profile = resource.scheme === Schemas.vscodeUserData;
+						// Never load workspace-supplied formatter scripts for user settings.
+						const setting = <T>(key: string) => profile
+							? config.inspect<T>(key, overrides).userValue
+							: config.getValue<T>(key, overrides);
+						const configPath = setting<string | null>('oxc.fmt.configPath')?.trim() || null;
+						const disableNestedConfig = setting<boolean>('oxc.fmt.disableNestedConfig') ?? false;
+						reportFormatDetails(token, { source: configPath ? 'explicit' : 'auto', requestedConfigPath: configPath, disableNestedConfig });
 						let file = resource;
 						if (profile) {
 							const data = files.getProvider(resource.scheme);
 							if (!(data instanceof TauriUserDataProvider)) {
-								reportFormatDetails(token, { result: 'failed' });
+								reportFormatDetails(token, { result: 'failed', reason: 'runtime-unavailable' });
 								return null;
 							}
 							file = URI.file(await data.resolveFilePath(resource));
-							if (stale()) {
-								return null;
-							}
 						}
-						// Never load workspace-supplied formatter scripts for user settings.
-						const overrides = { resource, overrideIdentifier: model.getLanguageId() };
-						const setting = <T>(key: string) => profile
-							? config.inspect<T>(key, overrides).userValue
-							: config.getValue<T>(key, overrides);
+						if (stale()) {
+							return null;
+						}
 						const root = profile ? dirname(file) : workspace.getWorkspaceFolder(file)?.uri ?? dirname(file);
-						const configPath = setting<string | null>('oxc.fmt.configPath')?.trim() || null;
-						const disableNestedConfig = setting<boolean>('oxc.fmt.disableNestedConfig') ?? false;
-						reportFormatDetails(token, { source: configPath ? 'explicit' : 'auto', configPath, disableNestedConfig });
 						const response = await invoke<string | { formatted: string; configPath: string | null }>('oxfmt_format', {
 							root: root.fsPath, file: file.fsPath, text, configPath, disableNestedConfig
 						});
@@ -144,9 +159,10 @@ class OxfmtContribution extends Disposable {
 							reportFormatDetails(token, { configPath: response.configPath });
 						}
 						if (stale()) {
-							reportFormatDetails(token, { result: 'cancelled' });
+							return null;
 						} else if (typeof formatted !== 'string') {
-							throw new Error(localize('oxfmt.invalidResult', 'Oxfmt returned an invalid response.'));
+							reportFormatDetails(token, { result: 'failed', reason: 'invalid-output' });
+							notifications.error(localize('oxfmt.invalidResult', 'Oxfmt returned an invalid response.'));
 						} else if (formatted !== text) {
 							return [{ range: model.getFullModelRange(), text: formatted }];
 						}
@@ -154,13 +170,14 @@ class OxfmtContribution extends Disposable {
 						if (error && typeof error === 'object' && 'configPath' in error && typeof error.configPath === 'string') {
 							reportFormatDetails(token, { configPath: error.configPath });
 						}
-						if (stale()) {
-							reportFormatDetails(token, { result: 'cancelled' });
-						} else {
-							reportFormatDetails(token, { result: 'failed' });
+						if (!stale()) {
+							const reason = error && typeof error === 'object' && 'reason' in error ? error.reason : undefined;
+							reportFormatDetails(token, { result: 'failed', reason: typeof reason === 'string' ? reason : 'formatter-failed' });
 							const message = error && typeof error === 'object' && 'message' in error ? error.message : String(error);
 							notifications.error(localize('oxfmt.failed', 'Oxfmt failed: {0}', String(message)));
 						}
+					} finally {
+						listener.dispose();
 					}
 					return null;
 				}

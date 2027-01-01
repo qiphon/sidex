@@ -3,6 +3,10 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { LocalFormatLog } from './formatLocalLog.js';
+import { ILogService } from '../../../../platform/log/common/log.js';
+import { Action2, registerAction2 } from '../../../../platform/actions/common/actions.js';
+import { IFileService } from '../../../../platform/files/common/files.js';
 import { getCodeEditor, ICodeEditor } from '../../../../editor/browser/editorBrowser.js';
 import { EditorAction, registerEditorAction } from '../../../../editor/browser/editorExtensions.js';
 import { EditorContextKeys } from '../../../../editor/common/editorContextKeys.js';
@@ -91,9 +95,29 @@ export class DefaultFormatter extends Disposable implements IWorkbenchContributi
 		@ILanguageService private readonly _languageService: ILanguageService,
 		@ILanguageFeaturesService private readonly _languageFeaturesService: ILanguageFeaturesService,
 		@ILanguageStatusService private readonly _languageStatusService: ILanguageStatusService,
-		@IEditorService private readonly _editorService: IEditorService
+		@IEditorService private readonly _editorService: IEditorService,
+		@ILogService log: ILogService,
+		@IFileService files: IFileService
 	) {
 		super();
+		if ('__TAURI_INTERNALS__' in globalThis) {
+			const store = this._register(new LocalFormatLog(log));
+			const notifications = this._notificationService;
+			this._register(registerAction2(class extends Action2 {
+				constructor() {
+					super({ id: 'sidex.format.openLog', title: nls.localize2('openFormatLog', 'Format: Open Local Log'), f1: true });
+				}
+				async run(accessor: ServicesAccessor) {
+					const editor = accessor.get(IEditorService);
+					const resource = await store.resource();
+					if (await files.exists(resource)) {
+						await editor.openEditor({ resource, options: { pinned: true } });
+					} else {
+						notifications.info(nls.localize('noFormatLog', 'No local format log found at {0}. Run Format Document first.', resource.fsPath));
+					}
+				}
+			}));
+		}
 		this._store.add(this._extensionService.onDidChangeExtensions(this._updateConfigValues, this));
 		this._store.add(
 			FormattingConflicts.setFormatterSelector((formatter, document, mode, kind) =>

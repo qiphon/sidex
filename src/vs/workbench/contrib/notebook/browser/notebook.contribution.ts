@@ -1,4 +1,6 @@
 import './notebook.css';
+import { cellStatus, type CellStatusItem } from '../common/cellStatus.js';
+import { RunOnceScheduler } from '../../../../base/common/async.js';
 import { Dimension } from '../../../../base/browser/dom.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Disposable, IReference, MutableDisposable } from '../../../../base/common/lifecycle.js';
@@ -36,6 +38,13 @@ type Kernel = { key: string; label: string };
 type Execution = { outputs: { mime: string; value: string }[][]; order?: number; success?: boolean };
 const flatten = (text: Text = '') => Array.isArray(text) ? text.join('') : text;
 
+function cellData(notebook: Notebook) {
+	return notebook.cells.map(c => ({
+		value: flatten(c.source), metadata: c.metadata, kind: c.cell_type === 'code' ? 2 : 1,
+		languageId: c.cell_type === 'code' ? notebook.metadata?.language_info?.name ?? 'python' : 'markdown'
+	}));
+}
+
 function toOutputs(result: Execution): Output[] {
 	return result.outputs.flatMap(items => {
 		const output: Output[] = [];
@@ -63,6 +72,7 @@ class NotebookInput extends EditorInput {
 		@ICommandService commands: ICommandService) {
 		super();
 		this._register(this.onWillDispose(() => {
+			void cellStatus.request({ op: 'cellStatusClose', uri: resource.toString() }).catch(() => undefined);
 			if (this.kernel) {
 				void commands.executeCommand('_sidex.kernel', { op: 'close', key: this.kernel.key, uri: resource.toString() }).catch(() => undefined);
 			}
@@ -103,23 +113,29 @@ class NotebookPane extends EditorPane {
 	private running = false;
 	private commit = false;
 	private refresh?: () => void;
+	private readonly statusScheduler = this._register(new RunOnceScheduler(() => this.refreshStatus?.(), 160));
+	private refreshStatus?: () => void;
 	constructor(group: IEditorGroup, @ITelemetryService telemetry: ITelemetryService, @IThemeService theme: IThemeService,
 		@IStorageService storage: IStorageService, @ICommandService private readonly commands: ICommandService,
 		@IQuickInputService private readonly quick: IQuickInputService, @INotificationService private readonly notices: INotificationService) {
 		super(id, group, telemetry, theme, storage);
+		this._register(cellStatus.onDidChange(() => this.statusScheduler.schedule()));
 	}
 	protected createEditor(parent: HTMLElement) {
 		this.container = document.createElement('div');
 		this.container.className = 'sidex-notebook';
+		this.container.onscroll = () => { if (cellStatus.available) { this.statusScheduler.schedule(); } };
 		parent.appendChild(this.container);
 	}
 	layout(dim: Dimension) { this.container.style.height = dim.height + 'px'; }
-	override clearInput() { this.refresh = undefined; this.listener.clear(); this.container.replaceChildren(); super.clearInput(); }
+	override clearInput() { this.refreshStatus = this.refresh = undefined; this.listener.clear(); this.container.replaceChildren(); super.clearInput(); }
 	override async setInput(input: NotebookInput, options: IEditorOptions | undefined, context: IEditorOpenContext, token: CancellationToken) {
 		await super.setInput(input, options, context, token);
 		const model = await input.model();
 		if (token.isCancellationRequested || input !== this.input) { return; }
 		this.selection = 0;
+		// Activate onNotebook contributions as soon as the notebook is opened.
+		void this.commands.executeCommand('_sidex.kernel', { op: 'kernels' }).catch(() => undefined);
 		this.kernel = input.kernel;
 		this.running = false;
 		const render = () => {
@@ -167,10 +183,7 @@ class NotebookPane extends EditorPane {
 			this.render(notebook);
 			const result = await this.commands.executeCommand<Execution>('_sidex.kernel', {
 				op: 'run', key: kernel.key, uri: input.resource.toString(), index, metadata: notebook.metadata,
-				cells: notebook.cells.map(c => ({
-					value: flatten(c.source), metadata: c.metadata, kind: c.cell_type === 'code' ? 2 : 1,
-					languageId: c.cell_type === 'code' ? notebook.metadata?.language_info?.name ?? 'python' : 'markdown'
-				}))
+				cells: cellData(notebook)
 			});
 			if (model.isDisposed() || input.isDisposed() || version !== model.getVersionId()) { throw new Error('执行期间文件已更改，未覆盖新内容。'); }
 			const cell = notebook.cells[index];
@@ -200,6 +213,7 @@ class NotebookPane extends EditorPane {
 				op: 'interrupt', key: this.kernel?.key, uri: input.resource.toString()
 			}).catch(e => this.notices.error(String(e)))));
 		}
+		const bars: HTMLElement[] = [];
 		notebook.cells.forEach((cell, index) => {
 			const row = document.createElement('section');
 			const code = cell.cell_type === 'code';
@@ -221,11 +235,15 @@ class NotebookPane extends EditorPane {
 				if (!source.isConnected || this.input !== input) { return; }
 				cell.source = source.value;
 				this.update(model, notebook);
+				if (cellStatus.available) { this.statusScheduler.schedule(); }
 			};
 			source.onkeydown = event => {
 				if (code && event.key === 'Enter' && event.shiftKey) { event.preventDefault(); void this.execute(index); }
 			};
-			row.append(source);
+			const bar = document.createElement('div');
+			bar.className = 'cell-status';
+			bars.push(bar);
+			row.append(source, bar);
 			for (const output of cell.outputs ?? []) {
 				const mime = ['image/png', 'image/jpeg'].find(m => output.data?.[m]);
 				if (mime) {
@@ -241,6 +259,39 @@ class NotebookPane extends EditorPane {
 			this.container.append(row);
 		});
 		this.container.scrollTop = scroll;
+		let version = 0;
+		const refresh = async () => {
+			const current = ++version;
+			if (!cellStatus.available || this.running) {
+				for (const bar of bars) { bar.replaceChildren(); }
+				return;
+			}
+			const { top, bottom } = this.container.getBoundingClientRect();
+			const indices = bars.flatMap((bar, i) => {
+				const rect = bar.parentElement!.getBoundingClientRect();
+				return rect.bottom >= top && rect.top <= bottom ? [i] : [];
+			});
+			if (!indices.length) { return; }
+			const uri = input.resource.toString();
+			const items = await cellStatus.request({ op: 'cellStatus', uri, indices, cells: cellData(notebook), metadata: notebook.metadata }) as CellStatusItem[];
+			if (!items || this.refreshStatus !== schedule || current !== version) { return; }
+			for (const bar of bars) { bar.replaceChildren(); }
+			for (const item of items.sort((a, b) => (a.alignment - b.alignment) || (b.priority ?? 0) - (a.priority ?? 0))) {
+				const bar = bars[item.index];
+				if (!bar) { continue; }
+				const node = item.handle === undefined ? document.createElement('span') : button(item.text, () => {
+					void cellStatus.request({ op: 'cellStatusOpen', uri, handle: item.handle }).catch(e => this.notices.error(String(e)));
+				});
+				node.textContent = item.text;
+				if (item.tooltip) { node.title = item.tooltip; }
+				if (item.ariaLabel) { node.setAttribute('aria-label', item.ariaLabel); }
+				if (item.alignment === 2 && !bar.querySelector('.right')) { node.className = 'right'; }
+				bar.append(node);
+			}
+		};
+		const schedule = () => { void refresh().catch(e => console.warn('[Notebook] Cell status request failed', e)); };
+		this.refreshStatus = schedule;
+		if (cellStatus.available) { this.statusScheduler.schedule(); }
 	}
 }
 

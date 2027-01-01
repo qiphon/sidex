@@ -104,6 +104,33 @@ Linux 和 Android 系统上的递归监听需要遍历目录，每个窗口最�
 - **TypeScript 导航**在自动模式下优先使用原生 [TSRS](crates/sidex-lsp/src/tsrs.rs)，通过标准语言服务器协议（LSP）通信。缺少原生程序或 TypeScript WASM 组件时选择 [tsserver](crates/sidex-lsp/src/tsserver.rs)。可设置 `SIDEX_TS_BACKEND=tsserver` 单独验证这条路径。
 - **Oxc** 将格式化和诊断分开。[格式化提供器](src/vs/workbench/contrib/format/browser/oxfmt.contribution.ts)把当前缓冲区交给 `oxfmt_format`，[Oxfmt 适配器](crates/sidex-lsp/src/oxfmt.rs)通过标准输入传入文本。工作台把返回值应用为编辑操作，保留撤销能力。[Oxlint](src/vs/workbench/contrib/extensions/browser/oxlint.contribution.ts)通过 [LSP 命令](src-tauri/src/commands/lsp.rs)提供诊断和快速修复。
 
+#### 扩展 API 兼容性检查
+
+运行 `bun scripts/check-vscode-api.mjs` 检查仓库内的稳定版声明，也可以用 `bun scripts/check-vscode-api.mjs /path/to/vscode.d.ts` 指定另一版 VS Code。脚本对照运行时导出、命名空间成员、类方法和枚举值。要检查调用、取消、资源释放和窗口隔离，请运行 `bun test tests/release/extension-*.test.mjs`。声明检查通过仍需验证具体插件的运行行为。
+
+扩展读取的配置按窗口、工作区文件夹和语言选择。扩展的 `workspaceState` 和 `globalState` 按扩展与配置档案分开保存，前者还区分工作区。Bun 宿主的 `ExtensionContext.secrets` 仅保存在内存中，重启后需要重新提供对应凭据。可从命令面板运行 `Timeline: Show Extension History` 查看扩展提供的历史记录，或运行 `MCP: Inspect Extension Servers` 查看扩展声明，选择后再解析服务器定义。查看定义不会启动服务。
+
+#### Oxc 配置和本地日志
+
+在受信任的工作区中，可以给指定语言使用外部配置。例如，在用户设置中添加以下内容。
+
+```jsonc
+{
+  "[typescript]": {
+    "editor.defaultFormatter": "sidex.oxfmt",
+    "oxc.fmt.configPath": "~/config/.oxfmtrc.json",
+    "oxc.fmt.disableNestedConfig": true
+  }
+}
+```
+
+内置 Oxfmt 支持本地绝对路径、工作区目录相对路径、`~/`、`${userHome}`、`${workspaceFolder}`、`${fileDirname}` 和本地 `file:///` 地址。清空 `oxc.fmt.configPath` 可恢复自动查找。编辑用户设置文件时只使用用户级格式化配置，避免加载项目提供的脚本。配置或信任状态变化会使正在运行的旧请求失效。
+
+在命令面板运行 **Format: Open Local Log** 即可打开与 `UserData` 同级的 `logs/format.log`。也可在“输出 → Window”里筛选 `[SideX-Format]`。文件按大小轮换。日志包含文件路径和配置路径，分享前请检查这些本机路径。不会写入缓冲区正文、编辑内容或命令行原始错误输出。
+
+- `requestedConfigPath` 是请求时生效的设置。内置 Oxfmt 的 `configPath` 在显式模式下记录解析后的路径，在自动模式下记录按搜索规则找到的候选路径。外部 Oxc 扩展没有返回最终路径时，日志标记 `source=extension-setting` 和 `configPath=null`。
+- `result` 的取值包括 `applied`（已应用）、`provided`（向调用方返回编辑）、`unchanged`（无修改）、`cancelled`（已取消）、`skipped`（没有选中提供器）和 `failed`（失败）。失败时可用 `reason` 区分配置不存在、运行时不可用、超时、输出无效等情况。
+
 ### AI 对话与本地工具
 
 1. [Rust 进程管理器](src-tauri/src/server.rs)选择 `127.0.0.1` 上的可用端口，启动 [`sidex-server`](sidexai/sidex-server/cmd/server/main.go)。服务通过 `/v1/health` 检查后，工作台从 `server_endpoint` 取得地址。

@@ -4,6 +4,9 @@
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable, DisposableMap, DisposableStore, MutableDisposable, type IDisposable } from '../../../../base/common/lifecycle.js';
 import { TerminalCapability, type ICommandDetectionCapability, type ICwdDetectionCapability } from '../../../../platform/terminal/common/capabilities/capabilities.js';
+import type { ISerializableEnvironmentDescriptionMap, ISerializableEnvironmentVariableCollection, ISerializableEnvironmentVariableCollections } from '../../../../platform/terminal/common/environmentVariable.js';
+import { deserializeEnvironmentDescriptionMap, deserializeEnvironmentVariableCollection, serializeEnvironmentVariableCollections } from '../../../../platform/terminal/common/environmentVariableShared.js';
+import type { IEnvironmentVariableCollectionWithPersistence, IEnvironmentVariableService } from '../../terminal/common/environmentVariable.js';
 import type { ITerminalChildProcess, IProcessReadyEvent } from '../../../../platform/terminal/common/terminal.js';
 import type { ITerminalInstance, ITerminalService } from '../../terminal/browser/terminal.js';
 
@@ -11,12 +14,46 @@ type Send = (event: Record<string, unknown>) => void;
 type PtyMessage = { type: string; terminalId: string; code?: number; data?: string };
 
 export class DesktopTerminalBridge extends Disposable {
+	private static readonly bridges = new WeakMap<ITerminalService, DesktopTerminalBridge>();
+
+	static environmentSnapshot(service: IEnvironmentVariableService): ISerializableEnvironmentVariableCollections {
+		const persisted = new Map([...service.collections].filter(([, c]) => (c as IEnvironmentVariableCollectionWithPersistence).persistent));
+		return serializeEnvironmentVariableCollections(persisted);
+	}
+
+	static acceptEnvironment(service: IEnvironmentVariableService, message: {
+		extensionIdentifier: string;
+		persistent: boolean;
+		collection: ISerializableEnvironmentVariableCollection;
+		description: ISerializableEnvironmentDescriptionMap;
+	}): void {
+		if (!message.collection.length) {
+			service.delete(message.extensionIdentifier);
+			return;
+		}
+		const collection: IEnvironmentVariableCollectionWithPersistence = {
+			persistent: message.persistent,
+			map: deserializeEnvironmentVariableCollection(message.collection),
+			descriptionMap: deserializeEnvironmentDescriptionMap(message.description)
+		};
+		service.set(message.extensionIdentifier, collection);
+	}
+
+	static createTaskPty(service: ITerminalService, instanceId: number, columns: number, rows: number): ITerminalChildProcess {
+		const bridge = this.bridges.get(service);
+		if (!bridge) { throw new Error('Extension terminal service is unavailable'); }
+		// The terminal instance is tracked as a normal local terminal. Its task
+		// process has a separate lifetime, as a finished terminal can be reused.
+		return bridge.createPty('task-' + bridge.windowId + '-' + instanceId, columns, rows);
+	}
+
 	private readonly _listeners = this._register(new DisposableMap<ITerminalInstance>());
 	private readonly _ids = new Map<ITerminalInstance, string>();
 	private readonly _ptys = new Map<string, (message: PtyMessage) => void>();
 
 	constructor(private readonly terminals: ITerminalService, private readonly windowId: string, private readonly send: Send) {
 		super();
+		DesktopTerminalBridge.bridges.set(terminals, this);
 		const observe = (instance: ITerminalInstance) => {
 			if (!instance.shellLaunchConfig.isExtensionOwnedTerminal && !instance.shellLaunchConfig.hideFromUser) {
 				this.track(instance, 'local-' + windowId + '-' + instance.instanceId);
@@ -100,16 +137,21 @@ export class DesktopTerminalBridge extends Disposable {
 		const ready = new Emitter<IProcessReadyEvent>();
 		const exit = new Emitter<number | undefined>();
 		const close = () => {
-			if (!this._ptys.delete(terminalId)) { return; }
+			if (this._ptys.get(terminalId) !== accept) { return; }
+			this._ptys.delete(terminalId);
 			send('closed');
 			data.dispose();
 			ready.dispose();
 			exit.dispose();
 		};
-		this._ptys.set(terminalId, msg => {
+		const accept = (msg: PtyMessage) => {
 			if (msg.type === 'terminalPtyData' && typeof msg.data === 'string') { data.fire(msg.data); }
-			if (msg.type === 'terminalPtyExit') { exit.fire(msg.code); }
-		});
+			if (msg.type === 'terminalPtyExit') {
+				exit.fire(msg.code);
+				if (terminalId.startsWith('task-')) { close(); }
+			}
+		};
+		this._ptys.set(terminalId, accept);
 
 		return {
 			id: 0, shouldPersist: false, onProcessData: data.event, onProcessReady: ready.event,
@@ -131,6 +173,7 @@ export class DesktopTerminalBridge extends Disposable {
 	}
 
 	override dispose(): void {
+		if (DesktopTerminalBridge.bridges.get(this.terminals) === this) { DesktopTerminalBridge.bridges.delete(this.terminals); }
 		for (const accept of [...this._ptys.values()]) { accept({ type: 'terminalPtyExit', terminalId: '' }); }
 		this._ptys.clear();
 		this._ids.clear();

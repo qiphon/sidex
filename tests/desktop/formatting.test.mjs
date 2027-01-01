@@ -65,14 +65,23 @@ beforeAll(async () => {
   });
   await page.route('**/*', route => route.request().url().startsWith(server.url.href) ? route.continue() : route.abort());
   await page.addInitScript(installDesktop, {
-    folder, files: [file, '/data/User/settings.json'], launches: [{ path: file, isDirectory: false }], content
+    folder, files: [file, '/data/User/settings.json', '/logs/format.log'], launches: [{ path: file, isDirectory: false }], content
   });
   await page.addInitScript(endpoint => {
     Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64' });
     const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.localLogs = [];
     window.__TAURI_INTERNALS__.invoke = async (cmd, args, opts) => {
+      if (cmd === 'log_create_logger' && args.name === 'format') {
+        window.formatLogger = args;
+        return 'test-format';
+      }
+      if (cmd === 'log_write' && args.loggerId === 'test-format') {
+        window.localLogs.push(args);
+        return;
+      }
       if (cmd === 'settings_get' && args.scope === 'user') {
-        return { '[typescript]': { 'editor.defaultFormatter': 'oxc.oxc-vscode' }, 'oxc.fmt.configPath': 'config/local.json',
+        return { '[typescript]': { 'editor.defaultFormatter': 'oxc.oxc-vscode', 'oxc.fmt.configPath': 'config/local.jsonc' }, 'oxc.fmt.configPath': 'config/local.json',
           'editor.defaultFormatter': 'oxc.oxc-vscode', 'editor.formatOnSave': true, 'files.autoSave': 'off',
           'json.format.enable': true, 'oxc.fmt.disableNestedConfig': true };
       }
@@ -135,6 +144,7 @@ test('Format Selection uses the requested provider and sends a zero-based range'
   expect(formatLog.join('\n')).toContain('kind=selection');
   expect(formatLog.join('\n')).toContain('result=applied');
   expect(requests[0]).toMatchObject({ type: 'provideRangeFormatting', providerId: 17,
+    text: content, scopedSettings: { 'oxc.fmt.configPath': 'config/local.jsonc', 'oxc.fmt.disableNestedConfig': true },
     range: { start: { line: 0, character: 0 }, end: { line: 0, character: content.length } } });
 }, 10000);
 
@@ -167,6 +177,29 @@ test('the Linux format shortcut reaches the default formatter when editing text'
   await page.waitForFunction(() => window.__sidex_editorService.activeTextEditorControl.getValue() === 'let x = 1;', null, { timeout: 4500 });
   expect(requests.map(r => r.providerId)).toEqual([17]);
 }, 8000);
+
+test('provider commands return edits without applying them and persist an independent result for each request', async () => {
+  const result = await page.evaluate(async text => {
+    const model = window.__sidex_editorService.activeTextEditorControl.getModel();
+    model.setValue(text);
+    const result = await Promise.all([0, 1].map(() => window.__sidex_commandService.executeCommand('_executeFormatDocumentProvider', model.uri)));
+    return { count: result.filter(edits => edits?.length).length, text: model.getValue() };
+  }, content);
+  expect(result).toEqual({ count: 2, text: content });
+  await page.waitForFunction(() => window.localLogs.filter(e => e.message.includes('result=provided')).length === 2, null, { timeout: 3000 });
+  const { logs, logger } = await page.evaluate(() => ({ logs: window.localLogs, logger: window.formatLogger }));
+  expect(logger).toMatchObject({ filepath: '/logs/format.log', rotating: true });
+  expect(logs.some(e => e.level === 2 && e.message.includes('result=applied') && e.message.includes('requestedConfigPath="config/local.jsonc"'))).toBe(true);
+  expect(logs.some(e => e.level === 4 && e.message.includes('result=failed'))).toBe(true);
+  expect(JSON.stringify(logs)).not.toContain(content);
+  expect(JSON.stringify(logs)).not.toContain('Formatting service offline');
+}, 10000);
+
+test('open log command opens the same file used by the local writer', async () => {
+  await page.evaluate(() => window.__sidex_commandService.executeCommand('sidex.format.openLog'));
+  await page.locator('.tab.active').filter({ hasText: 'format.log' }).first().waitFor({ timeout: 4000 });
+  expect(await page.evaluate(() => window.__sidex_editorService.activeTextEditorControl.getModel().uri.fsPath)).toBe('/logs/format.log');
+}, 10000);
 
 test('user settings use the profile path and stay out of the external Oxc host', async () => {
   requests.length = 0;

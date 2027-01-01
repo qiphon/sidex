@@ -12,12 +12,23 @@ use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 const RUN_CLI: &str = r#"
     import { Console } from "node:console";
     import { pathToFileURL } from "node:url";
+    const [workspace] = process.argv.splice(2, 1);
+    process.chdir(workspace);
     process.stdout.write = process.stderr.write.bind(process.stderr);
     globalThis.console = new Console(process.stderr);
     await import(pathToFileURL(process.argv[1]).href);
 "#;
 
 fn resolve_config(root: &Path, file: &Path, value: &str) -> Result<PathBuf, String> {
+    if value.starts_with("file:") {
+        return url::Url::parse(value)
+            .ok()
+            .filter(|uri| {
+                uri.host_str().is_none() && uri.query().is_none() && uri.fragment().is_none()
+            })
+            .and_then(|uri| uri.to_file_path().ok())
+            .ok_or_else(|| "Expected a local file URI for the Oxfmt configuration".to_owned());
+    }
     let path = Path::new(value);
     for prefix in ["~", "${userHome}"] {
         if let Ok(rest) = path.strip_prefix(prefix) {
@@ -40,18 +51,46 @@ pub struct FormattedDocument {
 }
 
 #[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FormatFailure {
+    InvalidWorkspace,
+    InvalidConfigPath,
+    ConfigNotFound,
+    RuntimeUnavailable,
+    FormatterFailed,
+    Timeout,
+    Io,
+    InvalidOutput,
+}
+
+#[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormatError {
     pub message: String,
     pub config_path: Option<PathBuf>,
+    pub reason: FormatFailure,
 }
 
+impl FormatError {
+    fn new(reason: FormatFailure, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            config_path: None,
+            reason,
+        }
+    }
+}
+
+// Tauri resolves the bundled Bun runtime and CLI before calling format_document.
 impl From<String> for FormatError {
     fn from(message: String) -> Self {
-        Self {
-            message,
-            config_path: None,
-        }
+        Self::new(FormatFailure::RuntimeUnavailable, message)
+    }
+}
+
+impl From<std::io::Error> for FormatError {
+    fn from(error: std::io::Error) -> Self {
+        Self::new(FormatFailure::Io, error.to_string())
     }
 }
 
@@ -81,15 +120,17 @@ pub async fn format_document(
     disable_nested_config: bool,
 ) -> Result<FormattedDocument, FormatError> {
     if !root.is_absolute() || !file.is_absolute() || !file.starts_with(root) {
-        return Err("Expected an absolute file path in the Oxfmt workspace"
-            .to_string()
-            .into());
+        return Err(FormatError::new(
+            FormatFailure::InvalidWorkspace,
+            "Expected an absolute file path in the Oxfmt workspace",
+        ));
     }
     let explicit = config_path
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|value| resolve_config(root, file, value))
-        .transpose()?;
+        .transpose()
+        .map_err(|message| FormatError::new(FormatFailure::InvalidConfigPath, message))?;
     let config_path = explicit.clone().or_else(|| {
         discover_config(if disable_nested_config {
             root
@@ -112,9 +153,9 @@ pub async fn format_document(
             formatted,
             config_path,
         }),
-        Err(message) => Err(FormatError {
-            message,
+        Err(error) => Err(FormatError {
             config_path,
+            ..error
         }),
     }
 }
@@ -127,26 +168,36 @@ async fn run_cli(
     text: &str,
     config_path: Option<&Path>,
     disable_nested_config: bool,
-) -> Result<String, String> {
+) -> Result<String, FormatError> {
+    // Start Bun outside the project: bunfig.toml preloads run before RUN_CLI
+    // and can even prepend text to the formatted document. Restore the project
+    // cwd inside the wrapper so Oxfmt still resolves config and ignores there.
+    let cli = std::path::absolute(cli)?;
     let mut command = Command::new(bun);
     command
-        .current_dir(root)
-        .args(["--no-install", "--eval", RUN_CLI])
-        .arg(cli)
+        .current_dir(
+            cli.parent()
+                .ok_or_else(|| "Invalid Oxfmt CLI path".to_string())?,
+        )
+        .env_remove("VP_VERSION") // The standalone CLI must not use Vite Plus config mode.
+        .args(["--no-install", "--no-env-file", "--eval", RUN_CLI])
+        .arg(&cli)
+        .arg(root)
         .arg("--stdin-filepath")
         .arg(file)
         .arg("--threads=1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        // Diagnostics may include source excerpts or output from a project script.
+        .stderr(Stdio::null())
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
     if let Some(config) = config_path {
         if !config.is_file() {
-            return Err(format!(
-                "Oxfmt configuration not found at {}",
-                config.display()
+            return Err(FormatError::new(
+                FormatFailure::ConfigNotFound,
+                format!("Oxfmt configuration not found at {}", config.display()),
             ));
         }
         command.arg("--config").arg(config);
@@ -158,27 +209,35 @@ async fn run_cli(
     let mut child = command
         .spawn()
         .map_err(|e| format!("Cannot start Oxfmt: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("Oxfmt stdin unavailable")?;
-    // Drain output concurrently, including errors emitted before the CLI reads stdin.
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| FormatError::new(FormatFailure::Io, "Oxfmt stdin unavailable"))?;
+    // Drain stdout while sending the document in case either pipe fills.
     let (sent, output) = timeout(Duration::from_secs(15), async {
         let send = async move { stdin.write_all(text.as_bytes()).await };
         tokio::join!(send, child.wait_with_output())
     })
     .await
-    .map_err(|_| "Oxfmt timed out after 15 seconds")?;
-    let output = output.map_err(|e| e.to_string())?;
+    .map_err(|_| FormatError::new(FormatFailure::Timeout, "Oxfmt timed out after 15 seconds"))?;
+    let output = output?;
     if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr);
-        return Err(if error.trim().is_empty() {
-            format!("Oxfmt exited with {}", output.status)
-        } else {
-            error.trim().to_owned()
-        });
+        return Err(FormatError::new(
+            FormatFailure::FormatterFailed,
+            format!(
+                "Oxfmt exited with {}. Check the configuration and document syntax.",
+                output.status
+            ),
+        ));
     }
-    sent.map_err(|e| format!("Cannot send document to Oxfmt: {e}"))?;
-    let formatted = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
+    sent?;
+    let formatted = String::from_utf8(output.stdout)
+        .map_err(|_| FormatError::new(FormatFailure::InvalidOutput, "Oxfmt output is not UTF-8"))?;
     if formatted.trim().is_empty() && !text.trim().is_empty() {
-        return Err("Oxfmt returned an empty document".into());
+        return Err(FormatError::new(
+            FormatFailure::InvalidOutput,
+            "Oxfmt returned an empty document",
+        ));
     }
     Ok(formatted)
 }

@@ -60,3 +60,136 @@ async fn format_dirty_buffer_with_discovered_and_explicit_config() {
     assert_eq!(fs::read_to_string(file).unwrap(), saved);
     fs::remove_dir_all(root).unwrap();
 }
+
+struct ExternalConfig {
+    root: std::path::PathBuf,
+    config: std::path::PathBuf,
+    file: std::path::PathBuf,
+}
+
+impl ExternalConfig {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("sidex-oxfmt-{label}-{}", std::process::id()));
+        let root = dir.join("repo");
+        let file = root.join("src/main.ts");
+        let config = dir.join("外部 #1/.oxfmtrc.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, r#"{"semi":false, "singleQuote":true}"#).unwrap();
+        fs::write(root.join("src/.oxfmtrc.json"), r#"{"semi":true}"#).unwrap();
+        Self { root, config, file }
+    }
+
+    async fn format(
+        &self,
+        path: &str,
+        disable_nested: bool,
+    ) -> Result<sidex_lsp::oxfmt::FormattedDocument, sidex_lsp::oxfmt::FormatError> {
+        let cli =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules/oxfmt/dist/cli.js");
+        let bun = std::env::var("SIDEX_TEST_BUN_BINARY").unwrap_or_else(|_| "bun".into());
+        format_document(
+            &bun,
+            &cli,
+            &self.root,
+            &self.file,
+            "const s=\"ok\"",
+            Some(path),
+            disable_nested,
+        )
+        .await
+    }
+}
+
+impl Drop for ExternalConfig {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.root.parent().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn explicit_external_config_is_reloaded_and_accepts_file_uris() {
+    let fixture = ExternalConfig::new("uri");
+    let path = fixture.config.to_str().unwrap();
+    let uri = url::Url::from_file_path(&fixture.config).unwrap();
+    for value in [path, uri.as_str()] {
+        let result = fixture.format(value, false).await.unwrap();
+        assert_eq!(result.formatted, "const s = 'ok'\n");
+        assert_eq!(result.config_path.as_ref(), Some(&fixture.config));
+    }
+    fs::write(&fixture.config, r#"{"semi":true,"singleQuote":true}"#).unwrap();
+    let updated = fixture.format(uri.as_str(), true).await.unwrap();
+    assert_eq!(updated.formatted, "const s = 'ok';\n");
+    fs::remove_file(&fixture.config).unwrap();
+    let missing = fixture.format(uri.as_str(), true).await.unwrap_err();
+    assert_eq!(missing.config_path, Some(fixture.config.clone()));
+    assert_eq!(
+        serde_json::to_value(missing).unwrap()["reason"],
+        "config-not-found"
+    );
+}
+
+#[tokio::test]
+async fn failures_have_stable_reason_codes_and_never_embed_stderr_or_source() {
+    let fixture = ExternalConfig::new("errors");
+    let config = fixture.config.with_file_name("bad.ts");
+    fs::write(&config, "throw Error('private-cli-stderr')").unwrap();
+    let error = fixture
+        .format(config.to_str().unwrap(), true)
+        .await
+        .unwrap_err();
+    let failure = serde_json::to_value(error).unwrap();
+    assert_eq!(failure["reason"], "formatter-failed");
+    assert_eq!(failure["configPath"], config.to_str().unwrap());
+    assert!(!failure.to_string().contains("private-cli-stderr"));
+    let invalid = fixture
+        .format("file://server/invalid.json", false)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        serde_json::to_value(invalid).unwrap()["reason"],
+        "invalid-config-path"
+    );
+}
+
+#[tokio::test]
+async fn project_preload_cannot_replace_the_external_formatter_or_its_output() {
+    let fixture = ExternalConfig::new("preload");
+    fs::write(
+        fixture.root.join("bunfig.toml"),
+        "preload = [\"./preload.ts\"]",
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.join("preload.ts"),
+        "console.log('unexpected preload');",
+    )
+    .unwrap();
+    let report = fixture
+        .format(fixture.config.to_str().unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(report.formatted, "const s = 'ok'\n");
+    assert_eq!(report.config_path, Some(fixture.config.clone()));
+}
+
+#[tokio::test]
+async fn external_typescript_config_loads_from_workspace_cwd_without_project_vite_mode() {
+    let fixture = ExternalConfig::new("vite");
+    fs::write(fixture.root.join(".env"), "VP_VERSION=0.1.0\n").unwrap();
+    let config = fixture.config.with_file_name("rules.ts");
+    fs::write(
+        &config,
+        r"
+        import path from 'node:path';
+        export default { semi: false, singleQuote: path.basename(process.cwd()) === 'repo' };
+    ",
+    )
+    .unwrap();
+    let report = fixture
+        .format(config.to_str().unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(report.formatted, "const s = 'ok'\n");
+    assert_eq!(report.config_path, Some(config));
+}

@@ -20,6 +20,7 @@ import { IEditorService } from '../../../services/editor/common/editorService.js
 import { AuthenticationSession, AuthenticationSessionsChangeEvent, IAuthenticationService } from '../../../services/authentication/common/authentication.js';
 import { ISCMProvider, ISCMResource, ISCMResourceGroup, ISCMService } from '../../scm/common/scm.js';
 import { ISidexChatService } from '../../sidexChat/browser/sidexChatService.js';
+import { cellStatus } from '../../notebook/common/cellStatus.js';
 import { serverHttpUrl } from '../../sidexChat/browser/localServer.js';
 
 interface Changes {
@@ -34,9 +35,19 @@ interface Review {
 	threads: { uri: string; range?: { start: { line: number } }; comments: { text: string; author: string }[] }[];
 }
 interface ModelRequest {
-	kind: 'modelRequest' | 'authRequest'; provider?: string; scopes?: string[]; id: number; caller?: string; model?: string; messages?: { role: string; content: string }[];
+	kind: 'modelRequest' | 'authRequest' | 'toolRequest'; name?: string; detail?: string; provider?: string; scopes?: string[]; id: number; caller?: string; model?: string; messages?: { role: string; content: string }[];
 }
-export type ProviderEvent = Changes | Review | ModelRequest |
+interface DiscoveryProvider {
+	kind: 'timeline' | 'mcp'; key: string; label: string; schemes?: string[];
+}
+interface HistoryEntry {
+	label?: string; resourceUri?: string; timestamp: number; description?: string; handle?: number;
+}
+interface ServerInfo {
+	label: string; transport: string; version?: string; handle: number;
+}
+export type ProviderEvent = Changes | Review | ModelRequest | DiscoveryProvider |
+	{ kind: 'cellStatus'; key: string; notebookType: string } |
 	{ kind: 'auth'; key: string; id: string; label: string; multiple: boolean } |
 	{ kind: 'remove' | 'sessionsChanged' | 'kernel'; key: string } | { kind: 'modelCancel'; id: number };
 
@@ -71,6 +82,18 @@ export class WorkbenchProviders extends Disposable {
 		const bridge = this;
 		this._register(registerAction2(class extends Action2 {
 			constructor() {
+				super({ id: 'sidex.timeline.show', title: localize2('extensionTimeline', 'Timeline: Show Extension History'), f1: true });
+			}
+			run() { return bridge.showTimeline(); }
+		}));
+		this._register(registerAction2(class extends Action2 {
+			constructor() {
+				super({ id: 'sidex.mcp.show', title: localize2('extensionMcp', 'MCP: Inspect Extension Servers'), f1: true });
+			}
+			run() { return bridge.showMcp(); }
+		}));
+		this._register(registerAction2(class extends Action2 {
+			constructor() {
 				super({ id: 'sidex.comments.show', title: localize2('reviewThreads', 'Comments: Show Extension Review Threads'), f1: true });
 			}
 			run() { return bridge.showComments(); }
@@ -98,6 +121,12 @@ export class WorkbenchProviders extends Disposable {
 				this.records.get(event.key)?.dispose();
 				this.records.delete(event.key);
 				break;
+			case 'cellStatus':
+				if (event.notebookType === 'jupyter-notebook') {
+					this.records.get(event.key)?.dispose();
+					this.records.set(event.key, cellStatus.register(event.key, this.request));
+				}
+				break;
 			case 'scm':
 				if (!this.records.has(event.key)) { this.registerRepository(event); }
 				this.repositories.get(event.key)?.(event);
@@ -113,6 +142,7 @@ export class WorkbenchProviders extends Disposable {
 				this.records.set(event.key, toDisposable(() => { this.reviews.delete(event.key); this.updateComments(); }));
 				this.updateComments();
 				break;
+			case 'toolRequest':
 			case 'authRequest':
 			case 'modelRequest':
 				void this.modelRequest(event);
@@ -131,7 +161,14 @@ export class WorkbenchProviders extends Disposable {
 			const { chat, dialog, config } = this.instantiation.invokeFunction(a => ({
 				chat: a.get(ISidexChatService), dialog: a.get(IDialogService), config: a.get(IConfigurationService)
 			}));
-			if (event.kind === 'authRequest') {
+			if (event.kind === 'toolRequest') {
+				const { confirmed } = await dialog.confirm({
+					message: '允许扩展调用 ' + event.name + '？',
+					detail: (event.caller || '未识别的扩展') + ' → ' + (event.provider || '未识别的扩展') + '\n' + event.detail,
+					primaryButton: '仅允许这一次'
+				});
+				reply.value = confirmed;
+			} else if (event.kind === 'authRequest') {
 				const { confirmed } = await dialog.confirm({
 					message: '允许扩展访问账户凭据？',
 					detail: (event.caller || '未识别的扩展') + ' 请求访问 ' + event.provider + ' 的会话。权限范围 ' +
@@ -211,6 +248,50 @@ export class WorkbenchProviders extends Disposable {
 		if (choice) {
 			await this.editorService.openEditor({ resource: choice.t.uri, options: { selection: { startLineNumber: choice.t.line, startColumn: 1 } } });
 		}
+	}
+
+	private async showTimeline() {
+		const { quick, dialog } = this.instantiation.invokeFunction(a => ({ quick: a.get(IQuickInputService), dialog: a.get(IDialogService) }));
+		const resource = this.editorService.activeEditor?.resource;
+		const entries = await this.request({ op: 'discover', kind: 'timeline' }) as DiscoveryProvider[];
+		const providers = entries.filter(p => !p.schemes || (resource && (p.schemes.includes('*') || p.schemes.includes(resource.scheme))));
+		if (!providers.length) { return dialog.info('没有可用于当前文件或工作区的扩展时间线。'); }
+		const provider = providers.length === 1 ? providers[0] : await quick.pick(providers, { placeHolder: '选择时间线' });
+		if (!provider) { return; }
+		const { key } = provider;
+		let cursor: string | undefined;
+		while (true) {
+			const page = await this.request({ op: 'timeline', key, uri: resource?.toString(), cursor }) as { items: HistoryEntry[]; cursor?: string };
+			const items = page.items.map(item => ({
+				label: item.label || item.resourceUri || provider.label,
+				description: new Date(item.timestamp).toLocaleString(), detail: item.description, item
+			}));
+			const picks = page.cursor && page.cursor !== cursor ? [...items, { label: '下一页', item: undefined }] : items;
+			if (!picks.length) { return dialog.info('没有更多历史记录。'); }
+			const choice = await quick.pick(picks, { placeHolder: provider.label, matchOnDetail: true });
+			if (!choice) { return; }
+			if (!choice.item) { cursor = page.cursor; continue; }
+			const { handle, resourceUri } = choice.item;
+			if (handle !== undefined) { await this.request({ op: 'timelineOpen', key, handle }); }
+			else if (resourceUri) { await this.editorService.openEditor({ resource: URI.parse(resourceUri) }); }
+			else { await dialog.info(choice.label, choice.item.description); }
+			return;
+		}
+	}
+
+	private async showMcp() {
+		const { quick, dialog } = this.instantiation.invokeFunction(a => ({ quick: a.get(IQuickInputService), dialog: a.get(IDialogService) }));
+		const providers = await this.request({ op: 'discover', kind: 'mcp' }) as DiscoveryProvider[];
+		if (!providers.length) { return dialog.info('没有提供 MCP 服务器的扩展。'); }
+		const provider = providers.length === 1 ? providers[0] : await quick.pick(providers, { placeHolder: '选择 MCP 扩展' });
+		if (!provider) { return; }
+		const { key } = provider;
+		const servers = await this.request({ op: 'mcp', key }) as ServerInfo[];
+		if (!servers.length) { return dialog.info('此扩展未提供 MCP 服务器。'); }
+		const choice = await quick.pick(servers.map(s => ({ ...s, description: s.transport })), { placeHolder: '选择服务器以请求扩展解析配置' });
+		if (!choice) { return; }
+		const info = await this.request({ op: 'mcpResolve', key, handle: choice.handle }) as ServerInfo;
+		await dialog.info(info.label, [provider.label, info.transport, info.version].filter(Boolean).join(' · '));
 	}
 
 	private registerRepository(data: Changes) {

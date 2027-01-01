@@ -21,11 +21,13 @@ import { IMarkerService, MarkerSeverity } from '../../../../platform/markers/com
 import type { IMarkerData } from '../../../../platform/markers/common/markers.js';
 import { IBulkEditService, ResourceFileEdit, ResourceTextEdit } from '../../../../editor/browser/services/bulkEditService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
-import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+import { ConfigurationScope, Extensions as ConfigurationExtensions, IConfigurationRegistry } from '../../../../platform/configuration/common/configurationRegistry.js';
+import { ConfigurationTarget, IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { columnToEditorGroup, editorGroupToColumn } from '../../../services/editor/common/editorGroupColumn.js';
 import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IUserActivityService } from '../../../services/userActivity/common/userActivityService.js';
 import { WorkbenchProviders, type ProviderEvent } from './workbenchProviders.js';
+import { IEnvironmentVariableService } from '../../terminal/common/environmentVariable.js';
 import { DesktopTerminalBridge } from './desktopTerminalBridge.js';
 import { ExtensionExecutionBridge } from './extensionExecutionBridge.js';
 import { ExtensionEditorTabs } from './extensionEditorTabs.js';
@@ -33,7 +35,7 @@ import { ExtensionQuickInputs } from './tauriExtensionQuickInput.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { ILanguageConfigurationService } from '../../../../editor/common/languages/languageConfigurationRegistry.js';
 import type { LanguageConfiguration } from '../../../../editor/common/languages/languageConfiguration.js';
-import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
+import { IWorkspaceContextService, WorkbenchState } from '../../../../platform/workspace/common/workspace.js';
 import { IStatusbarService, StatusbarAlignment } from '../../../services/statusbar/browser/statusbar.js';
 import type { IStatusbarEntryAccessor } from '../../../services/statusbar/browser/statusbar.js';
 import { EndOfLineSequence, type ITextModel } from '../../../../editor/common/model.js';
@@ -127,6 +129,10 @@ import { IWebviewService } from '../../webview/browser/webview.js';
 import { ICodeEditorService } from '../../../../editor/browser/services/codeEditorService.js';
 import { getCodeEditor, type ICodeEditor } from '../../../../editor/browser/editorBrowser.js';
 import { registerTypescriptCallHierarchy } from './typescriptCallHierarchy.js';
+import { IThemeService } from '../../../../platform/theme/common/themeService.js';
+import { IWorkspaceTrustManagementService } from '../../../../platform/workspace/common/workspaceTrust.js';
+import { IUserDataProfileService } from '../../../services/userDataProfile/common/userDataProfile.js';
+import { resolveTransferFile } from './desktopTransferProviders.js';
 import { registerDesktopLanguageProvider } from './desktopLanguageProviders.js';
 
 
@@ -281,6 +287,10 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		@IConfigurationService private readonly configurationService: IConfigurationService,
 		@IQuickInputService private readonly quickInputService: IQuickInputService,
 		@ILanguageConfigurationService private readonly langConfigService: ILanguageConfigurationService,
+		@IEnvironmentVariableService private readonly environmentVariableService: IEnvironmentVariableService,
+		@IThemeService private readonly themeService: IThemeService,
+		@IWorkspaceTrustManagementService private readonly workspaceTrustManagementService: IWorkspaceTrustManagementService,
+		@IUserDataProfileService private readonly userDataProfileService: IUserDataProfileService,
 		@IWorkspaceContextService private readonly workspaceContextService: IWorkspaceContextService,
 		@IStatusbarService private readonly statusbarService: IStatusbarService,
 		@ITerminalService private readonly terminalService: ITerminalService,
@@ -1495,6 +1505,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				}
 				break;
 			case 'executeWorkbenchCommand':
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
 				this._onExecuteWorkbenchCommand(msg.reqId, msg.command, msg.args);
 				break;
 			case 'diagnosticsChanged':
@@ -1609,6 +1620,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			case 'progress':
 				this._onProgress(msg);
 				break;
+			case 'terminalEnvironment':
+				if (msg.windowId && msg.windowId === this._tabGroups?.windowId) {
+					DesktopTerminalBridge.acceptEnvironment(this.environmentVariableService, msg);
+				}
+				break;
 			case 'terminalPtyData':
 			case 'terminalPtyExit':
 				if (!msg.windowId || msg.windowId === this._tabGroups?.windowId) { this._terminalBridge?.ptyMessage(msg); }
@@ -1701,6 +1717,22 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			case 'registerLanguageModelTool':
 				this.logService.info(`[ExtHost] registerLanguageModelTool: ${msg.name}`);
 				break;
+			case 'resolveTransferFile':
+			case 'updateConfiguration': {
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
+				const socket = this._ws;
+				const reply = (value: unknown) => {
+					if (socket === this._ws) {
+						this._send({ id: this._nextId(), type: 'messageResponse', params: { requestId: msg.requestId, value } });
+					}
+				};
+				if (msg.type === 'resolveTransferFile') {
+					void resolveTransferFile(msg.id).then(reply, () => reply(undefined));
+					break;
+				}
+				void this._updateExtensionConfiguration(msg).then(() => reply(true), () => reply({ error: 'Cannot update this setting.' }));
+				break;
+			}
 			case 'tryEditorEdit':
 			case 'tryInsertSnippet': {
 				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
@@ -2399,7 +2431,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			return all.length ? all as LanguageSelector : '*';
 		};
 
-		for (const kind of ['inlineCompletion', 'callHierarchy', 'typeHierarchy'] as const) {
+		for (const kind of ['inlineCompletion', 'callHierarchy', 'typeHierarchy', 'onTypeFormatting', 'workspaceSymbol',
+			'signatureHelp', 'linkedEditing', 'semanticTokens', 'semanticTokensRange', 'evaluatableExpression', 'inlineValues',
+			'multiDocumentHighlight', 'documentPaste', 'documentDrop'] as const) {
 			for (const entry of normalizeProviders(caps[kind])) {
 				if (entry.providerId !== undefined) {
 					registrations.push(registerDesktopLanguageProvider(kind, entry, this.languageFeatures, (type, params) => this._request(type, params)));
@@ -2534,7 +2568,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			}
 		}
 
-		if (caps.signatureHelp) {
+		if (caps.signatureHelp && normalizeProviders(caps.signatureHelp).every(entry => entry.providerId === undefined)) {
 			registrations.push(
 				this.languageFeatures.signatureHelpProvider.register(selectors(caps.signatureHelp), {
 					signatureHelpTriggerCharacters: ['(', ','],
@@ -2601,7 +2635,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			);
 		}
 
-		if (caps.semanticTokens) {
+		if (caps.semanticTokens && normalizeProviders(caps.semanticTokens).every(entry => entry.providerId === undefined)) {
 			registrations.push(
 				this.languageFeatures.documentSemanticTokensProvider.register(selectors(caps.semanticTokens), {
 					getLegend: () => this._semanticTokensLegend,
@@ -2994,18 +3028,29 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		const version = model.getVersionId();
 		const stale = () => token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== version;
 		if (stale()) { return null; }
+		const requestId = generateUuid();
+		const languageId = model.getLanguageId();
+		const scope = { resource: model.uri, overrideIdentifier: languageId };
+		const settings = () => {
+			const path = this.configurationService.getValue<string | null>('oxc.fmt.configPath', scope);
+			return {
+				'oxc.fmt.configPath': path?.trim() || null,
+				'oxc.fmt.disableNestedConfig': this.configurationService.getValue<boolean>('oxc.fmt.disableNestedConfig', scope) === true
+			};
+		};
+		const cancel = () => this._send({ type: 'cancelFormatting', params: { requestId, windowId: this._tabGroups?.windowId } });
+		const listener = token.onCancellationRequested(cancel);
 		try {
-			if (formatter.extensionId?.toLowerCase() === 'oxc.oxc-vscode') {
-				// Log the same folder settings sent by _sendExtensionSettings. The
-				// external extension does not return its resolved filesystem path.
-				const scope = { resource: model.uri };
+			const scopedSettings = formatter.extensionId?.toLowerCase() === 'oxc.oxc-vscode' ? settings() : undefined;
+			if (scopedSettings) {
+				// External formatters report no resolved path. Only claim the setting we supplied.
 				reportFormatDetails(token, {
-					source: 'extension-setting',
-					configPath: this.configurationService.getValue<string | null>('oxc.fmt.configPath', scope) ?? null,
-					disableNestedConfig: this.configurationService.getValue<boolean>('oxc.fmt.disableNestedConfig', scope) ?? false
+					source: 'extension-setting', requestedConfigPath: scopedSettings['oxc.fmt.configPath'],
+					disableNestedConfig: scopedSettings['oxc.fmt.disableNestedConfig']
 				});
 			}
 			const result = await this._request<any[]>(range ? 'provideRangeFormatting' : 'provideFormatting', {
+				requestId, scopedSettings, windowId: this._tabGroups?.windowId, text: model.getValue(),
 				providerId: formatter.providerId,
 				extensionId: formatter.extensionId,
 				uri: model.uri.toString(),
@@ -3017,19 +3062,27 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					end: { line: range.endLineNumber - 1, character: range.endColumn - 1 },
 				},
 			});
-			if (stale() || !result?.length) { return null; }
-			if (result.some(edit => !isWireRange(edit?.range) || typeof edit.newText !== 'string')) {
+			if (stale() || languageId !== model.getLanguageId() || (scopedSettings && JSON.stringify(settings()) !== JSON.stringify(scopedSettings))) {
+				reportFormatDetails(token, { result: 'cancelled', reason: 'stale' });
+				return null;
+			}
+			if (!result) { return null; }
+			if (!Array.isArray(result) || result.some(edit => !isWireRange(edit?.range) || typeof edit.newText !== 'string')) {
 				throw new Error(localize('invalidFormatEdits', 'The formatter returned invalid text edits.'));
 			}
 			return result.map(e => ({ range: toVscRange(e.range), text: e.newText }));
 		} catch (error) {
-			reportFormatDetails(token, { result: stale() ? 'cancelled' : 'failed' });
+			const timeout = error instanceof Error && error.message.startsWith('ExtHost request') && error.message.includes('timed out');
+			if (timeout) { cancel(); }
+			reportFormatDetails(token, { result: stale() ? 'cancelled' : 'failed', reason: timeout ? 'timeout' : 'provider-error' });
 			if (!stale()) {
 				const name = formatter.displayName || formatter.extensionId || model.getLanguageId();
 				this.notificationService.error(localize('formatterFailed', 'Formatting with {0} failed: {1}', name,
 					error instanceof Error ? error.message : String(error)));
 			}
 			return null;
+		} finally {
+			listener.dispose();
 		}
 	}
 
@@ -3276,14 +3329,55 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._modelContentListeners.set(uri, disposable);
 	}
 
+	private async _updateExtensionConfiguration(msg: {
+		key: string; value?: unknown; resource?: string; target?: number; languageId?: string; overrideInLanguage?: boolean;
+	}): Promise<void> {
+		const { key, languageId } = msg;
+		if (typeof key !== 'string' || !key || /^telemetry(?:\.|$)/i.test(key) || (msg.target != null && ![1, 2, 3].includes(msg.target))) {
+			throw new Error('Invalid setting');
+		}
+		const resource = msg.resource ? URI.parse(msg.resource, true) : undefined;
+		const scope = Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).getConfigurationProperties()[key]?.scope;
+		const folderDefault = resource && this.workspaceContextService.getWorkbenchState() === WorkbenchState.WORKSPACE &&
+			(scope === ConfigurationScope.RESOURCE || scope === ConfigurationScope.LANGUAGE_OVERRIDABLE);
+		const target = msg.target === 1 ? ConfigurationTarget.USER :
+			msg.target === 3 || (msg.target == null && folderDefault) ? ConfigurationTarget.WORKSPACE_FOLDER : ConfigurationTarget.WORKSPACE;
+		if (target === ConfigurationTarget.WORKSPACE_FOLDER && (!resource || !this.workspaceContextService.getWorkspaceFolder(resource))) {
+			throw new Error('Unknown workspace folder');
+		}
+		const current = this.configurationService.inspect(key, { resource, overrideIdentifier: languageId });
+		const layer = target === ConfigurationTarget.USER ? current.user : target === ConfigurationTarget.WORKSPACE ? current.workspace : current.workspaceFolder;
+		const applyLanguage = msg.overrideInLanguage ?? (layer?.override !== undefined);
+		await this.configurationService.updateValue(key, msg.value, { resource, overrideIdentifier: applyLanguage ? languageId : undefined }, target, { donotNotifyError: true });
+		// Publish before resolving update(), including when the write was a no-op.
+		this._sendExtensionSettings();
+	}
+
 	private _syncActiveEditor(): void {
 		if (this._activeEditorSyncInitialized) {
 			return;
 		}
 		this._activeEditorSyncInitialized = true;
+		if (this.userDataProfileService?.onDidChangeCurrentProfile) {
+			this._register(this.userDataProfileService.onDidChangeCurrentProfile(() => {
+				if (this._connected) { this._sendWorkspaceFolders(); }
+			}));
+		}
+		if (this.themeService) {
+			this._register(this.themeService.onDidColorThemeChange(theme => {
+				if (this._connected) {
+					this._send({ type: 'colorThemeChanged', params: { kind: this._colorThemeKind(theme.type), windowId: this._tabGroups?.windowId } });
+				}
+			}));
+		}
+		if (this.workspaceTrustManagementService) {
+			this._register(this.workspaceTrustManagementService.onDidChangeTrust(() => {
+				if (this._connected) { this._sendWorkspaceFolders(); }
+			}));
+		}
 		this._register(this.workspaceContextService.onDidChangeWorkspaceFolders(() => this._sendWorkspaceFolders()));
-		this._register(this.configurationService.onDidChangeConfiguration(event => {
-			if (this._connected && (event.affectsConfiguration('python') || event.affectsConfiguration('python-envs') || event.affectsConfiguration('oxc.fmt') || event.affectsConfiguration('oxc.enable'))) {
+		this._register(this.configurationService.onDidChangeConfiguration(() => {
+			if (this._connected) {
 				this._sendExtensionSettings();
 			}
 		}));
@@ -3294,32 +3388,73 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}));
 	}
 
+	private _colorThemeKind(type?: string): number {
+		return type === 'light' ? 1 : type === 'hcDark' ? 3 : type === 'hcLight' ? 4 : 2;
+	}
+
 	private _sendWorkspaceFolders(): void {
 		// A workspaceContains activation can read settings as soon as initialize arrives.
 		this._sendExtensionSettings();
-		const workspaceFolders = this.workspaceContextService.getWorkspace().folders
-			.filter(folder => folder.uri.scheme === 'file').map(folder => folder.uri.fsPath);
-		this._send({ id: this._nextId(), type: 'initialize', params: { workspaceFolders } });
+		const workspace = this.workspaceContextService.getWorkspace();
+		const workspaceFolders = workspace.folders.filter(folder => folder.uri.scheme === 'file').map(folder => folder.uri.fsPath);
+		const profile = this.userDataProfileService?.currentProfile;
+		this._send({ id: this._nextId(), type: 'initialize', params: {
+			workspaceFolders, windowId: this._tabGroups?.windowId, workspaceId: workspace.id,
+			profileId: profile?.id, isDefaultProfile: profile?.isDefault,
+			...(this.environmentVariableService ? { environmentVariableCollections: DesktopTerminalBridge.environmentSnapshot(this.environmentVariableService) } : {}),
+			isTrusted: this.workspaceTrustManagementService?.isWorkspaceTrusted() ?? false
+		} });
 	}
 
 	private _sendExtensionSettings(): void {
-		const { user, workspace, workspaceFolder } = this.configurationService.keys();
-		// keys() has no resource argument, so folder-only settings must be collected separately.
-		const folderKeys = this.configurationService.getConfigurationData()?.folders.flatMap(([, model]) => model.keys) ?? [];
-		const keys = [...new Set([...user, ...workspace, ...workspaceFolder, ...folderKeys])]
-			.filter(key => key.startsWith('python.') || key.startsWith('python-envs.') ||
-				key.startsWith('oxc.fmt.') || key === 'oxc.enable' || key === 'oxc.enable.oxfmt');
+		const { default: registered, user, workspace, workspaceFolder, memory } = this.configurationService.keys();
+		const data = this.configurationService.getConfigurationData();
+		const folders = data?.folders.map(([, model]) => model) ?? [];
+		const registry = new Set(registered);
+		// Keep unregistered application data out of the worker. Python and Oxc
+		// can activate before their contribution points have been processed.
+		const allowed = (key: string) => !key.startsWith('[') && !/^telemetry(?:\.|$)/i.test(key) &&
+			(registry.has(key) || /^(python|python-envs|oxc)\./.test(key));
+		const keys = new Set([...user, ...workspace, ...workspaceFolder, ...memory ?? [], ...folders.flatMap(model => model.keys)].filter(allowed));
+		const languages = new Map<string, Set<string>>();
+		if (data) {
+			for (const model of [data.defaults, data.application, data.userLocal, data.userRemote, data.workspace, ...folders]) {
+				for (const override of model?.overrides ?? []) {
+					for (const id of override.identifiers) {
+						for (const key of override.keys.filter(allowed)) {
+							keys.add(key);
+							if (!languages.has(id)) { languages.set(id, new Set()); }
+							languages.get(id)!.add(key);
+						}
+					}
+				}
+			}
+		}
+		// Share defaults across folders. Only inspect resource-specific keys per folder.
+		const defaults = Object.fromEntries((data?.defaults?.keys ?? []).filter(allowed).map(key => [
+			key, key.split('.').reduce<unknown>((obj, part) => (obj as Record<string, unknown>)?.[part], data?.defaults.contents)
+		]));
 		const resources = this.workspaceContextService.getWorkspace().folders
 			.map(folder => folder.uri).filter(uri => uri.scheme === 'file');
 		const scopes = [undefined, ...resources].map(resource => ({
 			folder: resource?.fsPath,
-			settings: Object.fromEntries(keys.map(key => {
+			settings: Object.fromEntries([...keys].map(key => {
 				const { value, defaultValue, userValue, workspaceValue, workspaceFolderValue } =
 					this.configurationService.inspect(key, { resource });
 				return [key, { value, defaultValue, globalValue: userValue, workspaceValue, workspaceFolderValue }];
 			})),
+			languages: Object.fromEntries([...languages].map(([id, names]) => [id, Object.fromEntries([...names].map(key => {
+				const config = this.configurationService.inspect(key, { resource, overrideIdentifier: id });
+				return [key, {
+					value: config.value, defaultLanguageValue: config.default?.override, globalLanguageValue: config.user?.override,
+					workspaceLanguageValue: config.workspace?.override, workspaceFolderLanguageValue: config.workspaceFolder?.override
+				}];
+			}))])),
 		}));
-		this._send({ type: 'setConfiguration', params: { scopes } });
+		this._send({ type: 'setConfiguration', params: {
+			scopes, defaults, windowId: this._tabGroups?.windowId, colorThemeKind: this._colorThemeKind(this.themeService?.getColorTheme().type),
+			supportsConfigurationUpdate: typeof this.configurationService.updateValue === 'function'
+		} });
 	}
 
 	private _sendActiveEditor(): void {
@@ -3568,6 +3703,18 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}));
 		this._register(this.codeEditorService.onCodeEditorRemove(() => updateState()));
 		this._register(this.editorService.onDidActiveEditorChange(() => updateState()));
+		const syncViewColumns = () => {
+			if (!this._connected) { return; }
+			for (const pane of this.editorService.visibleEditorPanes) {
+				const editor = getCodeEditor(pane.getControl());
+				if (!editor || !this._trackedEditors.has(getEditorId(editor))) { continue; }
+				this._send({ type: 'editorPropertiesChanged', params: {
+					editorId: getEditorId(editor), viewColumn: editorGroupToColumn(this.editorGroupsService, pane.group) + 1
+				} });
+			}
+		};
+		this._register(this.editorGroupsService.onDidMoveGroup(syncViewColumns));
+		this._register(this.editorService.onDidVisibleEditorsChange(syncViewColumns));
 
 		updateState();
 	}

@@ -47,9 +47,14 @@ export class ExtensionTestBridge extends Disposable {
 			$runControllerTests: (requests: IStartControllerTests[], token: CancellationToken) => this.run(requests, token),
 			$startContinuousRun: (requests: ICallProfileRunHandler[], token: CancellationToken) => this.run(requests, token),
 			$cancelExtensionTestRun: (runId?: string, taskId?: string) => rpc.send({ action: 'cancelTests', runId, taskId }),
-			$disposeRun: (id: string) => this.runs.delete(id),
+			$disposeRun: (runId: string) => {
+				this.runs.delete(runId);
+				rpc.send({ action: 'disposeTestRun', runId });
+			},
+			$getCoverageDetails: (coverageId: string, testId: string | undefined, token: CancellationToken) =>
+				call({ action: 'coverageDetails', coverageId, testId }, token),
 			$publishTestResults: () => rpc.send({ action: 'completedTest' }),
-			$setDefaultRunProfiles: () => {},
+			$setDefaultRunProfiles: (defaults: Record<string, number[]>) => rpc.send({ action: 'defaultTestProfiles', defaults }),
 			$getCodeRelatedToTest: async () => [],
 			$getTestsRelatedToCode: async () => [],
 			$provideTestFollowups: async () => [],
@@ -145,9 +150,10 @@ export class ExtensionTestBridge extends Disposable {
 
 		const run = this.runs.get(runId);
 		if (!run?.tasks.has(taskId)) { return; }
-		if (testId && !run.known.has(testId)) {
+		for (const extId of testId ? [testId] : msg.coverage?.testIds ?? []) {
+			if (run.known.has(extId)) { continue; }
 			const chain: ITestItem.Serialized[] = [];
-			for (const part of TestId.fromString(testId).idsToRoot()) {
+			for (const part of TestId.fromString(extId).idsToRoot()) {
 				const key = part.toString();
 				const entry = this.controllers.get(id)?.items.get(key);
 				if (!entry) { return; }
@@ -157,6 +163,7 @@ export class ExtensionTestBridge extends Disposable {
 			this.service.$addTestsToRun(id, runId, chain);
 			for (const entry of chain) { run.known.add(entry.extId); }
 		}
+		if (action === 'testCoverage') { this.service.$appendCoverage(runId, taskId, msg.coverage); }
 		if (action === 'testState') {
 			if (msg.messages?.length) { this.service.$appendTestMessagesInRun(runId, taskId, testId, msg.messages); }
 			this.service.$updateTestStateInRun(runId, taskId, testId, msg.state, msg.duration);

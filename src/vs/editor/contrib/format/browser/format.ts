@@ -5,7 +5,7 @@
 
 import { asArray, isNonEmptyArray } from '../../../../base/common/arrays.js';
 import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
-import { onUnexpectedExternalError } from '../../../../base/common/errors.js';
+import { isCancellationError, onUnexpectedExternalError } from '../../../../base/common/errors.js';
 import { Iterable } from '../../../../base/common/iterator.js';
 import { IDisposable, IReference } from '../../../../base/common/lifecycle.js';
 import { LinkedList } from '../../../../base/common/linkedList.js';
@@ -31,7 +31,7 @@ import {
 } from '../../../common/languages.js';
 import { IEditorWorkerService } from '../../../common/services/editorWorker.js';
 import { IResolvedTextEditorModel, ITextModelService } from '../../../common/services/resolverService.js';
-import { startFormatLog } from './formatLog.js';
+import { formatAborted, startFormatLog } from './formatLog.js';
 import { FormattingEdit } from './formattingEdit.js';
 import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
 import { ExtensionIdentifierSet } from '../../../../platform/extensions/common/extensions.js';
@@ -153,7 +153,7 @@ export async function formatDocumentRangesWithSelectedProvider(
 			userGesture
 		);
 	} else {
-		logService.info(`[SideX-Format] kind=selection language=${model.getLanguageId()} result=skipped reason=no-provider-selected`);
+		startFormatLog(logService, model, undefined, 'selection', CancellationToken.None)('skipped');
 	}
 }
 
@@ -238,7 +238,7 @@ async function computeRangeEdits(
 		rawEditsList.push(result);
 	} else {
 		for (const range of ranges) {
-			if (token.isCancellationRequested) {
+			if (formatAborted(token)) {
 				return undefined;
 			}
 			rawEditsList.push(await computeEdits(range));
@@ -246,7 +246,7 @@ async function computeRangeEdits(
 
 		for (let i = 0; i < ranges.length; ++i) {
 			for (let j = i + 1; j < ranges.length; ++j) {
-				if (token.isCancellationRequested) {
+				if (formatAborted(token)) {
 					return undefined;
 				}
 				if (hasIntersectingEdit(rawEditsList[i], rawEditsList[j])) {
@@ -268,7 +268,7 @@ async function computeRangeEdits(
 	}
 
 	for (const rawEdits of rawEditsList) {
-		if (token.isCancellationRequested) {
+		if (formatAborted(token)) {
 			return undefined;
 		}
 		const minimalEdits = await workerService.computeMoreMinimalEdits(model.uri, rawEdits);
@@ -301,7 +301,7 @@ export async function formatDocumentWithSelectedProvider(
 		progress.report(selected);
 		await instaService.invokeFunction(formatDocumentWithProvider, selected, editorOrModel, mode, token, userGesture);
 	} else {
-		logService.info(`[SideX-Format] kind=document language=${model.getLanguageId()} result=skipped reason=no-provider-selected`);
+		startFormatLog(logService, model, undefined, 'document', CancellationToken.None)('skipped');
 	}
 }
 
@@ -360,7 +360,7 @@ async function runFormatter(
 			finish('cancelled');
 			return true;
 		}
-		if (!edits?.length) {
+		if (formatAborted(cts.token) || !edits?.length) {
 			finish('unchanged');
 			return false;
 		}
@@ -371,7 +371,7 @@ async function runFormatter(
 		accessibilitySignalService.playSignal(AccessibilitySignal.format, { userGesture });
 		return true;
 	} catch (error) {
-		finish(cts.token.isCancellationRequested ? 'cancelled' : 'failed');
+		finish(cts.token.isCancellationRequested || isCancellationError(error) ? 'cancelled' : 'failed');
 		throw error;
 	}
 }
@@ -419,6 +419,28 @@ function applyFormattingEdits(
 	}
 }
 
+// Provider commands return edits to their caller. Only the editor can report them as applied.
+// Give every call its own token, even if multiple callers passed CancellationToken.None.
+async function collectFormatEdits(
+	model: ITextModel, provider: Parameters<typeof startFormatLog>[2], kind: Parameters<typeof startFormatLog>[3],
+	parent: CancellationToken, provide: (token: CancellationToken) => PromiseLike<TextEdit[] | undefined | null> | TextEdit[] | undefined | null
+): Promise<TextEdit[] | undefined> {
+	const source = new CancellationTokenSource(parent);
+	const finish = startFormatLog(undefined, model, provider, kind, source.token);
+	try {
+		const edits = await provide(source.token);
+		const aborted = formatAborted(source.token);
+		finish(source.token.isCancellationRequested ? 'cancelled' : edits?.length ? 'provided' : 'unchanged', aborted ? 0 : edits?.length);
+		return aborted ? undefined : edits ?? undefined;
+	} catch (error) {
+		finish(source.token.isCancellationRequested || isCancellationError(error) ? 'cancelled' : 'failed');
+		onUnexpectedExternalError(error);
+		return undefined;
+	} finally {
+		source.dispose();
+	}
+}
+
 export async function getDocumentRangeFormattingEditsUntilResult(
 	workerService: IEditorWorkerService,
 	languageFeaturesService: ILanguageFeaturesService,
@@ -428,10 +450,11 @@ export async function getDocumentRangeFormattingEditsUntilResult(
 	token: CancellationToken
 ): Promise<TextEdit[] | undefined> {
 	const providers = languageFeaturesService.documentRangeFormattingEditProvider.ordered(model);
+	if (!providers.length) { startFormatLog(undefined, model, undefined, 'selection', CancellationToken.None)('skipped'); }
 	for (const provider of providers) {
-		const rawEdits = await Promise.resolve(
-			provider.provideDocumentRangeFormattingEdits(model, range, options, token)
-		).catch(onUnexpectedExternalError);
+		const rawEdits = await collectFormatEdits(model, provider, 'selection', token, request =>
+			provider.provideDocumentRangeFormattingEdits(model, range, options, request)
+		);
 		if (isNonEmptyArray(rawEdits)) {
 			return await workerService.computeMoreMinimalEdits(model.uri, rawEdits);
 		}
@@ -451,9 +474,10 @@ export async function getDocumentFormattingEditsUntilResult(
 		languageFeaturesService.documentRangeFormattingEditProvider,
 		model
 	);
+	if (!providers.length) { startFormatLog(undefined, model, undefined, 'document', CancellationToken.None)('skipped'); }
 	for (const provider of providers) {
-		const rawEdits = await Promise.resolve(provider.provideDocumentFormattingEdits(model, options, token)).catch(
-			onUnexpectedExternalError
+		const rawEdits = await collectFormatEdits(model, provider, 'document', token, request =>
+			provider.provideDocumentFormattingEdits(model, options, request)
 		);
 		if (isNonEmptyArray(rawEdits)) {
 			return await workerService.computeMoreMinimalEdits(model.uri, rawEdits);
@@ -477,11 +501,12 @@ export async function getDocumentFormattingEditsWithSelectedProvider(
 	);
 	const selected = await FormattingConflicts.select(provider, model, mode, FormattingKind.File);
 	if (selected) {
-		const rawEdits = await Promise.resolve(
-			selected.provideDocumentFormattingEdits(model, model.getOptions(), token)
-		).catch(onUnexpectedExternalError);
+		const rawEdits = await collectFormatEdits(model, selected, 'document', token, request =>
+			selected.provideDocumentFormattingEdits(model, model.getOptions(), request)
+		);
 		return await workerService.computeMoreMinimalEdits(model.uri, rawEdits);
 	}
+	startFormatLog(undefined, model, undefined, 'document', CancellationToken.None)('skipped');
 	return undefined;
 }
 
@@ -504,11 +529,9 @@ export function getOnTypeFormattingEdits(
 		return Promise.resolve(undefined);
 	}
 
-	return Promise.resolve(providers[0].provideOnTypeFormattingEdits(model, position, ch, options, token))
-		.catch(onUnexpectedExternalError)
-		.then(edits => {
-			return workerService.computeMoreMinimalEdits(model.uri, edits);
-		});
+	return collectFormatEdits(model, providers[0], 'on-type', token, request =>
+		providers[0].provideOnTypeFormattingEdits(model, position, ch, options, request)
+	).then(edits => workerService.computeMoreMinimalEdits(model.uri, edits));
 }
 
 function isFormattingOptions(obj: unknown): obj is FormattingOptions {
@@ -532,7 +555,7 @@ CommandsRegistry.registerCommand('_executeFormatRangeProvider', async function (
 	const languageFeaturesService = accessor.get(ILanguageFeaturesService);
 	const reference = await resolverService.createModelReference(resource);
 	try {
-		return getDocumentRangeFormattingEditsUntilResult(
+		return await getDocumentRangeFormattingEditsUntilResult(
 			workerService,
 			languageFeaturesService,
 			reference.object.textEditorModel,
@@ -554,7 +577,7 @@ CommandsRegistry.registerCommand('_executeFormatDocumentProvider', async functio
 	const languageFeaturesService = accessor.get(ILanguageFeaturesService);
 	const reference = await resolverService.createModelReference(resource);
 	try {
-		return getDocumentFormattingEditsUntilResult(
+		return await getDocumentFormattingEditsUntilResult(
 			workerService,
 			languageFeaturesService,
 			reference.object.textEditorModel,
@@ -577,7 +600,7 @@ CommandsRegistry.registerCommand('_executeFormatOnTypeProvider', async function 
 	const languageFeaturesService = accessor.get(ILanguageFeaturesService);
 	const reference = await resolverService.createModelReference(resource);
 	try {
-		return getOnTypeFormattingEdits(
+		return await getOnTypeFormattingEdits(
 			workerService,
 			languageFeaturesService,
 			reference.object.textEditorModel,

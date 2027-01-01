@@ -235,3 +235,81 @@ test('extension suggestions survive the trip through the internal Monaco complet
     assert.ok(item.range.start.isEqual(pos));
   `);
 });
+
+test('formatting commands validate VS Code arguments and preserve text edits, EOL and missing results', () => {
+  check(`
+    const opts = {tabSize: 2, insertSpaces: true, trimTrailingWhitespace: true};
+    const selection = new vs.Range(1, 4, 2, 5);
+    const run = (name, ...args) => vs.commands.executeCommand('vscode.executeFormat' + name + 'Provider', uri, ...args);
+    const formats = [
+      ['Document', [opts], [opts]],
+      ['Range', [selection, opts], [range, opts]],
+      ['OnType', [pos, ';', opts], [{lineNumber: 2, column: 5}, ';', opts]]
+    ];
+    response = [{range, text:'formatted', eol:1}, {range, text:'', eol:0}];
+    for (const [name, args, expected] of formats) {
+      const [edit, remove] = await run(name, ...args);
+      const [id, resource, ...actual] = calls.at(-1);
+      assert.equal(id, '_executeFormat' + name + 'Provider');
+      assert.ok(URI.isUri(resource));
+      assert.equal(resource.path, uri.path);
+      assert.deepEqual(actual, expected);
+      assert.ok(edit instanceof vs.TextEdit && edit.range.isEqual(selection));
+      assert.equal(edit.newText, 'formatted');
+      assert.equal(edit.newEol, vs.EndOfLine.CRLF);
+      assert.equal(remove.newText, '');
+      assert.equal(remove.newEol, vs.EndOfLine.LF);
+    }
+    await assert.rejects(run('Range', pos), /range/i);
+    await assert.rejects(run('OnType', pos, 42), /trigger/i);
+    await assert.rejects(run('OnType', undefined, ';'), /position/i);
+    assert.equal(calls.length, 3);
+    response = null;
+    assert.equal(await run('Document'), undefined);
+    response = [];
+    assert.deepEqual(await run('Document'), []);
+    response = new Error('formatter failed');
+    await assert.rejects(run('Document'), /formatter failed/);
+    const names = await vs.commands.getCommands();
+    for (const [name] of formats) assert.ok(names.includes('vscode.executeFormat' + name + 'Provider'));
+  `);
+});
+
+test('extension formatting commands invoke the registered document, range and on-type services', () => {
+  check(`
+    globalThis.window = globalThis;
+    globalThis.location = new URL('tauri://localhost/');
+    globalThis.document = Object.assign(new EventTarget(), { hasFocus: () => true });
+    globalThis.addEventListener = globalThis.removeEventListener = () => {};
+    globalThis.MouseEvent ??= class extends Event {};
+    await import('./src/vs/editor/contrib/format/browser/format.ts');
+    const { LanguageFeaturesService } = await import('./src/vs/editor/common/services/languageFeaturesService.ts');
+    const features = new LanguageFeaturesService();
+    const model = {
+      uri: URI.file('/repo/a.ts'), isTooLargeForSyncing: () => false, getLanguageId: () => 'typescript',
+      getOptions: () => ({tabSize: 4, insertSpaces:true}),
+    };
+    const services = Object.assign(features, {
+      createModelReference: async () => ({object:{textEditorModel:model}, dispose() {}}),
+      computeMoreMinimalEdits: async (uri, edits) => edits
+    });
+    client.commandService.executeCommand = async (id, ...args) =>
+      CommandsRegistry.getCommand(id).handler({get: () => services}, ...args);
+    features.documentFormattingEditProvider.register('typescript', {
+      provideDocumentFormattingEdits: (_, opts) => [{range, text:'document-' + opts.tabSize}]
+    });
+    features.documentRangeFormattingEditProvider.register('typescript', {
+      provideDocumentRangeFormattingEdits: (_, selection) => [{range:selection, text:'selection-' + selection.endColumn}]
+    });
+    features.onTypeFormattingEditProvider.register('typescript', {
+      autoFormatTriggerCharacters: [';'],
+      provideOnTypeFormattingEdits: (_, position, ch) => [{range, text:ch + position.column}]
+    });
+    const run = async (name, ...args) =>
+      (await vs.commands.executeCommand('vscode.executeFormat' + name + 'Provider', vs.Uri.file(model.uri.fsPath), ...args))?.[0]?.newText;
+    assert.equal(await run('Document'), 'document-4');
+    assert.equal(await run('Range', new vs.Range(1,4,2,5)), 'selection-6');
+    assert.equal(await run('OnType', pos, ';'), ';5');
+    assert.equal(await run('OnType', pos, 'x'), undefined);
+  `);
+});

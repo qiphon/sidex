@@ -24,8 +24,29 @@ function message(m) {
   };
 }
 
+function coverageCount(count) {
+  if (!count) return undefined;
+  const { covered, total } = count;
+  if (covered < 0 || total < 0 || covered > total) throw new Error('Invalid test coverage count');
+  return { covered, total };
+}
+function coverageLocation(value) {
+  return value && ('line' in value ? { lineNumber: value.line + 1, column: value.character + 1 } : range(value));
+}
+function coverageDetail(detail) {
+  if (detail.executed < 0) throw new Error('Invalid test coverage count');
+  const common = { count: detail.executed, location: coverageLocation(detail.location) };
+  if (!('branches' in detail)) return { ...common, type: 0, name: detail.name };
+  const branches = detail.branches?.length ? detail.branches.map(b => ({
+    count: b.executed, location: coverageLocation(b.location), label: b.label
+  })) : undefined;
+  return { ...common, type: 1, branches };
+}
+
 function install(api, { register, emit, next, currentWindow, request }) {
   const sessions = new Set();
+  // Completed runs still answer coverage requests until their results are removed.
+  const retained = new Map();
   const requests = new WeakMap();
   const profiles = new WeakMap();
   const paths = new WeakMap();
@@ -197,7 +218,8 @@ function install(api, { register, emit, next, currentWindow, request }) {
       const runId = parent?.runId ?? 'sidex-run-' + next();
       const taskId = 'sidex-test-' + next();
       const source = new api.CancellationTokenSource();
-      const ended = new api.EventEmitter();
+      const removed = new api.EventEmitter();
+      const reports = new Map();
       const common = { windowId, runId, taskId, id };
       const own = !parent?.runId;
       const profile = profiles.get(req.profile);
@@ -233,17 +255,32 @@ function install(api, { register, emit, next, currentWindow, request }) {
         if (!sessions.delete(state)) return;
         emit('testEnd', { ...common, own });
         source.dispose();
-        ended.fire();
-        ended.dispose();
         done.resolve();
       }
       state.end = end;
-      return {
+      const run = {
         name,
         token: source.token,
         isPersisted: persist,
-        onDidDispose: ended.event,
+        onDidDispose: removed.event,
         end,
+        addCoverage(report) {
+          if (!sessions.has(state)) return;
+          flush();
+          const coverageId = [runId, taskId, report.uri.toString()].join('\0');
+          const testIds = (report.includesTests ?? []).map(item => {
+            const path = paths.get(item);
+            if (items.get(path) !== item) throw new Error('Test item must belong to this controller');
+            return path;
+          });
+          const coverage = {
+            id: coverageId, uri: report.uri, statement: coverageCount(report.statementCoverage),
+            branch: coverageCount(report.branchCoverage), declaration: coverageCount(report.declarationCoverage),
+            testIds: testIds.length ? testIds : undefined
+          };
+          reports.set(coverageId, { report, testIds });
+          emit('testCoverage', { ...common, coverage });
+        },
         enqueued: item => report(item, 1),
         started: item => report(item, 2),
         passed: (item, d) => report(item, 3, d),
@@ -256,6 +293,27 @@ function install(api, { register, emit, next, currentWindow, request }) {
           emit('testOutput', { ...common, output, location: location(loc), testId: item && paths.get(item) });
         }
       };
+      retained.set(taskId, {
+        ...common,
+        async details(coverageId, testId, token) {
+          const entry = reports.get(coverageId);
+          if (!entry || token.isCancellationRequested) return [];
+          const { report, testIds } = entry;
+          const item = testId && report.includesTests?.[testIds.indexOf(testId)];
+          if (testId && !item) return [];
+          const details = item
+            ? await req.profile?.loadDetailedCoverageForTest?.(run, report, item, token)
+            : await req.profile?.loadDetailedCoverage?.(run, report, token);
+          return token.isCancellationRequested || !retained.has(taskId) ? [] : (details ?? []).map(coverageDetail);
+        },
+        dispose() {
+          if (!retained.delete(taskId)) return;
+          reports.clear();
+          removed.fire();
+          removed.dispose();
+        }
+      });
+      return run;
     }
     const controller = new Proxy(
       {
@@ -304,6 +362,7 @@ function install(api, { register, emit, next, currentWindow, request }) {
         controllers.delete(id);
         for (const p of runProfiles.values()) p.dispose();
         for (const s of sessions) if (s.controllerId === id) cancelState(s);
+        for (const run of retained.values()) if (run.id === id) run.dispose();
       }
     };
     const registration = register('testController', context, describe);
@@ -372,6 +431,21 @@ function install(api, { register, emit, next, currentWindow, request }) {
       for (const s of sessions)
         if (s.windowId === windowId && (!runId || runId === s.runId) && (!taskId || taskId === s.taskId))
           cancelState(s);
+    },
+    coverageDetails({ coverageId, testId, windowId }, _, token) {
+      const [, taskId] = coverageId.split('\0');
+      const run = retained.get(taskId);
+      return run && run.windowId === windowId ? run.details(coverageId, testId, token) : [];
+    },
+    disposeTestRun({ runId, windowId }) {
+      for (const run of retained.values()) if (run.windowId === windowId && (!runId || run.runId === runId)) run.dispose();
+    },
+    defaultTestProfiles({ defaults }) {
+      for (const [id, list] of Object.entries(defaults)) {
+        const ctx = controllers.get(id);
+        if (!ctx) continue;
+        for (const [profileId, profile] of ctx.runProfiles) profile.isDefault = list.includes(profileId);
+      }
     },
     completedTest() {
       results.fire();

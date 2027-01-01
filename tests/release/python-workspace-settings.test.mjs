@@ -75,3 +75,69 @@ test('Python settings reach the correct workspace before activation and refresh 
     assert.equal(child.exitCode, 0, child.stderr.toString());
   } finally { cleanupBunVscodeShim(shim.root); }
 });
+
+test('workbench includes language-only overrides, registered defaults and folder changes before activation', () => {
+  const source = readFileSync('src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts', 'utf8');
+  const methods = source.slice(source.indexOf('private _syncActiveEditor()'), source.indexOf('private _sendActiveEditor()'));
+  const { code } = transformSync('class Bridge { ' + methods + ' }', { loader: 'ts' });
+  const Bridge = new Function(code + 'return Bridge;')();
+  const bridge = new Bridge();
+  const folder = URI.file('/workspace/client');
+  const key = 'example.style';
+  const messages = [];
+  bridge.workspaceContextService = { getWorkspace: () => ({ folders: [{ uri: folder }] }) };
+  bridge.configurationService = {
+    keys: () => ({ default: [key], user: ['unrelated.secret'], workspace: [], workspaceFolder: [] }),
+    getConfigurationData: () => ({
+      defaults: { keys: [key], contents: { example: { style: 'auto' } } },
+      folders: [[folder, { keys: ['[typescript]'], overrides: [{ keys: [key], identifiers: ['typescript'] }] }]]
+    }),
+    inspect(name, { resource, overrideIdentifier } = {}) {
+      assert.equal(name, key);
+      const override = resource === folder && overrideIdentifier === 'typescript' ? 'local' : undefined;
+      return { value: override ?? 'auto', workspaceFolder: { override }, defaultValue: 'auto' };
+    },
+    updateValue() {}
+  };
+  bridge._send = msg => messages.push(msg);
+  bridge._sendExtensionSettings();
+  const { scopes, defaults, supportsConfigurationUpdate } = messages[0].params;
+  assert.equal(supportsConfigurationUpdate, true);
+  assert.equal(defaults[key], 'auto');
+  assert.equal(scopes[1].languages.typescript[key].workspaceFolderLanguageValue, 'local');
+  assert.equal(scopes[1].languages.typescript[key].value, 'local');
+  assert.equal(scopes[0].settings[key].value, 'auto');
+});
+
+test('worker receives the current trust and profile before workspace activation', () => {
+  const source = readFileSync('src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts', 'utf8');
+  const methods = source.slice(source.indexOf('private _syncActiveEditor()'), source.indexOf('private _sendActiveEditor()'));
+  const { code } = transformSync('class Bridge { ' + methods + ' }', { loader: 'ts' });
+  const Bridge = new Function(code + 'return Bridge;')();
+  const bridge = new Bridge();
+  const sent = [];
+  let change;
+  let trusted = false;
+  let themeChange;
+  bridge.themeService = { getColorTheme: () => ({ type: 'light' }), onDidColorThemeChange(fn) { themeChange = fn; } };
+  bridge.workspaceTrustManagementService = { isWorkspaceTrusted: () => trusted, onDidChangeTrust(fn) { change = fn; } };
+  bridge.userDataProfileService = { currentProfile: { id: 'custom', isDefault: false } };
+  bridge._tabGroups = { windowId: 'test' };
+  bridge.workspaceContextService = { getWorkspace: () => ({ id: 'demo', folders: [] }), onDidChangeWorkspaceFolders() {} };
+  bridge.configurationService = { onDidChangeConfiguration() {} };
+  bridge.editorService = { onDidActiveEditorChange() {} };
+  bridge._register = bridge._sendExtensionSettings = () => {};
+  bridge._connected = true;
+  bridge._nextId = () => 1;
+  bridge._send = msg => sent.push(msg);
+  bridge._syncActiveEditor();
+  bridge._sendWorkspaceFolders();
+  assert.deepEqual(sent.at(-1).params, { workspaceId: 'demo', profileId: 'custom', windowId: 'test',
+    workspaceFolders: [], isDefaultProfile: false, isTrusted: false });
+  trusted = true;
+  change(trusted);
+  assert.equal(sent.at(-1).params.isTrusted, true);
+  themeChange({ type: 'hcLight' });
+  assert.equal(sent.at(-1).type, 'colorThemeChanged');
+  assert.equal(sent.at(-1).params.kind, 4);
+});

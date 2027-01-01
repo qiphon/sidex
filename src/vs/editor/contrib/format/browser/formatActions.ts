@@ -30,6 +30,7 @@ import {
 	FormattingMode,
 	getOnTypeFormattingEdits
 } from './format.js';
+import { startFormatLog } from './formatLog.js';
 import { FormattingEdit } from './formattingEdit.js';
 import * as nls from '../../../../nls.js';
 import {
@@ -284,7 +285,10 @@ class FormatDocumentAction extends EditorAction {
 					),
 					250
 				);
-			} else if (model.isTooLargeForSyncing()) {
+				return;
+			}
+			startFormatLog(undefined, model, undefined, 'document', CancellationToken.None)('skipped');
+			if (model.isTooLargeForSyncing()) {
 				notificationService.warn(nls.localize('too.large', 'This file cannot be formatted because it is too large'));
 			} else {
 				const langName = model.getLanguageId();

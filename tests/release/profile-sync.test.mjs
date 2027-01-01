@@ -48,6 +48,9 @@ test('every new extension host module is present in desktop builds', () => {
   const build = readFileSync('src-tauri/build.rs', 'utf8');
   for (const file of [
     'language-providers.cjs',
+    'configuration-api.cjs',
+    'context-storage.cjs',
+    'transfer-providers.cjs',
     'workbench-providers.cjs',
     'execution-api.cjs',
     'test-controller.cjs',

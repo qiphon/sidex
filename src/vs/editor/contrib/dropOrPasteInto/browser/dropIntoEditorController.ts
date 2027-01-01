@@ -153,7 +153,7 @@ export class DropIntoEditorController extends Disposable implements IEditorContr
 						[Range.fromPositions(position)],
 						{ activeEditIndex, allEdits: editSession.edits },
 						canShowWidget,
-						async edit => edit,
+						editSession.resolve,
 						token
 					);
 				}
@@ -182,6 +182,7 @@ export class DropIntoEditorController extends Disposable implements IEditorContr
 		token: CancellationToken
 	) {
 		const disposables = new DisposableStore();
+		const owners = new WeakMap<DocumentDropEdit, DocumentDropEditProvider>();
 
 		const results = await raceCancellation(
 			Promise.all(
@@ -190,8 +191,9 @@ export class DropIntoEditorController extends Disposable implements IEditorContr
 						const edits = await provider.provideDocumentDropEdits(model, position, dataTransfer, token);
 						if (edits) {
 							disposables.add(edits);
+							for (const edit of edits.edits) { owners.set(edit, provider); }
 						}
-						return edits?.edits.map(edit => ({ ...edit, providerId: provider.id }));
+						return edits?.edits;
 					} catch (err) {
 						if (!isCancellationError(err)) {
 							console.error(err);
@@ -207,6 +209,9 @@ export class DropIntoEditorController extends Disposable implements IEditorContr
 		const edits = coalesce(results ?? []).flat();
 		return {
 			edits: sortEditsByYieldTo(edits),
+			async resolve(edit: DocumentDropEdit, token: CancellationToken) {
+				return owners.get(edit)?.resolveDocumentDropEdit?.(edit, token) ?? edit;
+			},
 			dispose: () => disposables.dispose()
 		};
 	}

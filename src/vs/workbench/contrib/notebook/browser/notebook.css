@@ -36,3 +36,8 @@
 	resize: vertical;
 }
 .sidex-notebook img { max-width: 100%; }
+.sidex-notebook .cell-status { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--vscode-descriptionForeground); }
+.sidex-notebook .cell-status:not(:empty) { margin-top: 4px; }
+.sidex-notebook .cell-status .right { margin-left: auto; }
+.sidex-notebook .cell-status button { margin: 0; padding: 2px 6px; color: var(--vscode-editor-foreground); background: transparent; }
+.sidex-notebook .cell-status button:hover { background: var(--vscode-toolbar-hoverBackground); }

@@ -439,6 +439,7 @@ class ClientConnection {
       // Async providers also return replies through host-event. Typed events
       // can have their own IDs (e.g. status bar items) unrelated to requests.
       if (msg?.type === 'sidex:host-event' && msg.event?.type) {
+        if (msg.event.type === 'terminalEnvironment' && msg.event.windowId !== this._windowId) return;
         this._sendJson(msg.event);
         return;
       }
@@ -516,10 +517,17 @@ class ClientConnection {
   }
 
   _handleInitialize(id, params) {
+    this._windowId = typeof params?.windowId === 'string' ? params.windowId : undefined;
     this._forwardToExtHost(undefined, {
       type: 'initialize',
       params: {
         extensionPaths: getExtensionSearchPaths(),
+        windowId: this._windowId,
+        workspaceId: params?.workspaceId,
+        profileId: params?.profileId,
+        isDefaultProfile: params?.isDefaultProfile,
+        isTrusted: params?.isTrusted === true,
+        environmentVariableCollections: Array.isArray(params?.environmentVariableCollections) ? params.environmentVariableCollections : [],
         workspaceFolders: Array.isArray(params?.workspaceFolders) ? params.workspaceFolders : [],
       },
     });
@@ -560,7 +568,7 @@ class ClientConnection {
       this._pendingClientIds.set(workerId, id);
       msg = { ...msg, id: workerId };
     }
-    hostManager.sendToHost(this._worker, msg);
+    hostManager.sendToHost(this._worker, { ...msg, sidexWindowId: this._windowId });
   }
 
   _sendJson(obj) {
@@ -585,6 +593,9 @@ class ClientConnection {
     }
     this._disposed = true;
     if (this._messageListener) {
+      if (this._windowId && this._worker.child.connected) {
+        this._forwardToExtHost(undefined, { type: 'disposeWorkspaceContext' });
+      }
       this._worker.listeners.delete(this._messageListener);
       this._messageListener = null;
     }

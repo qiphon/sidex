@@ -15,11 +15,11 @@ test('restarting with a diff open and focus outside the editor publishes the mod
   const source = read('src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts');
   const methods = source.slice(source.indexOf('private _onHandshake('), source.indexOf('private _syncExtensionState('))
     + source.slice(source.indexOf('private _sendActiveEditor('), source.indexOf('private static readonly _DIAG_OWNER'));
-  const Fixture = compile('class Fixture { ' + methods + ' }', { getCodeEditor, setTimeout() {} });
+  const Fixture = compile('class Fixture { ' + methods + ' }', { getCodeEditor, setTimeout() {}, editorGroupToColumn: (_, group) => group.index });
   const host = new Fixture();
   const messages = [];
   const listen = () => ({ dispose() {} });
-  let focus;
+  let focus, moved;
   const editor = id => {
     const model = { id, uri: URI.parse('file:///repo/' + id + '.ts'), getLanguageId: () => 'typescript', getOptions: () => ({}) };
     return {
@@ -41,7 +41,8 @@ test('restarting with a diff open and focus outside the editor publishes the mod
     _restartedSessionId: 'fresh', _syncExtensionState: async () => true, _syncOpenDocuments() {}, _syncActiveEditor() {},
     _nextId: () => messages.length, _send: msg => messages.push(msg), _register() {}, logService: { info() {} },
     _canSyncExtHostDocument: scheme => scheme === 'file',
-    editorService: { activeTextEditorControl: diff, visibleEditorPanes: [], onDidActiveEditorChange: listen },
+    editorService: { activeTextEditorControl: diff, visibleEditorPanes: [], onDidActiveEditorChange: listen, onDidVisibleEditorsChange: listen },
+    editorGroupsService: { onDidMoveGroup(fn) { moved = fn; return listen(); } },
     codeEditorService: { listCodeEditors: () => [original, modified], onCodeEditorAdd: listen, onCodeEditorRemove: listen },
   });
   await host._onHandshake({ extensionCount: 1, extensions: [{ id: 'test.diff' }] });
@@ -61,6 +62,9 @@ test('restarting with a diff open and focus outside the editor publishes the mod
   host.editorService.activeTextEditorControl = modified;
   host._updateTrackedEditors();
   expect(messages.at(-1).params.newActiveEditor).toBe('modified,modified');
+  host.editorService.visibleEditorPanes = [{ getControl: () => modified, group: { index: 2 } }];
+  moved();
+  expect(messages.at(-1)).toMatchObject({ type: 'editorPropertiesChanged', params: { editorId: 'modified,modified', viewColumn: 3 } });
 });
 
 test('Restart Extension Host respects cancellation and awaits the desktop restart', async () => {

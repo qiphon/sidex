@@ -42,7 +42,8 @@ async function open(settings) {
       if (cmd !== 'oxfmt_format') return invoke(cmd, args, opts);
       window.requests.push(args);
       if (args.text === 'wait') await new Promise(resolve => { window.finish = resolve; });
-      if (args.configPath === 'missing.json') throw { message: 'Could not read missing.json', configPath: args.root + '/missing.json' };
+      if (args.configPath === 'missing.json') throw { message: 'Could not read missing.json', reason: 'config-not-found', configPath: args.root + '/missing.json' };
+      if (args.configPath === 'secret.json') throw { message: 'private-cli-stderr', reason: 'private-cli-reason' };
       if (args.configPath === 'custom.jsonc') return { formatted: result, configPath: args.root + '/custom.jsonc' };
       if (!args.configPath) return { formatted: result, configPath: args.root + '/.oxfmtrc.json' };
       return args.file === '/data/User/settings.json' ? userSettings : result;
@@ -137,6 +138,53 @@ test('a delayed format cannot overwrite subsequent typing', async () => {
   } finally { await page.close(); }
 }, 30000);
 
+test('changing Oxfmt configuration discards an in-flight result and uses the new path immediately', async () => {
+  const page = await open({ 'editor.defaultFormatter': 'sidex.oxfmt', 'oxc.fmt.configPath': 'first.json' });
+  try {
+    await run(page, 'wait');
+    await page.evaluate(async () => {
+      await window.__sidex_editorService.configurationService.updateValue('oxc.fmt.configPath', 'custom.jsonc', 8 /* MEMORY */);
+      window.finish();
+      await window.done;
+    });
+    expect(await page.evaluate(() => window.__sidex_editorService.activeTextEditorControl.getValue())).toBe('wait');
+    expect(page.formatLog.join('\n')).toContain('result=cancelled');
+    expect(page.formatLog.join('\n')).toContain('reason=settings-changed');
+    await run(page);
+    await page.evaluate(() => window.done);
+    expect(await page.evaluate(() => window.requests.map(request => request.configPath))).toEqual(['first.json', 'custom.jsonc']);
+    expect(await page.evaluate(() => window.__sidex_editorService.activeTextEditorControl.getValue())).toBe(result);
+  } finally { await page.close(); }
+}, 30000);
+
+test('a stale Oxfmt registration cannot apply edits after being disabled and re-enabled', async () => {
+  const page = await open({ 'editor.defaultFormatter': 'sidex.oxfmt' });
+  try {
+    await run(page, 'wait');
+    await page.evaluate(async () => {
+      const config = window.__sidex_editorService.configurationService;
+      await config.updateValue('oxc.enable.oxfmt', false, 8 /* MEMORY */);
+      await config.updateValue('oxc.enable.oxfmt', true, 8 /* MEMORY */);
+      window.finish();
+      await window.done;
+    });
+    expect(await page.evaluate(() => window.__sidex_editorService.activeTextEditorControl.getValue())).toBe('wait');
+    expect(page.formatLog.join('\n')).toContain('result=cancelled');
+  } finally { await page.close(); }
+}, 30000);
+
+test('an unexpected native failure reason or message is never copied into the format log', async () => {
+  const page = await open({ 'editor.defaultFormatter': 'sidex.oxfmt', 'oxc.fmt.configPath': 'secret.json' });
+  try {
+    await run(page);
+    await page.evaluate(() => window.done);
+    const log = page.formatLog.join('\n');
+    expect(log).toContain('result=failed');
+    expect(log).toContain('requestedConfigPath="secret.json"');
+    expect(log).not.toContain('private-cli');
+  } finally { await page.close(); }
+}, 30000);
+
 test('a broken config surfaces the path without changing the file', async () => {
   const page = await open({ 'editor.defaultFormatter': 'sidex.oxfmt', 'oxc.fmt.configPath': 'missing.json' });
   try {
@@ -146,6 +194,8 @@ test('a broken config surfaces the path without changing the file', async () => 
     expect(await page.evaluate(() => window.__sidex_editorService.activeTextEditorControl.getValue())).toBe(text);
     expect(page.formatLog.join('\n')).toContain(join(folder, 'missing.json'));
     expect(page.formatLog.join('\n')).toContain('result=failed');
+    expect(page.formatLog.join('\n')).toContain('reason=config-not-found');
+    expect(page.formatLog.join('\n')).toContain('requestedConfigPath="missing.json"');
     expect(page.formatLog.join('\n')).not.toContain('result=unchanged');
   } finally { await page.close(); }
 }, 30000);
@@ -165,6 +215,7 @@ test('language-specific config wins and Window logs the resolved path and final 
     const log = page.formatLog.join('\n');
     expect(log).toContain('provider=sidex.oxfmt');
     expect(log).toContain('source=explicit');
+    expect(log).toContain('requestedConfigPath="custom.jsonc"');
     expect(log).toContain(join(folder, 'custom.jsonc'));
     expect(log).toContain('disableNestedConfig=true');
     expect(log).toContain('result=applied');

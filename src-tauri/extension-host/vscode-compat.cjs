@@ -32,6 +32,46 @@ function install(api, host) {
   const { workspace, window, debug, EventEmitter, Uri, NotebookRange } = api;
   Object.assign(api, {
     TaskGroup,
+    TimelineItem: class TimelineItem {
+      constructor(labelOrUri, timestamp) {
+        this.timestamp = timestamp;
+        if (typeof labelOrUri === 'string') this.label = labelOrUri;
+        else this.resourceUri = labelOrUri;
+      }
+    },
+    TimelineTriggerKind: { Invoke: 1, Automatic: 2 },
+    ChatRequestTurn: class ChatRequestTurn {
+      constructor(prompt, command, references, participant, toolReferences) {
+        Object.assign(this, { prompt, command, references, participant, toolReferences });
+      }
+    },
+    ChatResponseTurn: class ChatResponseTurn {
+      constructor(response, result, participant, command) {
+        Object.assign(this, { response, result, participant, command });
+      }
+    },
+    McpStdioServerDefinition: class McpStdioServerDefinition {
+      constructor(label, command, args = [], env = {}, version) {
+        Object.assign(this, { label, command, args, env, version });
+      }
+    },
+    McpHttpServerDefinition: class McpHttpServerDefinition {
+      constructor(label, uri, headers = {}, version) {
+        Object.assign(this, { label, uri, headers, version });
+      }
+    },
+    LanguageModelChatToolMode: { Auto: 1, Required: 2 },
+    LanguageModelToolResult: class LanguageModelToolResult {
+      constructor(content) { this.content = content; }
+    },
+    LanguageModelDataPart: class LanguageModelDataPart {
+      constructor(data, mimeType) { Object.assign(this, { data, mimeType }); }
+      static text(value, mimeType = 'text/plain') {
+        return new LanguageModelDataPart(new TextEncoder().encode(value), mimeType);
+      }
+      static json(value) { return LanguageModelDataPart.text(JSON.stringify(value), 'text/x-json'); }
+      static image(data, mimeType) { return new LanguageModelDataPart(data, mimeType); }
+    },
     DocumentDropOrPasteEditKind,
     QuickPickItemKind: { Separator: -1, Default: 0 },
     InputBoxValidationSeverity: { Info: 1, Warning: 2, Error: 3 },
@@ -244,7 +284,7 @@ function installNotebooks(api, host) {
   const focused = event(window, 'onDidChangeActiveNotebookEditor');
   const selection = event(window, 'onDidChangeNotebookEditorSelection');
   const ranges = event(window, 'onDidChangeNotebookEditorVisibleRanges');
-  Object.defineProperty(workspace, 'notebookDocuments', { get: () => [...documents.values()].map(entry => entry.doc) });
+  Object.defineProperty(workspace, 'notebookDocuments', { enumerable: true, get: () => [...documents.values()].map(entry => entry.doc) });
   Object.defineProperty(window, 'visibleNotebookEditors', { enumerable: true, get: () => [...editors.values()] });
   window.activeNotebookEditor = undefined;
 

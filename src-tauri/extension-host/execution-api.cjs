@@ -6,7 +6,7 @@ function install(api, host) {
   const providers = new Map();
   const operations = new Map();
   const emit = (action, payload = {}) => host.emit('event', { type: 'extensionExecution', action, ...payload });
-  const currentWindow = () => host._activeWindowId;
+  const currentWindow = () => host._contextStorage.windowId;
   const request = async (action, payload, windowId = currentWindow()) => {
     const reply = await host._requestWorkbench('extensionExecution', { action, windowId, ...payload }, 120000);
     if (reply?.error) throw new Error(reply.error);
@@ -20,6 +20,7 @@ function install(api, host) {
     const dispose = new api.Disposable(() => {
       providers.delete(handle);
       if (action === 'testController') provider.close();
+      if (action === 'taskProvider') releaseTasks(handle);
       for (const op of operations.values()) if (op.handle === handle) op.source.cancel();
       emit('unregister', { handle });
     });
@@ -30,7 +31,7 @@ function install(api, host) {
   }
   const snapshot = () => [...providers.values()].map(entry => entry.describe());
   const folder = uri => uri && api.workspace.getWorkspaceFolder(api.Uri.from(uri));
-  const taskHandlers = installTasks(api, { register, next, request, currentWindow, emit, folder });
+  const { releaseTasks, forgetTasks, ...taskHandlers } = installTasks(api, host, { register, next, request, currentWindow, emit, folder });
   const debugHandlers = installDebug(api, host, { register, request, currentWindow, emit, folder, providers });
   const testHandlers = require('./test-controller.cjs').install(api, { register, emit, next, currentWindow, request });
 
@@ -75,25 +76,44 @@ function install(api, host) {
   function disposeOwner(owner) {
     for (const p of providers.values()) if (p.owner === owner) p.dispose.dispose();
   }
-  return { snapshot, handle, disposeOwner };
+  function forgetWindow(windowId) {
+    for (const [key, op] of operations) if (key.startsWith(windowId + ':')) op.source.cancel();
+    forgetTasks(windowId);
+    testHandlers.cancelTests({ windowId });
+    testHandlers.disposeTestRun({ windowId });
+  }
+  return { snapshot, handle, disposeOwner, forgetWindow };
 }
 
-function installTasks(api, { register, next, request, currentWindow, emit, folder }) {
+function installTasks(api, host, { register, next, request, currentWindow, emit, folder }) {
+  const callbacks = new Map();
+  const activePtys = new Map();
+  const matchStart = new api.EventEmitter(), matchEnd = new api.EventEmitter();
   const executions = new Map();
   const start = new api.EventEmitter(),
     end = new api.EventEmitter();
   const processStart = new api.EventEmitter(),
     processEnd = new api.EventEmitter();
-  const serialize = (task, extensionId = 'sidex.extension') => {
-    if (task.execution instanceof api.CustomExecution) {
-      throw new Error('CustomExecution requires an extension pseudoterminal');
+  const serialize = (task, extensionId = 'sidex.extension', handle, id) => {
+    const scope = task.scope?.uri ?? task.scope;
+    let execution = task.execution;
+    let customId;
+    if (execution instanceof api.CustomExecution) {
+      // Repeated provider discovery must replace the callback for the same task.
+      // Only an opaque identifier crosses the workbench boundary.
+      const windowId = currentWindow();
+      const key = JSON.stringify([windowId, handle, scope, task.definition, task.name]);
+      customId = id ?? 'sidex-custom-' + require('node:crypto').createHash('sha256').update(key).digest('hex');
+      callbacks.set(customId, { handle, execution, windowId });
+      execution = { customExecution: 'customExecution' };
     }
     const group = task.group;
     return {
+      _id: customId,
       name: task.name,
       definition: task.definition,
-      execution: task.execution,
-      source: { label: task.source, extensionId, scope: task.scope?.uri ?? task.scope },
+      execution,
+      source: { label: task.source, extensionId, scope },
       group: group && { _id: group.id, isDefault: !!group.isDefault },
       detail: task.detail,
       presentationOptions: task.presentationOptions,
@@ -105,7 +125,9 @@ function installTasks(api, { register, next, request, currentWindow, emit, folde
   };
   function revive(dto) {
     const e = dto.execution;
-    const execution = e?.process
+    const execution = e?.customExecution === 'customExecution'
+      ? callbacks.get(dto._id)?.execution
+      : e?.process
       ? new api.ProcessExecution(e.process, e.args ?? [], e.options)
       : e?.commandLine
         ? new api.ShellExecution(e.commandLine, e.options)
@@ -151,36 +173,68 @@ function installTasks(api, { register, next, request, currentWindow, emit, folde
     async executeTask(task) {
       const id = 'sidex-task-' + next();
       const windowId = currentWindow();
-      const reply = await request('executeTask', { id, task: serialize(task) }, windowId);
-      return begin(reply?.id ?? id, task, windowId);
+      try {
+        const dto = serialize(task, host._activationContext.getStore()?.id, undefined, id);
+        const reply = await request('executeTask', { id, task: dto }, windowId);
+        return begin(reply?.id ?? id, task, windowId);
+      } catch (error) {
+        callbacks.delete(id);
+        throw error;
+      }
     },
     onDidStartTask: start.event,
     onDidEndTask: end.event,
     onDidStartTaskProcess: processStart.event,
-    onDidEndTaskProcess: processEnd.event
+    onDidEndTaskProcess: processEnd.event,
+    onDidStartTaskProblemMatchers: matchStart.event,
+    onDidEndTaskProblemMatchers: matchEnd.event
   });
   Object.defineProperty(api.tasks, 'taskExecutions', { get: () => [...executions.values()] });
   return {
-    async provideTasks(_, provider, token, owner) {
+    releaseTasks(handle) {
+      for (const [id, entry] of callbacks) if (entry.handle === handle) callbacks.delete(id);
+    },
+    forgetTasks(windowId) {
+      for (const [id, entry] of callbacks) if (entry.windowId === windowId) callbacks.delete(id);
+      for (const key of executions.keys()) {
+        if (!key.startsWith(windowId + ':')) continue;
+        if (activePtys.has(key)) host._detachTaskPty(activePtys.get(key));
+        activePtys.delete(key);
+        executions.delete(key);
+      }
+    },
+    async provideTasks(msg, provider, token, owner) {
       const tasks = await provider.provideTasks(token);
-      return (tasks ?? []).filter(t => !(t.execution instanceof api.CustomExecution)).map(t => serialize(t, owner));
+      return token.isCancellationRequested ? [] : (tasks ?? []).map(t => serialize(t, owner, msg.handle));
     },
     async resolveTask(msg, provider, token, owner) {
       const task = await provider.resolveTask?.(revive(msg.task), token);
-      if (task) return serialize(task, owner);
+      if (task && !token.isCancellationRequested) return serialize(task, owner, msg.handle);
     },
-    taskEvent({ windowId, id, kind, task, processId, exitCode }) {
+    taskEvent({ windowId, execution: dto, id = dto?.id, kind, task, processId, exitCode, terminalId, resolvedDefinition, hasErrors }) {
       const key = windowId + ':' + id;
       if (kind === 'start' && task) {
-        begin(id, revive(task), windowId);
+        const execution = begin(id, revive(task), windowId);
+        if (task.execution?.customExecution === 'customExecution' && !activePtys.has(key)) {
+          const terminal = 'task-' + windowId + '-' + terminalId;
+          activePtys.set(key, terminal);
+          return host._attachTaskPty(windowId, terminal, () => execution.task.execution.callback(resolvedDefinition ?? task.definition));
+        }
         return;
       }
       const execution = executions.get(key);
       if (!execution) return;
       if (kind === 'processStarted') processStart.fire({ execution, processId });
       if (kind === 'processEnded') processEnd.fire({ execution, exitCode });
+      if (kind === 'matchStart') matchStart.fire({ execution });
+      if (kind === 'matchEnd') matchEnd.fire({ execution, hasErrors });
       if (kind === 'end') {
         executions.delete(key);
+        if (activePtys.has(key)) {
+          host._detachTaskPty(activePtys.get(key));
+          activePtys.delete(key);
+        }
+        if (callbacks.get(id)?.handle === undefined) callbacks.delete(id);
         end.fire({ execution });
       }
     }

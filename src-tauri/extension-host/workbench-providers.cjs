@@ -213,8 +213,10 @@ function install(api, host) {
     if (opts.createIfNone || opts.forceNewSession) return provider.createSession(scopes, opts);
   };
 
+  const discover = installDiscovery(api, host, track, providers);
   const kernels = installKernels(api, host, track);
   function modelRequest(payload, token) {
+    const windowId = host._contextStorage?.windowId ?? host._activeWindowId;
     if (token?.isCancellationRequested) return Promise.reject(new Error('Cancelled'));
     return new Promise((resolve, reject) => {
       const id = ++next;
@@ -227,20 +229,22 @@ function install(api, host) {
       };
       const timeout = setTimeout(() => finish(null, 'Language model request timed out'), 180000);
       const cancel = token?.onCancellationRequested(() => {
-        send({ kind: 'modelCancel', id, windowId: host._activeWindowId });
+        send({ kind: 'modelCancel', id, windowId });
         finish(null, 'Cancelled');
       });
       pending.set(id, finish);
-      send({ kind: 'modelRequest', id, windowId: host._activeWindowId, ...payload });
+      send({ kind: 'modelRequest', id, windowId, ...payload });
     });
   }
   let models = [];
   const modelsChanged = new api.EventEmitter();
+  const extensionModels = installLanguageModels(api, host, owner, modelRequest, modelsChanged);
   api.lm.onDidChangeChatModels = modelsChanged.event;
   Object.defineProperty(api.lm, 'languageModels', { get: () => models });
   api.lm.selectChatModels = async (selector = {}) => {
     const caller = owner();
-    const list = await modelRequest({ caller });
+    const local = await extensionModels.select(selector.vendor);
+    const list = local.length && !host._workbenchCommands ? [] : await modelRequest({ caller });
     const old = models.map(m => m.id).join();
     models = list.map(m => ({
       id: m.id,
@@ -277,6 +281,7 @@ function install(api, host) {
         };
       }
     }));
+    models.push(...local);
     if (old !== models.map(m => m.id).join()) modelsChanged.fire();
     return models.filter(model =>
       ['id', 'vendor', 'family', 'version'].every(k => selector[k] === undefined || selector[k] === model[k])
@@ -285,6 +290,7 @@ function install(api, host) {
   return {
     snapshot: () => [...providers.values()].map(p => p.snapshot()),
     disposeOwner(id) {
+      extensionModels.disposeOwner(id);
       for (const p of providers.values()) if (p.owner === id) p.dispose();
     },
     async handle(p) {
@@ -292,10 +298,18 @@ function install(api, host) {
         pending.get(p.id)?.(p.value, p.error);
         return;
       }
+      if (p.op === 'discover') return discover(p.kind);
       if (p.op === 'kernels') return kernels.list(providers);
+      if (p.op === 'cellStatus') return kernels.status(p, providers);
+      if (p.op === 'cellStatusOpen') return kernels.openStatus(p, providers);
+      if (p.op === 'cellStatusClose') return kernels.closeStatus(p.uri);
       const entry = providers.get(p.key);
       if (!entry) throw new Error('Provider disconnected');
       const expected = {
+        timeline: 'timeline',
+        timelineOpen: 'timeline',
+        mcp: 'mcp',
+        mcpResolve: 'mcp',
         input: 'scm',
         accept: 'scm',
         open: 'scm',
@@ -309,6 +323,11 @@ function install(api, host) {
       if (expected[p.op] !== entry.kind) throw new Error('Invalid provider operation');
       const obj = entry.object;
       switch (p.op) {
+        case 'timeline':
+        case 'timelineOpen':
+        case 'mcp':
+        case 'mcpResolve':
+          return asOwner(host, entry.owner, () => obj[p.op](p));
         case 'input':
           obj.setInput(p.value);
           return;
@@ -499,7 +518,63 @@ function installKernels(api, host, track) {
     };
     return ctrl;
   };
+  const statuses = new Map();
+  let nextHandle = 0;
+  api.notebooks.registerNotebookCellStatusBarItemProvider = (type, provider) => {
+    const reg = track('cellStatus', type, () => ({ notebookType: type }), provider, () => {
+      subscription?.dispose();
+      for (const { commands } of statuses.values()) {
+        for (const [handle, entry] of commands) if (entry.key === reg.key) commands.delete(handle);
+      }
+    });
+    const subscription = provider.onDidChangeCellStatusBarItems?.(reg.change);
+    return { dispose: reg.dispose };
+  };
+  function release(uri) {
+    const state = statuses.get(uri);
+    if (!state) return;
+    state.source.cancel();
+    state.source.dispose();
+    statuses.delete(uri);
+  }
   return {
+    async status({ uri, cells, metadata, indices }, providers) {
+      if (jobs.has(uri)) return [];
+      const type = 'jupyter-notebook';
+      const matches = [...providers].filter(([, entry]) => entry.kind === 'cellStatus' && entry.snapshot().notebookType === type);
+      release(uri);
+      if (!matches.length) return [];
+      const source = new api.CancellationTokenSource();
+      const commands = new Map();
+      statuses.set(uri, { source, commands });
+      const doc = await host._openWorkbenchNotebook(uri, type, { cells, metadata });
+      const visible = indices.filter(index => Number.isInteger(index) && index >= 0 && index < doc.cellCount);
+      const results = await Promise.allSettled(matches.flatMap(([key, entry]) => visible.map(async index => {
+        if (source.token.isCancellationRequested) return [];
+        const cell = doc.cellAt(index);
+        const items = await asOwner(host, entry.owner, () => entry.object.provideCellStatusBarItems(cell, source.token));
+        if (!items || source.token.isCancellationRequested || !providers.has(key)) return [];
+        return [items].flat().map(({ text, alignment, priority, tooltip, command, accessibilityInformation }) => {
+          const handle = command ? ++nextHandle : undefined;
+          if (command) commands.set(handle, { key, command });
+          return { index, text, alignment, priority, handle, tooltip: tooltip?.value ?? tooltip, ariaLabel: accessibilityInformation?.label };
+        });
+      })));
+      return results.flatMap(value => value.status === 'fulfilled' ? value.value : []);
+    },
+    async openStatus({ uri, handle }, providers) {
+      const item = statuses.get(uri)?.commands.get(handle);
+      const provider = providers.get(item?.key);
+      if (!provider) throw new Error('Cell status action is unavailable');
+      const cmd = item.command;
+      await asOwner(host, provider.owner, () => typeof cmd === 'string'
+        ? api.commands.executeCommand(cmd)
+        : api.commands.executeCommand(cmd.command, ...(cmd.arguments ?? [])));
+    },
+    closeStatus(uri) {
+      release(uri);
+      if (!selected.has(uri) && !jobs.has(uri)) host._closeWorkbenchNotebook?.(uri);
+    },
     async list(providers) {
       const event = 'onNotebook:jupyter-notebook';
       const owners = host._activationOwners().events.get(event) ?? [];
@@ -507,6 +582,245 @@ function installKernels(api, host, track) {
       return [...providers.values()]
         .map(p => p.snapshot())
         .filter(p => p.kind === 'kernel' && p.notebookType === 'jupyter-notebook');
+    }
+  };
+}
+
+// Commands and MCP credentials must stay in the worker. The workbench only
+// receives labels and opaque, short-lived handles for items it can select.
+function installDiscovery(api, host, track, providers) {
+  const ids = new Set();
+  let sequence = 0;
+  function register(kind, id, label, schemes, provider, changed) {
+    const identity = kind + ':' + id;
+    if (ids.has(identity)) throw new Error('Duplicate provider: ' + identity);
+    const handles = new Map();
+    const source = new api.CancellationTokenSource();
+    const { token } = source;
+    function remember(value) {
+      if (handles.size >= 4096) handles.delete(handles.keys().next().value);
+      const handle = ++sequence;
+      handles.set(handle, value);
+      return handle;
+    }
+    function lookup(handle) {
+      const value = handles.get(handle);
+      if (!value) throw new Error('This item has changed. Refresh the list.');
+      return value;
+    }
+    const summarize = server => ({
+      label: server.label,
+      transport: server.uri ? 'HTTP' : 'stdio',
+      version: server.version
+    });
+    const ops = {
+      async timeline(p) {
+        const options = { cursor: p.cursor, limit: 100, triggerKind: api.TimelineTriggerKind.Invoke };
+        let page;
+        if (schemes) {
+          const uri = api.Uri.parse(p.uri);
+          if (!schemes.includes('*') && !schemes.includes(uri.scheme)) throw new Error('Unsupported timeline scheme');
+          page = await provider.provideTimeline(uri, options, token);
+        } else page = await provider.provideWorkspaceTimeline(options, token);
+        return {
+          cursor: page?.cursor,
+          items: (page?.items ?? []).map(item => ({
+            label: item.label, resourceUri: item.resourceUri?.toString(), timestamp: item.timestamp,
+            description: item.description, handle: item.command && remember(item.command)
+          }))
+        };
+      },
+      async timelineOpen(p) {
+        const cmd = lookup(p.handle);
+        await api.commands.executeCommand(cmd.command, ...(cmd.arguments ?? []));
+      },
+      async mcp() {
+        const servers = await provider.provideMcpServerDefinitions(token);
+        return (servers ?? []).map(server => ({ ...summarize(server), handle: remember(server) }));
+      },
+      async mcpResolve(p) {
+        const server = lookup(p.handle);
+        const result = provider.resolveMcpServerDefinition ? await provider.resolveMcpServerDefinition(server, token) : server;
+        if (!result) throw new Error('Server definition unavailable');
+        return summarize(result);
+      }
+    };
+    const reg = track(kind, id, () => ({ label, schemes }), ops, () => {
+      ids.delete(identity);
+      subscription?.dispose();
+      source.cancel();
+      source.dispose();
+      handles.clear();
+    });
+    ids.add(identity);
+    const subscription = changed?.(() => {
+      handles.clear();
+      reg.change();
+    });
+    return { dispose: reg.dispose };
+  }
+
+  api.workspace ??= {};
+  api.workspace.registerTimelineProvider = (id, label, scheme, provider) =>
+    register('timeline', id, label, [scheme].flat(), provider, provider.onDidChangeTimeline);
+  api.workspace.registerWorkspaceTimelineProvider = (id, label, provider) =>
+    register('timeline', id, label, undefined, provider, provider.onDidChangeWorkspaceTimeline);
+  api.lm.registerMcpServerDefinitionProvider = (id, provider) =>
+    register('mcp', id, id, undefined, provider, provider.onDidChangeMcpServerDefinitions);
+
+  return async kind => {
+    if (kind !== 'timeline' && kind !== 'mcp') throw new Error('Invalid discovery request');
+    await activateContributions(host, kind === 'timeline' ? 'onView:timeline' : 'onMcpCollection:');
+    return [...providers.values()].filter(p => p.kind === kind).map(p => p.snapshot());
+  };
+}
+
+async function activateContributions(host, prefix, exact = false) {
+  const ids = new Set();
+  for (const [event, owners] of host._activationOwners?.().events ?? []) {
+    if (exact ? event === prefix : event.startsWith(prefix)) {
+      for (const id of owners) if (id !== host._activationContext?.getStore()?.id) ids.add(id);
+    }
+  }
+  await Promise.allSettled([...ids].map(id => host._activateExtension(id)));
+}
+
+function asOwner(host, owner, run) {
+  return owner && host._activationContext?.run ? host._activationContext.run({ id: owner }, run) : run();
+}
+
+// Produce replayable independent text and full-part streams from a provider's
+// single progress callback. Retain parts only for the lifetime of the response.
+function chatResponse(api, invoke, token) {
+  const parts = [];
+  let signal = Promise.withResolvers();
+  let done = false;
+  let error;
+  function notify() {
+    signal.resolve();
+    signal = Promise.withResolvers();
+  }
+  function finish(reason) {
+    if (done) return;
+    error = reason;
+    done = true;
+    cancel?.dispose();
+    notify();
+  }
+  const cancel = token.onCancellationRequested(() => finish(new api.CancellationError()));
+  Promise.resolve().then(() => invoke({ report(part) {
+    if (done) return;
+    parts.push(part);
+    notify();
+  } })).then(() => finish(), finish);
+  async function* read(text) {
+    let cursor = 0;
+    while (true) {
+      while (cursor < parts.length) {
+        const part = parts[cursor++];
+        if (!text) yield part;
+        else if (part instanceof api.LanguageModelTextPart) yield part.value;
+      }
+      if (error) throw error;
+      if (done) return;
+      await signal.promise;
+    }
+  }
+  return { text: read(true), stream: read(false) };
+}
+
+function installLanguageModels(api, host, owner, modelRequest, changed) {
+  const tools = new Map();
+  const providers = new Map();
+  const noCancel = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
+  function check(token) {
+    if (token.isCancellationRequested) throw new api.CancellationError();
+  }
+  function register(map, id, provider) {
+    if (map.has(id)) throw new Error('Already registered: ' + id);
+    const entry = { provider, owner: owner(), dispose() {
+      if (map.get(id) !== entry) return;
+      map.delete(id);
+      subscription?.dispose();
+      if (map === providers) changed.fire();
+    } };
+    const subscription = provider.onDidChangeLanguageModelChatInformation?.(() => changed.fire());
+    map.set(id, entry);
+    if (map === providers) changed.fire();
+    return { dispose: entry.dispose };
+  }
+
+  async function consent(entry, id, detail, token) {
+    check(token);
+    const allowed = await modelRequest({ kind: 'toolRequest', caller: owner(), provider: entry.owner, name: id, detail }, token);
+    if (allowed !== true) throw api.LanguageModelError.NoPermissions('Not authorized: ' + id);
+    check(token);
+  }
+  Object.defineProperty(api.lm, 'tools', { get() {
+    const result = new Map();
+    for (const ext of host._extensions?.values() ?? []) {
+      const contributed = ext.manifest.contributes?.languageModelTools;
+      if (!Array.isArray(contributed)) continue;
+      for (const tool of contributed) result.set(tool.name, {
+        name: tool.name, description: tool.modelDescription || tool.description || '', inputSchema: tool.inputSchema, tags: tool.tags ?? []
+      });
+    }
+    for (const name of tools.keys()) if (!result.has(name)) result.set(name, { name, description: '', tags: [], inputSchema: undefined });
+    return structuredClone([...result.values()]);
+  } });
+  api.lm.registerTool = (name, tool) => register(tools, name, tool);
+  api.lm.invokeTool = async (name, options, token = noCancel) => {
+    check(token);
+    if (!tools.has(name)) await activateContributions(host, 'onLanguageModelTool:' + name, true);
+    const entry = tools.get(name);
+    if (!entry) throw api.LanguageModelError.NotFound(name);
+    if (!owner() || entry.owner !== owner()) await consent(entry, name, '允许将本次工具输入发送给目标扩展？', token);
+    if (tools.get(name) !== entry) throw api.LanguageModelError.NotFound(name);
+    const info = await asOwner(host, entry.owner, () => entry.provider.prepareInvocation?.({ input: options.input }, token));
+    const messages = info?.confirmationMessages;
+    if (messages) await consent(entry, name, messages.title + '\n' + (messages.message?.value ?? messages.message), token);
+    check(token);
+    if (tools.get(name) !== entry) throw api.LanguageModelError.NotFound(name);
+    return asOwner(host, entry.owner, () => entry.provider.invoke(options, token));
+  };
+  api.lm.registerLanguageModelChatProvider = (vendor, provider) => register(providers, vendor, provider);
+  api.lm.registerChatModelProvider = api.lm.registerLanguageModelChatProvider;
+  function wrap(vendor, entry, info) {
+    const { id, name, family, version, maxInputTokens, capabilities } = info;
+    async function authorize(token) {
+      if (providers.get(vendor) !== entry) throw api.LanguageModelError.NotFound(id);
+      if (!owner() || owner() !== entry.owner) await consent(entry, name, '允许向此扩展提供的模型发送输入？', token);
+      check(token);
+      if (providers.get(vendor) !== entry) throw api.LanguageModelError.NotFound(id);
+    }
+    return {
+      id, name, vendor, family, version, maxInputTokens, capabilities,
+      async countTokens(text, token = noCancel) {
+        await authorize(token);
+        return asOwner(host, entry.owner, () => entry.provider.provideTokenCount(info, text, token));
+      },
+      async sendRequest(messages, options = {}, token = noCancel) {
+        await authorize(token);
+        const opts = { ...options, toolMode: options.toolMode ?? api.LanguageModelChatToolMode.Auto };
+        return chatResponse(api, progress => asOwner(host, entry.owner,
+          () => entry.provider.provideLanguageModelChatResponse(info, messages, opts, progress, token)), token);
+      }
+    };
+  }
+  return {
+    async select(vendor) {
+      await activateContributions(host, 'onLanguageModelChatProvider:' + (vendor ?? ''), vendor !== undefined);
+      const entries = [...providers].filter(([name]) => !vendor || vendor === name);
+      const lists = await Promise.allSettled(entries.map(async ([name, entry]) => {
+        const info = await asOwner(host, entry.owner, () =>
+          entry.provider.provideLanguageModelChatInformation({ silent: true }, noCancel));
+        return providers.get(name) === entry ? (info ?? []).map(model => wrap(name, entry, model)) : [];
+      }));
+      // A broken extension must not make the user's other models unavailable.
+      return lists.flatMap(result => result.status === 'fulfilled' ? result.value : []);
+    },
+    disposeOwner(id) {
+      for (const item of [...tools.values(), ...providers.values()]) if (item.owner === id) item.dispose();
     }
   };
 }

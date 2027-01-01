@@ -26,6 +26,7 @@ import {
 	IWorkspaceFolder,
 	WorkbenchState
 } from '../../../../platform/workspace/common/workspace.js';
+import { DesktopTerminalBridge } from '../../extensions/browser/desktopTerminalBridge.js';
 import { Markers } from '../../markers/common/markers.js';
 import { ProblemMatcher, ProblemMatcherRegistry /*, ProblemPattern, getResource */ } from '../common/problemMatcher.js';
 
@@ -1915,7 +1916,7 @@ export class TerminalTaskSystem extends Disposable implements ITaskSystem {
 
 		if (task.command.runtime === RuntimeType.CustomExecution) {
 			this._currentTask.shellLaunchConfig = launchConfigs = {
-				customPtyImplementation: undefined,
+				customPtyImplementation: (id, cols, rows) => DesktopTerminalBridge.createTaskPty(this._terminalService, id, cols, rows),
 				waitOnExit,
 				name: this._createTerminalName(task),
 				initialText:

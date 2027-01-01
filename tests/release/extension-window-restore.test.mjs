@@ -17,7 +17,17 @@ async function withWorker(run) {
     f.write('plugin/package.json', JSON.stringify(manifest));
     f.write('plugin/main.cjs', `
       const { window, workspace, languages, commands } = require('vscode');
-      exports.activate = () => {
+      exports.activate = context => {
+        commands.registerCommand('fixture.profile', async value => {
+          if (value) await context.globalState.update('profile', value);
+          await new Promise(resolve => setTimeout(resolve, 10));
+          return [workspace.rootPath, context.globalState.get('profile'), workspace.getConfiguration('oxc.fmt').get('configPath')];
+        });
+        commands.registerCommand('fixture.state', async value => {
+          if (value) await context.workspaceState.update('state', value);
+          await new Promise(resolve => setTimeout(resolve, 10));
+          return { trusted: workspace.isTrusted, value: context.workspaceState.get('state') };
+        });
         const item = window.createStatusBarItem('fixture.info', 2, 5);
         item.text = 'starting';
         item.show();
@@ -127,6 +137,31 @@ test('simultaneous windows can use the same request ID without consuming each ot
     ]);
     expect(value).toBe('first');
     expect(state.commands).toContain('fixture.check');
+  }), 20000);
+
+test('shared workers route async mementos and trust by the requesting window', () =>
+  withWorker(async (first, second, root) => {
+    await first('initialize', { workspaceFolders: [root], windowId: 'first', workspaceId: 'workspace-1', isTrusted: true });
+    await second('initialize', { workspaceFolders: [root], windowId: 'other', workspaceId: 'workspace-2', isTrusted: false });
+    const state = (socket, value) => socket('executeCommand', { command: 'fixture.state', args: [value] });
+    const expected = [{trusted:true, value:'first'}, {trusted:false, value:'second'}];
+    expect(await Promise.all([state(first, 'first'), state(second, 'second')])).toEqual(expected);
+    expect(await Promise.all([state(first), state(second)])).toEqual(expected);
+  }), 20000);
+
+test('one worker keeps settings and global state separate for concurrent profiles', () =>
+  withWorker(async (first, second, root, closeFirst) => {
+    const setup = async (socket, id) => {
+      const folder = path.join(root, id);
+      await socket('setConfiguration', { windowId:id, settings: { 'oxc.fmt.configPath': id } });
+      await socket('initialize', {workspaceFolders:[folder], windowId:id, workspaceId:id, profileId:id, isDefaultProfile:false});
+      return [folder, id, id];
+    };
+    const expected = await Promise.all([setup(first,'one'), setup(second,'two')]);
+    const state = (socket, value) => socket('executeCommand', { command:'fixture.profile', args:[value] });
+    expect(await Promise.all([state(first,'one'), state(second,'two')])).toEqual(expected);
+    await closeFirst();
+    expect(await state(second)).toEqual(expected[1]);
   }), 20000);
 
 test('a restored file watch delivers once and survives the original window closing', () =>
