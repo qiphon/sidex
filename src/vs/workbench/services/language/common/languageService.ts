@@ -306,7 +306,12 @@ export class WorkbenchLanguageService extends LanguageService {
 		// scan completes. The user's files.associations still takes precedence.
 		const vueLanguages = builtinVueLanguages(globalThis._VSCODE_FILE_ROOT ? FileAccess.asBrowserUri(builtinExtensionsPath) : undefined);
 		const vueTrace = vueHighlightSpan('vue-highlight-language');
-		this._registry.setDynamicLanguages(vueLanguages);
+		// Switching from plaintext to JSONC cancels the first settings suggestion.
+		// Seed only the associations until the real extension list replaces them.
+		this._registry.setDynamicLanguages([
+			...vueLanguages,
+			{ id: 'jsonc', filenames: ['settings.json'], extensions: ['.code-workspace'] }
+		]);
 		if (this.isRegisteredLanguageId('vue')) { vueTrace.ready(); } else { vueTrace.failed(); }
 
 		languagesExtPoint.setHandler((extensions: readonly IExtensionPointUser<IRawLanguageExtensionPoint[]>[]) => {

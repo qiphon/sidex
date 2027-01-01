@@ -5,6 +5,7 @@
 
 import * as nls from '../../../../../nls.js';
 import { URI } from '../../../../../base/common/uri.js';
+import { onUnexpectedError } from '../../../../../base/common/errors.js';
 import * as perf from '../../../../../base/common/performance.js';
 import {
 	WorkbenchActionExecutedEvent,
@@ -80,7 +81,7 @@ import { IAsyncDataTreeViewState } from '../../../../../base/browser/ui/tree/asy
 import { FuzzyScore } from '../../../../../base/common/filters.js';
 import { IClipboardService } from '../../../../../platform/clipboard/common/clipboardService.js';
 import { IFileService, FileSystemProviderCapabilities } from '../../../../../platform/files/common/files.js';
-import { IDisposable } from '../../../../../base/common/lifecycle.js';
+import { IDisposable, MutableDisposable } from '../../../../../base/common/lifecycle.js';
 import { Event } from '../../../../../base/common/event.js';
 import { IViewDescriptorService } from '../../../../common/views.js';
 import { IViewsService } from '../../../../services/views/common/viewsService.js';
@@ -236,6 +237,9 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 
 	private dragHandler!: DelayedDragHandler;
 	private _autoReveal: boolean | 'force' | 'focusNoScroll' = false;
+	private deferInitialReveal = false;
+	private readonly pendingReveal = this._register(new MutableDisposable<IDisposable>());
+	private revealing: URI | undefined;
 	private decorationsProvider: ExplorerDecorationsProvider | undefined;
 	private readonly delegate: IExplorerViewContainerDelegate | undefined;
 
@@ -377,6 +381,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 
 		// Update configuration
 		this.onConfigurationUpdated(undefined);
+		this.deferInitialReveal = !this.layoutService.isRestored();
 
 		// When the explorer viewer is loaded, listen to changes to the editor input
 		this._register(
@@ -392,11 +397,27 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 			this.onDidChangeBodyVisibility(async visible => {
 				if (visible) {
 					// Always refresh explorer when it becomes visible to compensate for missing file events #126817
-					await this.setTreeInput();
+					const initial = this.deferInitialReveal;
+					try {
+						await this.setTreeInput();
+					} catch (error) {
+						this.deferInitialReveal = false;
+						onUnexpectedError(error);
+						return;
+					}
+					if (this._store.isDisposed || !this.isBodyVisible() || (initial && !this.deferInitialReveal)) {
+						return;
+					}
 					// Update the collapse / expand  button state
 					this.updateAnyCollapsedContext();
-					// Find resource to focus from active editor input if set
-					this.selectActiveFile(true);
+					if (initial) {
+						this.scheduleInitialReveal();
+					} else {
+						this.selectActiveFile(true);
+					}
+				} else {
+					this.deferInitialReveal = false;
+					this.pendingReveal.clear();
 				}
 			})
 		);
@@ -491,12 +512,15 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 	}
 
 	private async selectActiveFile(reveal = this._autoReveal): Promise<void> {
+		if (this.deferInitialReveal || this._store.isDisposed || !this.isBodyVisible()) {
+			return;
+		}
 		if (this._autoReveal) {
 			const activeFile = EditorResourceAccessor.getCanonicalUri(this.editorService.activeEditor, {
 				supportSideBySide: SideBySideEditor.PRIMARY
 			});
 
-			if (activeFile) {
+			if (activeFile && !this.uriIdentityService.extUri.isEqual(this.revealing, activeFile)) {
 				const focus = this.tree.getFocus();
 				const selection = this.tree.getSelection();
 				if (
@@ -508,9 +532,38 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 					// No action needed, active file is already focused and selected
 					return;
 				}
-				return this.explorerService.select(activeFile, reveal);
+				this.revealing = activeFile;
+				try {
+					await this.explorerService.select(activeFile, reveal);
+				} finally {
+					if (this.revealing === activeFile) {
+						this.revealing = undefined;
+					}
+				}
 			}
 		}
+	}
+
+	// Tree restoration and editor activation can both trigger a full directory walk.
+	// Keep the root interactive and resolve the latest selection once after paint.
+	private scheduleInitialReveal(): void {
+		if (this.pendingReveal.value) {
+			return;
+		}
+		const target = DOM.getWindow(this.container);
+		this.pendingReveal.value = DOM.scheduleAtNextAnimationFrame(target, () => {
+			this.pendingReveal.value = DOM.runWhenWindowIdle(
+				target,
+				() => {
+					this.deferInitialReveal = false;
+					this.pendingReveal.clear();
+					if (!this.hasFocus()) {
+						void this.selectActiveFile();
+					}
+				},
+				500
+			);
+		});
 	}
 
 	private createTree(container: HTMLElement): void {
@@ -953,15 +1006,20 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 			}
 		}));
 
-		this.progressService.withProgress(
-			{
-				location: ProgressLocation.Explorer,
-				delay: this.layoutService.isRestored() ? 800 : 1500 // reduce progress visibility when still restoring
-			},
-			_progress => promise
-		);
-
-		await promise;
+		try {
+			await this.progressService.withProgress(
+				{
+					location: ProgressLocation.Explorer,
+					delay: this.layoutService.isRestored() ? 800 : 1500 // reduce progress visibility when still restoring
+				},
+				_progress => promise
+			);
+		} finally {
+			// A rejected tree input must not block subsequent refreshes and reveals.
+			if (this.setTreeInputPromise === promise) {
+				this.setTreeInputPromise = undefined;
+			}
+		}
 		if (!this.decorationsProvider) {
 			this.decorationsProvider = new ExplorerDecorationsProvider(this.explorerService, this.contextService);
 			this._register(this.decorationService.registerDecorationsProvider(this.decorationsProvider));

@@ -8,6 +8,7 @@ import { loadNlsMessages, type NlsEntry } from './nls-loader.js';
 import { installErrorListeners, runtimeErrors } from './runtime-errors.js';
 import { startupEvent, startupSpan } from './startup-log.js';
 import { URI, UriComponents } from './vs/base/common/uri.js';
+import { setTimeout0 } from './vs/base/common/platform.js';
 import { Event, Emitter } from './vs/base/common/event.js';
 import type { IURLCallbackProvider } from './vs/workbench/services/url/browser/urlService.js';
 
@@ -16,7 +17,6 @@ installErrorListeners(window);
 async function sidexOpenFolder() {
 	try {
 		const { open } = await import('@tauri-apps/plugin-dialog');
-		const { URI } = await import('./vs/base/common/uri.js');
 		const selected = await open({ directory: true, multiple: false });
 		if (selected && typeof selected === 'string') {
 			navigateToFolder(URI.file(selected).toString());
@@ -100,28 +100,27 @@ async function boot() {
 	const menuEntries = await loadNlsMessages().then(entries => { nlsTrace.ready(); return entries; }, error => { nlsTrace.failed(); throw error; });
 
 	const modulesTrace = startupSpan('workbench-modules');
-	await Promise.all([
+	const [{ create, commands }, bridge] = await Promise.all([
+		import('./vs/workbench/browser/web.factory.js'),
+		(globalThis as any).__SIDEX_TAURI__ ? import('./vs/platform/sidex/common/sidexServices.js') : undefined,
 		import('./vs/workbench/browser/actions/shellCommand.contribution.js'),
-		import('./vs/workbench/workbench.common.main.js').catch(e => {
-			console.error('[SideX] Barrel "common" failed:', e);
-			throw e;
-		}),
-		import('./vs/workbench/browser/web.main.js').catch(e => {
-			console.error('[SideX] Barrel "web.main" failed:', e);
-			throw e;
-		}),
-		import('./vs/workbench/browser/parts/dialogs/dialog.web.contribution.js').catch(e => {
-			console.error('[SideX] Barrel "web-dialog" failed:', e);
-			throw e;
-		}),
-		import('./vs/workbench/workbench.web.main.js').catch(e => {
-			console.error('[SideX] Barrel "web-services" failed:', e);
-			throw e;
+		import('./vs/workbench/browser/web.main.js'),
+		import('./vs/workbench/workbench.core.main.js').then(async () => {
+			// Fetch all stages up front, but let the WebView handle events
+			// between ordered batches of synchronous registrations.
+			await new Promise<void>(setTimeout0);
+			await import('./vs/workbench/workbench.views.main.js');
+			await new Promise<void>(setTimeout0);
+			await Promise.all([
+				import('./vs/workbench/workbench.common.main.js'),
+				import('./vs/workbench/browser/parts/dialogs/dialog.web.contribution.js'),
+				import('./vs/workbench/workbench.web.main.js')
+			]);
 		})
-	]).then(() => modulesTrace.ready(), error => { modulesTrace.failed(); throw error; });
+	]).then(result => { modulesTrace.ready(); return result; }, error => { modulesTrace.failed(); throw error; });
 
 	// SideX Rust bridge initialization — make services available before workbench creation
-	if ((globalThis as any).__SIDEX_TAURI__) {
+	if (bridge) {
 		const bridgeTrace = startupSpan('rust-bridge');
 		try {
 		const {
@@ -134,7 +133,7 @@ async function boot() {
 			SideXExtensionService,
 			SideXKeymapService,
 			SideXFileSystemProvider
-		} = await import('./vs/platform/sidex/common/sidexServices.js');
+		} = bridge;
 
 		(globalThis as any).__SIDEX_SERVICES__ = {
 			editor: SideXEditorBridge.getInstance(),
@@ -153,9 +152,7 @@ async function boot() {
 		} catch (error) { bridgeTrace.failed(); throw error; }
 	}
 
-	const { create, commands } = await import('./vs/workbench/browser/web.factory.js');
 	setupMenuActions(commands.executeCommand);
-	const { URI } = await import('./vs/base/common/uri.js');
 
 	if (document.readyState === 'loading') {
 		await new Promise<void>(r => window.addEventListener('DOMContentLoaded', () => r()));

@@ -23,7 +23,7 @@ import {
 	Dimension
 } from '../../base/browser/dom.js';
 import { onDidChangeFullscreen, isFullscreen, isWCOEnabled } from '../../base/browser/browser.js';
-import { isWindows, isLinux, isMacintosh, isWeb, isIOS } from '../../base/common/platform.js';
+import { isWindows, isLinux, isMacintosh, isWeb, isIOS, setTimeout0 } from '../../base/common/platform.js';
 import {
 	EditorInputCapabilities,
 	GroupIdentifier,
@@ -1269,6 +1269,9 @@ export abstract class Layout extends Disposable implements IWorkbenchLayoutServi
 
 		// Restore default views (only when `IDefaultLayout` is provided)
 		const restoreDefaultViewsPromise = (async () => {
+			// Give editors and ready CLI requests a head start. All
+			// view containers share this boundary and still gate layout readiness.
+			await new Promise<void>(setTimeout0);
 			if (this.state.initialization.views.defaults?.length) {
 				mark('code/willOpenDefaultViews');
 

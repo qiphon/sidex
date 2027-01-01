@@ -56,9 +56,12 @@ function preloadWorkbench(): import('vite').Plugin {
         }
         chunk.imports.forEach(preload);
       }
+      const startupEntries = new Set([
+        'workbench.core.main', 'workbench.views.main', 'workbench.web.main',
+        'web.main', 'web.factory', 'shellCommand.contribution', 'sidexServices',
+      ]);
       for (const chunk of Object.values(bundle)) {
-        if (chunk.type === 'chunk' && chunk.isDynamicEntry &&
-            (chunk.name === 'workbench.common.main' || chunk.name === 'workbench.web.main')) {
+        if (chunk.type === 'chunk' && chunk.isDynamicEntry && startupEntries.has(chunk.name)) {
           preload(chunk.fileName);
         }
       }

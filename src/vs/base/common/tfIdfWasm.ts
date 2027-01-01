@@ -38,8 +38,6 @@ async function ensureWasm(): Promise<any> {
 	return wasmModule;
 }
 
-ensureWasm();
-
 export interface WasmTfIdfEngine {
 	updateDocument(key: string, chunks: string[]): void;
 	deleteDocument(key: string): void;
@@ -49,6 +47,7 @@ export interface WasmTfIdfEngine {
 
 export function createWasmTfIdfEngine(): WasmTfIdfEngine | null {
 	if (!wasmModule) {
+		if (!initPromise) { void ensureWasm(); }
 		return null;
 	}
 

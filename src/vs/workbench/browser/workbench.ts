@@ -190,6 +190,7 @@ export class Workbench extends Layout {
 
 				// Layout
 				this.layout();
+				mark('code/didLayoutWorkbench');
 
 				// Restore
 				this.restore(lifecycleService);

@@ -879,6 +879,7 @@ export class Configuration {
 
 		if (!overrides.resource) {
 			this._workspaceConsolidatedConfiguration = null;
+			this._foldersConsolidatedConfigurations.clear();
 		}
 	}
 
@@ -1173,7 +1174,10 @@ export class Configuration {
 		if (!folderConsolidatedConfiguration) {
 			const workspaceConsolidateConfiguration = this.getWorkspaceConsolidatedConfiguration();
 			const folderConfiguration = this._folderConfigurations.get(folder);
-			if (folderConfiguration) {
+			// In a single-folder workspace the same model is already applied at
+			// workspace scope. Only reapply it over intervening memory settings.
+			if (folderConfiguration && !folderConfiguration.isEmpty() &&
+				(folderConfiguration !== this._workspaceConfiguration || !this._memoryConfiguration.isEmpty())) {
 				folderConsolidatedConfiguration = workspaceConsolidateConfiguration.merge(folderConfiguration);
 				this._foldersConsolidatedConfigurations.set(folder, folderConsolidatedConfiguration);
 			} else {

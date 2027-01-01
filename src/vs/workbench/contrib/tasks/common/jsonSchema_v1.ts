@@ -5,7 +5,8 @@
 
 import * as nls from '../../../../nls.js';
 import * as Objects from '../../../../base/common/objects.js';
-import { IJSONSchema } from '../../../../base/common/jsonSchema.js';
+import { Lazy } from '../../../../base/common/lazy.js';
+import { IJSONSchema, IJSONSchemaMap } from '../../../../base/common/jsonSchema.js';
 
 import { ProblemMatcherRegistry } from './problemMatcher.js';
 
@@ -74,18 +75,6 @@ const shellCommand: IJSONSchema = {
 	)
 };
 
-schema.definitions = Objects.deepClone(commonSchema.definitions);
-const definitions = schema.definitions!;
-definitions['commandConfiguration']['properties']!['isShellCommand'] = Objects.deepClone(shellCommand);
-definitions['taskDescription']['properties']!['isShellCommand'] = Objects.deepClone(shellCommand);
-definitions['taskRunnerConfiguration']['properties']!['isShellCommand'] = Objects.deepClone(shellCommand);
-
-Object.getOwnPropertyNames(definitions).forEach(key => {
-	const newKey = key + '1';
-	definitions[newKey] = definitions[key];
-	delete definitions[key];
-});
-
 function fixReferences(literal: Record<string, unknown> | unknown[]) {
 	if (Array.isArray(literal)) {
 		literal.forEach(element => {
@@ -105,9 +94,27 @@ function fixReferences(literal: Record<string, unknown> | unknown[]) {
 		});
 	}
 }
-fixReferences(schema as unknown as Record<string, unknown>);
+let matchersReady = false;
+const taskSchema = new Lazy(() => {
+	schema.definitions = Objects.deepClone(commonSchema.definitions);
+	const definitions = schema.definitions!;
+	definitions['commandConfiguration']['properties']!['isShellCommand'] = Objects.deepClone(shellCommand);
+	definitions['taskDescription']['properties']!['isShellCommand'] = Objects.deepClone(shellCommand);
+	definitions['taskRunnerConfiguration']['properties']!['isShellCommand'] = Objects.deepClone(shellCommand);
 
-ProblemMatcherRegistry.onReady().then(() => {
+	Object.getOwnPropertyNames(definitions).forEach(key => {
+		const newKey = key + '1';
+		definitions[newKey] = definitions[key];
+		delete definitions[key];
+	});
+	fixReferences(schema as unknown as Record<string, unknown>);
+	if (matchersReady) {
+		updateProblemMatchers(definitions);
+	}
+	return schema;
+});
+
+function updateProblemMatchers(definitions: IJSONSchemaMap) {
 	try {
 		const matcherIds = ProblemMatcherRegistry.keys().map(key => '$' + key);
 		definitions.problemMatcherType1.oneOf![0].enum = matcherIds;
@@ -115,6 +122,16 @@ ProblemMatcherRegistry.onReady().then(() => {
 	} catch (_err) {
 		console.log('Installing problem matcher ids failed');
 	}
+}
+
+ProblemMatcherRegistry.onReady().then(() => {
+	matchersReady = true;
+	if (taskSchema.rawValue) {
+		updateProblemMatchers(taskSchema.rawValue.definitions!);
+	}
 });
 
-export default schema;
+export default {
+	get oneOf() { return taskSchema.value.oneOf; },
+	get definitions() { return taskSchema.value.definitions; }
+} satisfies IJSONSchema;

@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { CancellationToken } from '../../../../base/common/cancellation.js';
+import { Event } from '../../../../base/common/event.js';
 import { MarkdownString } from '../../../../base/common/htmlContent.js';
 import { Lazy } from '../../../../base/common/lazy.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
@@ -30,7 +31,8 @@ import { WorkbenchContributionsRegistry } from '../../../common/contributions.js
 import {
 	folderSettingsSchemaId,
 	profileSettingsSchemaId,
-	userSettingsSchemaId
+	userSettingsSchemaId,
+	workspaceSettingsSchemaId
 } from '../../../services/configuration/common/configuration.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
 
@@ -40,6 +42,8 @@ const settingsSchemas = [
 	{ pattern: '**/.vscode/settings.json', uri: folderSettingsSchemaId },
 	{ pattern: '**/*.code-workspace', uri: 'vscode://schemas/workspaceConfig' }
 ];
+
+const settingsSchemaIds = new Set([...settingsSchemas.map(schema => schema.uri), workspaceSettingsSchemaId]);
 
 export class SettingsCompletionProvider extends Disposable implements CompletionItemProvider {
 	readonly _debugDisplayName = 'settings.json';
@@ -55,11 +59,9 @@ export class SettingsCompletionProvider extends Disposable implements Completion
 	}
 
 	private async createLanguageService() {
-		// Both the settings schemas and dynamic enums (e.g. editor.defaultFormatter) are populated
-		// by restored contributions after extension discovery. Don't cache an early, empty snapshot.
+		// Dynamic enums such as editor.defaultFormatter depend on extension discovery.
 		const [json] = await Promise.all([
 			import('vscode-json-languageservice'),
-			WorkbenchContributionsRegistry.INSTANCE.whenRestored,
 			this.extensionService.whenInstalledExtensionsRegistered()
 		]);
 		const registry = Registry.as<IJSONContributionRegistry>(Extensions.JSONContribution);
@@ -67,6 +69,20 @@ export class SettingsCompletionProvider extends Disposable implements Completion
 			clientCapabilities: json.ClientCapabilities.LATEST,
 			// Resolve references against the workbench only. Never fetch URLs from a settings file.
 			schemaRequestService: async uri => {
+				// Settings schemas can arrive after extension discovery. Wait for the
+				// requested schema, not the whole queue of idle workbench contributions.
+				if (settingsSchemaIds.has(uri) && !registry.hasSchemaContent(uri)) {
+					const registered = Event.toPromise(
+						Event.filter(registry.onDidChangeSchema, id => id === uri && registry.hasSchemaContent(uri)),
+						this._store
+					);
+					try {
+						// If registration failed, retain the original fallback at restoration.
+						await Promise.race([registered, WorkbenchContributionsRegistry.INSTANCE.whenRestored]);
+					} finally {
+						registered.cancel();
+					}
+				}
 				const content = registry.getSchemaContent(uri);
 				if (!content) {
 					throw new Error(`Unknown settings schema: ${uri}`);

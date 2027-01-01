@@ -38,10 +38,9 @@ async function ensureWasm(): Promise<any> {
 	return wasmModule;
 }
 
-ensureWasm();
-
 export function wasmSha1(input: string): string | null {
 	if (!wasmModule) {
+		if (!initPromise) { void ensureWasm(); }
 		return null;
 	}
 	return wasmModule.sha1_hash(input);
@@ -49,6 +48,7 @@ export function wasmSha1(input: string): string | null {
 
 export function wasmSha1Streaming(): WasmSha1Handle | null {
 	if (!wasmModule) {
+		if (!initPromise) { void ensureWasm(); }
 		return null;
 	}
 	const instance = new wasmModule.Sha1();

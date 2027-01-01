@@ -3,15 +3,23 @@ import { test, expect } from 'bun:test';
 import { chromium } from 'playwright';
 import { installDesktop } from './workbench.mjs';
 
-test('the built entry preloads both workbench entrypoints without evaluating them before localization', async () => {
+async function expectPreloaded(names) {
   const html = await Bun.file('dist/index.html').text();
   const hints = [...html.matchAll(/<link [^>]*rel="modulepreload"[^>]*href="([^"]+)"/g)].map(match => match[1]);
-  for (const name of ['workbench.common.main', 'workbench.web.main']) {
+  for (const name of names) {
     const paths = hints.filter(path => path.startsWith('/assets/' + name + '-'));
     expect(paths).toHaveLength(1);
     expect(await Bun.file('dist' + paths[0]).exists()).toBeTrue();
     expect(html).not.toContain('src="' + paths[0] + '"');
   }
+}
+
+test('the built entry preloads both workbench entrypoints without evaluating them before localization', async () => {
+  await expectPreloaded(['workbench.common.main', 'workbench.web.main']);
+});
+
+test('the desktop preloads split registrations and the creation path, without executing them as scripts', async () => {
+  await expectPreloaded(['workbench.core.main', 'workbench.views.main', 'shellCommand.contribution', 'web.main', 'web.factory', 'sidexServices']);
 });
 
 test('a missing language pack and unresponsive gallery allow CLI launch, restore and typing', async () => {
@@ -58,6 +66,12 @@ test('a missing language pack and unresponsive gallery allow CLI launch, restore
     await page.keyboard.type('z');
     await page.locator('.monaco-editor .view-lines').filter({ hasText: 'zsample' }).first().waitFor({ timeout: 3000 });
     const events = await page.evaluate(() => window.events);
+    const marks = await page.evaluate(() => performance.getEntriesByType('mark').map(mark => mark.name));
+    const stages = ['code/didLayoutWorkbench', 'code/willRestoreEditors', 'code/didRestoreEditors'];
+    expect(marks.filter(name => stages.includes(name))).toEqual(stages);
+    // The CLI file can start resolving while the sidebar is still queued.
+    expect(marks.indexOf('code/willSetInputToTextFileEditor')).toBeGreaterThan(0);
+    expect(marks.indexOf('code/willSetInputToTextFileEditor')).toBeLessThan(marks.indexOf('code/willRestoreViewlet'));
     const icons = await page.evaluate(() => ({
       first: window.firstSearchIcon, writes: window.iconWrites,
       sheets: [...document.querySelectorAll('style[id^="codiconStyles"]')].map(style => style.id)

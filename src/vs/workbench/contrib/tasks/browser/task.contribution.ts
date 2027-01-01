@@ -5,6 +5,7 @@
 
 import * as nls from '../../../../nls.js';
 
+import { Lazy } from '../../../../base/common/lazy.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { Registry } from '../../../../platform/registry/common/platform.js';
 import { LifecyclePhase } from '../../../services/lifecycle/common/lifecycle.js';
@@ -463,6 +464,13 @@ quickAccessRegistry.registerQuickAccessProvider({
 });
 
 // tasks.json validation
+// Register the schema synchronously, but only clone and patch the versioned
+// definitions when a JSON consumer actually requests their content.
+const taskSchemas = new Lazy(() => ({
+	definitions: { ...schemaVersion1.definitions, ...schemaVersion2.definitions },
+	oneOf: [...(schemaVersion2.oneOf || []), ...(schemaVersion1.oneOf || [])]
+}));
+
 const schema: IJSONSchema = {
 	id: tasksSchemaId,
 	description: 'Task definition file',
@@ -484,14 +492,10 @@ const schema: IJSONSchema = {
 				group: 'build'
 			}
 		]
-	}
+	},
+	get definitions() { return taskSchemas.value.definitions; },
+	get oneOf() { return taskSchemas.value.oneOf; }
 };
-
-schema.definitions = {
-	...schemaVersion1.definitions,
-	...schemaVersion2.definitions
-};
-schema.oneOf = [...(schemaVersion2.oneOf || []), ...(schemaVersion1.oneOf || [])];
 
 const jsonRegistry = <jsonContributionRegistry.IJSONContributionRegistry>(
 	Registry.as(jsonContributionRegistry.Extensions.JSONContribution)

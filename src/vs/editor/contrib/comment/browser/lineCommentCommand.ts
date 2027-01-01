@@ -47,6 +47,65 @@ export const enum Type {
 	ForceRemove = 2
 }
 
+// A Vue model can be editable before TextMate publishes its embedded languages.
+// Only inspect a bounded prefix, and skip the contents of non-script SFC blocks.
+function pendingVueScriptLanguage(model: ITextModel, line: number, endLine: number): string | undefined {
+	if (line === 1) {
+		return undefined;
+	}
+	// Only infer a single comment syntax for selections wholly inside the script.
+	let remaining = 256 * 1024 - model.getOffsetAt(new Position(line, 1));
+	for (let n = line; n <= endLine; n++) {
+		if (remaining <= 0) {
+			return undefined;
+		}
+		const content = model.getLineContent(n);
+		remaining -= content.length + 1;
+		if (remaining < 0 || /<\/script\s*>/i.test(content)) {
+			return undefined;
+		}
+	}
+	const prefix = model.getValueInRange(new Range(1, 1, line, 1));
+	const tags = /<!--[\s\S]*?(?:-->|$)|{{[\s\S]*?(?:}}|$)|<(\/?)([\w:-]+)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/g;
+	let block = '';
+	let depth = 0;
+	let match;
+	while ((match = tags.exec(prefix))) {
+		const [tag, closing, name] = match;
+		if (!name || tag.endsWith('/>')) {
+			continue;
+		}
+		if (depth) {
+			if (name === block) {
+				depth += closing ? -1 : 1;
+			}
+		} else if (!closing && name === 'script') {
+			const end = /<\/script\s*>/gi;
+			end.lastIndex = tags.lastIndex;
+			if (!end.exec(prefix)) {
+				const lang = /\slang\s*=\s*["']?([^\s"'>]+)/.exec(tag)?.[1] ?? 'js';
+				switch (lang) {
+					case 'js':
+						return 'javascript';
+					case 'ts':
+						return 'typescript';
+					case 'jsx':
+						return 'javascriptreact';
+					case 'tsx':
+						return 'typescriptreact';
+					default:
+						return undefined;
+				}
+			}
+			tags.lastIndex = end.lastIndex;
+		} else if (!closing) {
+			block = name;
+			depth = 1;
+		}
+	}
+	return undefined;
+}
+
 export class LineCommentCommand implements ICommand {
 	private readonly _selection: Selection;
 	private readonly _indentSize: number;
@@ -92,7 +151,14 @@ export class LineCommentCommand implements ICommand {
 		const languageId = model.getLanguageIdAtPosition(startLineNumber, 1);
 
 		const config = languageConfigurationService.getLanguageConfiguration(languageId).comments;
-		const commentStr = config ? config.lineCommentToken : null;
+		let commentStr = config?.lineCommentToken;
+		if (!commentStr && (languageId === 'vue' || languageId === 'html' ||
+			(!config && /^(java|type)script(react)?$/.test(languageId))) && model.getLanguageId() === 'vue') {
+			const embedded = pendingVueScriptLanguage(model, startLineNumber, endLineNumber);
+			if (embedded) {
+				commentStr = languageConfigurationService.getLanguageConfiguration(embedded).comments?.lineCommentToken ?? '//';
+			}
+		}
 		if (!commentStr) {
 			// Mode does not support line comments
 			return null;

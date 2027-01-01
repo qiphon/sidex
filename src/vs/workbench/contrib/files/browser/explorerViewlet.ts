@@ -76,14 +76,22 @@ export class ExplorerViewletViewsContribution extends Disposable implements IWor
 	) {
 		super();
 
-		progressService
-			.withProgress({ location: ProgressLocation.Explorer }, () => workspaceContextService.getCompleteWorkspace())
-			.finally(() => {
-				this.registerViews();
+		const initialize = () => {
+			this.registerViews();
+			this._register(workspaceContextService.onDidChangeWorkbenchState(() => this.registerViews()));
+			this._register(workspaceContextService.onDidChangeWorkspaceFolders(() => this.registerViews()));
+		};
 
-				this._register(workspaceContextService.onDidChangeWorkbenchState(() => this.registerViews()));
-				this._register(workspaceContextService.onDidChangeWorkspaceFolders(() => this.registerViews()));
-			});
+		// Only workspace files can still be resolving their roots. For a folder or empty
+		// window, publish descriptors before sidebar restore sees an empty Explorer
+		// and constructs a fallback view (usually Search).
+		if (workspaceContextService.getWorkbenchState() === WorkbenchState.WORKSPACE) {
+			progressService
+				.withProgress({ location: ProgressLocation.Explorer }, () => workspaceContextService.getCompleteWorkspace())
+				.finally(initialize);
+		} else {
+			initialize();
+		}
 	}
 
 	private registerViews(): void {
