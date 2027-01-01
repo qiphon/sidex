@@ -39,6 +39,15 @@ export interface TeamSnapshot {
 	usage: TeamUsage;
 }
 
+export interface RuntimeCheckpoint {
+	snapshot: TeamSnapshot;
+	spentUSD: number;
+	settledCalls: number;
+	budgetUSD: number;
+	readOnly: boolean;
+	budgetError?: string;
+}
+
 export interface TeamRequest {
 	task: TeamTask;
 	prompt: string;
@@ -136,12 +145,30 @@ function parseWorkers(output: string, model: string): TeamTask[] {
 	return sorted;
 }
 
-function promptFor(task: TeamTask, tasks: TeamTask[], readOnly: boolean): string {
+function initialTasks(model: string, goal: string): TeamTask[] {
+	const planner = makeTask('planner', model, 'Plan', goal);
+	const summary = makeTask('summary', model, 'Summary', goal);
+	summary.dependsOn = ['planner'];
+	return [planner, summary];
+}
+
+function applyPlan(tasks: TeamTask[], output: string, options: TeamOptions): void {
+	const workers = parseWorkers(output, options.workerModel || options.model);
+	const review = makeTask('reviewer', options.reviewerModel || options.model, 'Review', tasks[0].goal);
+	review.dependsOn = workers.map(t => t.id);
+	tasks[1].dependsOn = [review.id];
+	tasks.splice(1, 0, ...workers, review);
+}
+
+function promptFor(task: TeamTask, tasks: TeamTask[], readOnly: boolean, interrupted: boolean): string {
 	const instructions = [
 		'Use the user’s language. Do not delegate, change permissions, commit or push.',
 		readOnly ? 'Read only. Never modify files or run mutating commands.' :
 			'Work only on your assigned task. Modify only the exact files in paths. Respect user changes.',
 	];
+	if (interrupted) {
+		instructions.push('This task was interrupted. Continue the unfinished work. Verify the current state before acting. Do not repeat completed edits or commands.');
+	}
 	switch (task.role) {
 		case 'planner':
 			instructions.push(
@@ -201,12 +228,66 @@ function settleUsage(total: TeamUsage, call: TeamUsage, first: boolean): void {
 	}
 }
 
+function validUsage(usage: TeamUsage): boolean {
+	return !!usage && typeof usage === 'object' && !Array.isArray(usage) &&
+		usageFields.every(key => usage[key] === undefined || (Number.isFinite(usage[key]) && usage[key] >= 0));
+}
+
+// Derive the authoritative graph again from the planner output. A stored task
+// must not be able to promote its role, model, dependencies, or write scope.
+function validateCheckpoint(checkpoint: RuntimeCheckpoint, options: TeamOptions): void {
+	const { snapshot, spentUSD, settledCalls, budgetUSD, readOnly, budgetError } = checkpoint;
+	const { tasks, status } = snapshot;
+	const invalid = new Error('任务恢复数据无效，或模型、权限、预算与原任务不匹配。');
+	if (!Array.isArray(tasks) || tasks.length < 2 || tasks.length > 15 ||
+		typeof tasks[0].goal !== 'string' || !tasks[0].goal.trim() || !options.model.trim() ||
+		typeof readOnly !== 'boolean' || (readOnly && !options.readOnly) ||
+		!Number.isFinite(budgetUSD) || budgetUSD < 0 || budgetUSD !== (options.budgetUSD ?? 0) ||
+		!Number.isSafeInteger(settledCalls) || settledCalls < 0 ||
+		!Number.isFinite(spentUSD) || spentUSD < 0 || !validUsage(snapshot.usage) ||
+		(snapshot.usage.costUSD ?? 0) > spentUSD + 1e-8 ||
+		(budgetError !== undefined && typeof budgetError !== 'string') ||
+		!['planning', 'running', 'summarizing', 'completed', 'partial', 'failed', 'cancelled'].includes(status) ||
+		typeof snapshot.summary !== 'string') {
+		throw invalid;
+	}
+	const graph = initialTasks(options.model, tasks[0].goal);
+	if (tasks[0].status === 'completed') {
+		applyPlan(graph, tasks[0].output, options);
+	}
+	if (graph.length !== tasks.length || (status === 'completed' && tasks.some(t => t.status !== 'completed')) ||
+		(!['planning', 'running', 'summarizing'].includes(status) && tasks.some(pending))) {
+		throw invalid;
+	}
+	for (const [i, task] of tasks.entries()) {
+		const expected = graph[i];
+		if (task.id !== expected.id || task.role !== expected.role || task.title !== expected.title ||
+			task.model !== expected.model || task.goal !== expected.goal ||
+			JSON.stringify(task.dependsOn) !== JSON.stringify(expected.dependsOn) ||
+			JSON.stringify(task.paths) !== JSON.stringify(expected.paths) ||
+			!['queued', 'waiting', 'running', 'completed', 'failed', 'cancelled', 'blocked'].includes(task.status) ||
+			!Number.isSafeInteger(task.attempt) || task.attempt < 0 || !validUsage(task.usage) ||
+			(pending(task) && task.endedAt !== undefined) ||
+			typeof task.output !== 'string' || (task.status === 'completed' && !task.output.trim()) ||
+			!Array.isArray(task.supplements) || task.supplements.some(s => typeof s.text !== 'string' || typeof s.delivered !== 'boolean')) {
+			throw invalid;
+		}
+		if (task.status === 'running' || task.status === 'completed') {
+			const deps = tasks.filter(t => task.dependsOn.includes(t.id));
+			if (!task.attempt || (task.role === 'summary' ? deps.some(pending) : deps.some(t => t.status !== 'completed'))) {
+				throw invalid;
+			}
+		}
+	}
+}
+
 export class TeamRuntime {
-	private readonly state: TeamSnapshot = { status: 'idle', tasks: [], summary: '', usage: {} };
+	private state: TeamSnapshot = { status: 'idle', tasks: [], summary: '', usage: {} };
 	private readonly running = new Map<TeamTask, AbortController>();
 	private readonly options: TeamOptions;
 	private readonly concurrency: number;
-	private goal = '';
+	private readonly interrupted = new Set<TeamTask>();
+	private readonly activeUsage = new Map<string, TeamUsage>();
 	private budgetError?: string;
 	private spentUSD = 0;
 	private settledCalls = 0;
@@ -222,21 +303,69 @@ export class TeamRuntime {
 		return structuredClone(this.state);
 	}
 
+	checkpoint(): RuntimeCheckpoint {
+		const snapshot = this.snapshot;
+		let settledCalls = this.settledCalls;
+		let budgetError = this.budgetError;
+		const budgetUSD = this.options.budgetUSD ?? 0;
+		// Fold in-flight deltas into the copy only. Every save represents a
+		// possible interruption, without double-counting on the live runtime.
+		for (const task of snapshot.tasks) {
+			const usage = this.activeUsage.get(task.id);
+			if (usage) {
+				if (budgetUSD > 0 && usage.costUSD === undefined) {
+					budgetError ??= 'Model cost unavailable. Cannot enforce the team budget.';
+				}
+				settleUsage(snapshot.usage, usage, settledCalls++ === 0);
+				settleUsage(task.usage, usage, task.attempt === 1);
+			}
+		}
+		return {
+			snapshot, spentUSD: this.spentUSD, settledCalls, budgetError,
+			readOnly: !!this.options.readOnly, budgetUSD,
+		};
+	}
+
+	resume(checkpoint: RuntimeCheckpoint): Promise<TeamSnapshot> {
+		if (this.done) { return this.done; }
+		validateCheckpoint(checkpoint, this.options);
+		this.state = structuredClone(checkpoint.snapshot);
+		this.spentUSD = checkpoint.spentUSD;
+		this.settledCalls = checkpoint.settledCalls;
+		this.budgetError = checkpoint.budgetError;
+		if (!['planning', 'running', 'summarizing'].includes(this.state.status)) {
+			// The previous process may have exited between completing the last
+			// call and writing the final report to the conversation. No live
+			// execution permissions or endpoint are required for that repair.
+			if (this.state.status !== 'completed') { this.state.retryable = false; }
+			this.done = Promise.resolve(this.snapshot);
+			this.options.onChange(this.snapshot);
+			return this.done;
+		}
+		if (this.budgetError) {
+			this.stopForBudget(this.budgetError);
+		} else if (checkpoint.budgetUSD > 0 && this.spentUSD >= checkpoint.budgetUSD) {
+			this.stopForBudget('Team budget reached.');
+		}
+		for (const task of this.state.tasks) {
+			if (pending(task) && task.attempt > 0) { this.interrupted.add(task); }
+			if (task.status === 'running') { task.status = 'waiting'; }
+		}
+		return this.begin();
+	}
+
 	start(goal: string): Promise<TeamSnapshot> {
 		if (this.done) {
 			return this.done;
 		}
-		this.goal = goal.trim();
-		if (!this.goal || !this.options.model.trim()) {
+		goal = goal.trim();
+		if (!goal || !this.options.model.trim()) {
 			this.state.status = 'failed';
 			this.state.error = 'Choose an enabled model and enter a goal.';
 			this.options.onChange(this.snapshot);
 			return this.done = Promise.resolve(this.snapshot);
 		}
-		const planner = makeTask('planner', this.options.model, 'Plan', this.goal);
-		const summary = makeTask('summary', this.options.model, 'Summary', this.goal);
-		summary.dependsOn = ['planner'];
-		this.state.tasks.push(planner, summary);
+		this.state.tasks = initialTasks(this.options.model, goal);
 		return this.begin();
 	}
 
@@ -364,16 +493,16 @@ export class TeamRuntime {
 			if (budget > 0 && this.spentUSD >= budget && !(task.role === 'summary' && this.spentUSD === budget)) {
 				this.stopForBudget('Team budget reached.');
 			}
+			this.activeUsage.set(task.id, callUsage);
+			this.options.onChange(this.snapshot);
 		};
 		const timeout = setTimeout(() => controller.abort(new Error('Agent timed out')), this.options.timeoutMs ?? 300000);
 		try {
 			if (signal.aborted) {
 				throw signal.reason;
 			}
-			const prompt = promptFor(task, this.state.tasks, readOnly);
-			for (const s of task.supplements) {
-				s.delivered = true;
-			}
+			const prompt = promptFor(task, this.state.tasks, readOnly, this.interrupted.delete(task));
+			const sent = task.supplements.slice();
 			const response = await new Promise<TeamResponse>((resolve, reject) => {
 				signal.addEventListener('abort', () => reject(signal.reason), { once: true });
 				this.options.run({ task: structuredClone(task), prompt, readOnly, signal, reportUsage }).then(resolve, reject);
@@ -391,6 +520,9 @@ export class TeamRuntime {
 			if (!response.output?.trim()) {
 				throw new Error('Empty agent response');
 			}
+			// Only a received result acknowledges its instructions. If the
+			// process exits mid-follow-up, the next attempt still needs them.
+			for (const s of sent) { s.delivered = true; }
 			task.output = response.output;
 			if (task.supplements.some(s => !s.delivered)) {
 				if (budget > 0 && this.spentUSD >= budget) {
@@ -401,11 +533,7 @@ export class TeamRuntime {
 				return;
 			}
 			if (task.role === 'planner') {
-				const workers = parseWorkers(task.output, this.options.workerModel || this.options.model);
-				const review = makeTask('reviewer', this.options.reviewerModel || this.options.model, 'Review', this.goal);
-				review.dependsOn = workers.map(t => t.id);
-				this.state.tasks[1].dependsOn = [review.id];
-				this.state.tasks.splice(1, 0, ...workers, review);
+				applyPlan(this.state.tasks, task.output, this.options);
 			} else if (task.role === 'reviewer') {
 				const review = parseObject(task.output);
 				if (typeof review.summary !== 'string' || !review.summary.trim()) {
@@ -425,6 +553,7 @@ export class TeamRuntime {
 			}
 		} finally {
 			clearTimeout(timeout);
+			this.activeUsage.delete(task.id);
 			settleUsage(this.state.usage, callUsage, this.settledCalls++ === 0);
 			settleUsage(task.usage, callUsage, task.attempt === 1);
 			this.running.delete(task);

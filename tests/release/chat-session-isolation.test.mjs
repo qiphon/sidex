@@ -484,3 +484,94 @@ test('the workspace switch notice survives replacement of the chat message pane'
 	expect(visible).toHaveLength(1);
 	expect(visible[0]).toContain('当前项目');
 });
+
+function interruptedChat() {
+	const h = hosted(name =>
+		name === 'session_load' ? [{ id: 'request', role: 'user', content: 'original request', created_at: 1 }] : undefined
+	);
+	const info = {
+		session: 'other',
+		turn: 'interrupted',
+		ticket: 'pending-v2',
+		root: '/app',
+		models: ['test'],
+		finalizing: false
+	};
+	const resumed = [];
+	h.advertised.root = info.root;
+	Object.assign(h.chat.teams, {
+		running: [],
+		recoverable: [info],
+		async resume(item, options) {
+			resumed.push([item, options]);
+			this.recoverable = [];
+			this.running = [h.advertised];
+			return true;
+		}
+	});
+	return { ...h, info, resumed };
+}
+
+test('resume keeps the saved user turn, uses today’s endpoint and permissions and never resubmits the prompt', async () => {
+	const { chat, info, resumed, saves, started, sockets } = interruptedChat();
+	chat._permissionMode = 'plan_only';
+	chat.setMode('ask');
+	expect(await chat.resumeTeam(info)).toBe(true);
+	expect(resumed).toEqual([[info, { root: '/app', url: 'ws://local.invalid', permission: 'plan_only', mode: 'ask' }]]);
+	expect(chat.sessionId).toBe(info.session);
+	expect(chat.messages.map(m => m.content)).toEqual(['original request']);
+	expect(chat.isStreaming).toBe(true);
+	expect(started).toEqual([]);
+	expect(saves()).toEqual([]);
+	expect(sockets[0].sent).toEqual([]);
+});
+
+test('stale tickets, foreign projects and disabled models cannot start recovery', async () => {
+	for (const problem of ['ticket', 'workspace', 'model', 'solo']) {
+		const { chat, info, resumed, events, calls } = interruptedChat();
+		if (problem === 'ticket') chat.teams.recoverable = [{ ...info, ticket: 'new' }];
+		if (problem === 'workspace') Object.defineProperty(chat, 'workspacePath', { value: '/different' });
+		if (problem === 'model') info.models.push('disabled');
+		if (problem === 'solo') chat.sendMessage('new solo');
+		expect(await chat.resumeTeam(info)).toBe(false);
+		expect(resumed).toEqual([]);
+		expect(events.length).toBeGreaterThan(0);
+		expect(calls.some(c => c.name === 'session_load')).toBe(false);
+		if (problem === 'solo') expect(chat.isStreaming).toBe(true);
+	}
+});
+
+test('only-saving a result works with no configured models or stream URL', async () => {
+	const { chat, info, resumed } = interruptedChat();
+	info.finalizing = true;
+	chat._availableModels = [];
+	chat._buildStreamUrl = () => {
+		throw Error('endpoint unavailable');
+	};
+	expect(await chat.resumeTeam(info)).toBe(true);
+	expect(resumed[0][1].url).toBe('');
+});
+
+test('a delayed restore cannot replace a newly selected conversation', async () => {
+	const { chat, info } = interruptedChat();
+	const accepted = Promise.withResolvers();
+	chat.teams.resume = () => accepted.promise;
+	const resume = chat.resumeTeam(info);
+	await tick();
+	await chat.loadSessionAsync('fresh');
+	accepted.resolve(true);
+	await resume;
+	expect(chat.sessionId).toBe('fresh');
+});
+
+test('an interrupted chat cannot be deleted or overwritten by a new send or rollback', async () => {
+	const { chat, info, calls } = interruptedChat();
+	await chat.loadSessionAsync(info.session);
+	chat._messages[0].checkpointLabel = 'older';
+	chat.revertToMessage(0);
+	await chat.deleteSession(info.session);
+	expect(calls.some(c => ['session_delete', 'checkpoint_rollback'].includes(c.name))).toBe(false);
+	chat.sendMessage('new task');
+	expect(chat.sessionId).not.toBe(info.session);
+	expect(chat.messages.map(m => m.content)).toEqual(['new task']);
+});

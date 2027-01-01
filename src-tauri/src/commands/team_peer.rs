@@ -55,7 +55,7 @@ pub struct Peer {
     _lease: File,
     listener: JoinHandle<()>,
     dirty: DirtyFiles,
-    claims: Mutex<HashMap<String, File>>,
+    claims: Mutex<HashMap<String, Arc<File>>>,
 }
 
 fn directory(path: &Path) -> io::Result<()> {
@@ -160,7 +160,9 @@ impl Peer {
                                     .contains(&path),
                             )),
                             Request::Dispatch { client, request } => {
-                                if !valid(&client) || request["type"] == "start" {
+                                if !valid(&client)
+                                    || matches!(request["type"].as_str(), Some("start" | "resume"))
+                                {
                                     Err("Invalid remote task request".into())
                                 } else {
                                     handler(client, request).await
@@ -321,16 +323,11 @@ impl Peer {
             .ok_or_else(|| "另一窗口正在修改此文件，请稍后重试".to_owned())
     }
 
-    pub fn claim(&self, session: &str) -> io::Result<bool> {
+    // List/discard take a transient guard. Hosts pin the same lock until
+    // all durable writes and the final commit have completed.
+    pub fn lock_session(&self, session: &str) -> io::Result<Option<File>> {
         if session.is_empty() {
             return Err(Error::other("Missing session"));
-        }
-        let mut held = self
-            .claims
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if held.contains_key(session) {
-            return Ok(false);
         }
         // Leave the empty lock inode in place. Removing it while a concurrent
         // process is acquiring the old inode would admit two owners.
@@ -338,11 +335,27 @@ impl Peer {
             .root
             .join("locks")
             .join(format!("{:x}.session", Sha256::digest(session.as_bytes())));
-        let Some(lock) = acquire(&path)? else {
+        acquire(&path)
+    }
+
+    pub fn claim(&self, session: &str) -> io::Result<bool> {
+        let Some(lock) = self.lock_session(session)? else {
             return Ok(false);
         };
-        held.insert(session.to_owned(), lock);
+        self.claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session.to_owned(), Arc::new(lock));
         Ok(true)
+    }
+
+    pub fn owned(&self, session: &str) -> Result<Arc<File>, String> {
+        self.claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session)
+            .cloned()
+            .ok_or_else(|| "该窗口未持有此会话的协作锁".to_owned())
     }
 
     pub fn release(&self, session: &str) {

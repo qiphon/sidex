@@ -1,6 +1,7 @@
 import { Emitter } from '../../../../base/common/event.js';
 import { TeamSession, teamKey, restoreTeam, teamReport, type TeamState, type SessionOptions } from './teamSession.js';
 import type { TeamSnapshot } from './teamRuntime.js';
+import type { RecoveryInfo, ResumeOptions } from './teamCheckpoint.js';
 import type { HostAction, HostReply, HostRequest, HostUpdate, TeamInvoke } from './teamHost.js';
 
 export interface RunningTeam {
@@ -33,6 +34,9 @@ type Directory = { local: string; hosts: string[] };
  * Non-desktop embeds can still run the same scheduler in the page. */
 export class TeamHub {
 	private readonly rounds = new Map<string, Round>();
+	private saved: RecoveryInfo[] = [];
+	private recoveryVersion = 0;
+	private readonly restoring = new Set<string>();
 	private readonly unread = new Set<string>();
 	private readonly missed = new Map<string, number>();
 	private current?: string;
@@ -55,6 +59,10 @@ export class TeamHub {
 	get state(): TeamState | undefined { return this.active?.state ?? this.restored; }
 	get background(): Round[] {
 		return [...this.rounds.values()].filter(s => s.session !== this.current && (s.state.busy || this.unread.has(s.session)));
+	}
+
+	get recoverable(): readonly RecoveryInfo[] {
+		return this.saved.filter(item => !this.rounds.get(item.session)?.state.busy);
 	}
 
 	get running(): RunningTeam[] {
@@ -105,6 +113,8 @@ export class TeamHub {
 			return;
 		}
 		this.local = directory.local;
+		const version = this.recoveryVersion;
+		const recovery = invoke('team_checkpoint_list', {}).catch(() => undefined);
 		const byHost = new Map<string, Record<string, number>>();
 		for (const r of this.rounds.values()) {
 			if (!('host' in r)) { continue; }
@@ -133,6 +143,54 @@ export class TeamHub {
 				this.unavailable(host);
 			}
 		}));
+		const saved = await recovery as RecoveryInfo[] | undefined;
+		if (!this.disposed && version === this.recoveryVersion && Array.isArray(saved) &&
+			(saved.length !== this.saved.length || saved.some((item, i) => this.saved[i]?.ticket !== item.ticket))) {
+			this.saved = saved;
+			this.publish();
+		}
+	}
+
+	async resume(info: RecoveryInfo, options: ResumeOptions): Promise<boolean> {
+		if (info.root !== options.root || !this.local || !this.invoke || this.disposed ||
+			this.restoring.has(info.session) || !this.recoverable.some(x => x.ticket === info.ticket)) { return false; }
+		const { session, turn, ticket } = info;
+		const host = this.local;
+		this.restoring.add(session);
+		try {
+			const reply = await this.call(host, { type: 'resume', session, turn, ticket, options });
+			if (!reply.item) { throw new Error('未收到恢复确认，请查看任务列表。'); }
+			this.recoveryVersion++;
+			this.saved = this.saved.filter(item => item.ticket !== ticket);
+			this.accept(host, reply.item);
+			return true;
+		} catch (error) {
+			this.errors.fire(error instanceof Error ? error.message : '无法恢复，请检查原项目和任务状态。');
+			return false;
+		} finally {
+			this.restoring.delete(session);
+			void this.refresh();
+		}
+	}
+
+	async discard(info: RecoveryInfo): Promise<boolean> {
+		const { session, turn, ticket } = info;
+		if (!this.invoke || this.disposed || this.restoring.has(session) ||
+			!this.recoverable.some(x => x.ticket === ticket)) { return false; }
+		this.restoring.add(session);
+		try {
+			await this.invoke('team_checkpoint_discard', { session, turn, ticket });
+			this.recoveryVersion++;
+			this.saved = this.saved.filter(item => item.ticket !== ticket);
+			this.remove(session);
+			return true;
+		} catch {
+			this.errors.fire('进度可能已在其他窗口恢复，请刷新后重试。');
+			return false;
+		} finally {
+			this.restoring.delete(session);
+			void this.refresh();
+		}
 	}
 
 	private unavailable(host: string): void {
@@ -163,8 +221,8 @@ export class TeamHub {
 		const { session, turn, result } = item;
 		const old = this.rounds.get(session);
 		if (old && 'item' in old) {
-			if (old.item.turn === turn && old.item.revision >= item.revision) { return; }
-			if (old.item.turn !== turn && !item.state.busy) { return; }
+			if (old.host === host && old.item.turn === turn && old.item.revision >= item.revision) { return; }
+			if ((old.host !== host || old.item.turn !== turn) && !item.state.busy) { return; }
 		}
 		const operate = (action: HostAction) => this.operate(host, item, action);
 		const round: Hosted = {
@@ -180,7 +238,7 @@ export class TeamHub {
 		if (!item.state.busy && result && (!old || !('item' in old) || old.item.result?.id !== result.id)) {
 			if (session !== this.current) { this.unread.add(session); }
 			this.finish(session, result.content, true, result.id);
-			if (!result.saved) { this.errors.fire('任务已结束，结果未能写入聊天历史，请及时复制。'); }
+			if (!result.saved) { this.errors.fire('未能保存最新进度或汇总。请核对工作区，在“待恢复”中继续或保存结果。'); }
 		}
 		this.trim();
 		this.publish();

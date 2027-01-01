@@ -21,7 +21,21 @@
 3. 可以先关原窗口，再在另一个窗口接管。未决审批会保留到超时，文件操作等 50 秒，Shell 命令等 120 秒，超时自动拒绝。关闭窗口不会自动批准操作。即使没有编辑窗口，后台也会继续执行，并把汇总写回原会话。
 4. 跨项目接管时，当前任务沿用原工作区或独立工作树、模型、权限和预算。查看其他项目的任务后，发送新的对话消息会回到当前项目的新会话。
 
-普通单 Agent 对话、未发送的草稿及附件仅在当前窗口。彻底退出 SideX、终止后台进程或系统重启会中断正在执行的任务。重新打开历史时，请先核对工作区。SideX 不会自动重放审批、写入或命令。
+## 退出或重启后继续
+
+在原项目打开 AI 气泡，顶部的 **待恢复** 显示上次保存的进度。先检查文件和终端，再点击 **恢复**。SideX 会打开原会话。只有点击后才会继续调用模型。其他窗口会看到运行中的任务，可以接管。
+
+| 中断位置 | 恢复后的行为 |
+| --- | --- |
+| 规划或执行中 | 沿用已保存的分工、依赖、子任务结果和补充要求。跳过已完成的任务。中断时尚未返回的模型请求会用新连接重新发起，可能产生额外费用。 |
+| 等待审批或工具调用中 | 旧审批失效。每次写文件和运行命令都需要重新确认。已记录成功的同一子任务、同一工具和相同参数会被识别并跳过。看到「操作结果待核对」时，先检查上次操作是否已经生效。 |
+| 审查或汇总中 | 复用已完成的任务结果，从未完成的审查或汇总步骤继续。 |
+| 汇总已生成，历史写入失败 | 点击 **保存结果** 写回原会话，无需模型连接。 |
+| 不再需要恢复 | 点击 **放弃** 并确认，仅删除恢复记录，聊天历史和已做的文件修改保留。 |
+
+请保持原项目、独立工作树和所需模型可用。原任务允许修改文件时需要切回 **Agent** 模式。目录丢失或被替换时，SideX 会阻止恢复。已报告的费用计入原预算。手动停止整轮、单 Agent 请求、未发送的草稿和旧版仅有状态摘要的历史不支持断点恢复。
+
+恢复以最后一次成功保存的步骤为准。进程退出前还没写入数据库的模型输出可能丢失。SideX 无法判断两条不同的命令是否有相同效果，也无法撤回已经交给系统执行的命令。
 
 ## 如何分工
 
@@ -53,11 +67,13 @@
 
 每个项目窗口可以在独立进程中运行。首次发起协作时，[原生宿主](../src-tauri/src/commands/team_host.rs)按需创建隐藏的[执行页](../src/vs/workbench/contrib/sidexChat/browser/teamHost.ts)，由该页持有模型连接、审批和工具状态。窗口通过[鉴权的本机通信](../src-tauri/src/commands/team_peer.rs)发现任务并按版本获取变化。接管时校验会话、轮次和控制权版本，旧窗口迟到的操作会被拒绝。会话锁防止重复启动，文件工具写入前会检查其他窗口的未保存编辑。原窗口已关闭时，后台在所有任务结束、尝试保存汇总后保留约 10 秒供其他窗口读取结果，然后退出。
 
+[进度记录](../src/vs/workbench/contrib/sidexChat/browser/teamCheckpoint.ts)随任务状态变化写入应用数据目录的 [SQLite 聊天库](../crates/sidex-db/src/team_checkpoints.rs)。记录包含目标与相关上下文、分工、模型、输出、费用和工具操作摘要，可能含项目代码。请像保护聊天历史一样保护本机数据库。恢复记录不保存服务连接地址、审批授权或工具请求原文。窗口查询列表时只获取摘要。恢复时，后台先取得会话锁并校验记录版本，再读取详细进度。工具执行前后分别记录意图和成功结果。最终汇总与恢复记录的删除在同一事务中完成。
+
 构建后可在仓库根目录运行以下检查。桌面测试使用真实工作台，在服务和原生接口边界使用测试替身。
 
 ```sh
 bun test tests/release/team-*.test.mjs tests/release/chat-session-isolation.test.mjs
-bun test --max-concurrency 1 tests/desktop/{floating-chat,ai-team,team-cards,team-windows,team-handoff,ai-comments,ai-comment-context}.test.mjs
-cargo test --locked -p sidex-agent
+bun test --max-concurrency 1 tests/desktop/{floating-chat,ai-team,team-cards,team-windows,team-handoff,team-recovery-ui,ai-comments,ai-comment-context}.test.mjs
+cargo test --locked -p sidex-agent -p sidex-db
 (cd sidexai/sidex-server && go test -tags fts5 ./...)
 ```

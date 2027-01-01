@@ -8,11 +8,21 @@ import { existsSync } from 'node:fs';
 test('a second editor takes control and can approve after the first editor closes', () => handoff(false), 90000);
 test('closing the last workbench before opening a new one keeps pending tasks available', () => handoff(true), 90000);
 
-async function handoff(closeFirst) {
+test(
+	'a new process restores a pending approval without rerunning the planner or the completed worker',
+	() => handoff(true, true),
+	90000
+);
+
+async function handoff(closeFirst, restart = false) {
 	expect(existsSync('dist/team-host.html')).toBe(true);
-	const browser = await chromium.launch({
-		executablePath: process.env.CHROMIUM_PATH || Bun.which('chromium') || undefined,
-	});
+	const launch = () =>
+		chromium.launch({
+			executablePath: process.env.CHROMIUM_PATH || Bun.which('chromium') || undefined,
+		});
+	let browser = await launch();
+	let disk,
+		interrupted = false;
 	const origin = 'https://tauri.localhost/';
 	const errors = [],
 		stored = [],
@@ -90,6 +100,7 @@ async function handoff(closeFirst) {
 					}
 					if (cmd === 'team_host_list') return { local: label, hosts: ['A'], editors: ['A', 'B'] };
 					if (
+						cmd.startsWith('team_checkpoint_') ||
 						cmd === 'team_host_call' ||
 						cmd === 'team_host_dirty' ||
 						cmd === 'session_save_message' ||
@@ -163,9 +174,20 @@ async function handoff(closeFirst) {
 					dirty.push([label, args.paths]);
 					return;
 				}
+				if (cmd === 'team_checkpoint_save') {
+					disk = JSON.stringify(args.checkpoint);
+					return;
+				}
+				if (cmd === 'team_checkpoint_list') return interrupted && disk ? [JSON.parse(disk).info] : [];
+				if (cmd === 'team_checkpoint_claim') {
+					expect(args.ticket).toBe(JSON.parse(disk).info.ticket);
+					interrupted = false;
+					return JSON.parse(disk);
+				}
 				if (cmd === 'session_load')
 					return stored.filter(m => m.sessionId === args.sessionId).map(m => ({ ...m, created_at: m.createdAt }));
 				if (cmd === 'session_save_message') {
+					if (args.teamTurn) disk = undefined;
 					stored.push({ ...args, writer: label });
 					return;
 				}
@@ -183,7 +205,7 @@ async function handoff(closeFirst) {
 			await page.goto(origin + (label === 'host' ? 'team-host.html' : ''), { waitUntil: 'domcontentloaded' });
 			return page;
 		}
-		const host = await surface('host');
+		let host = await surface('host');
 		await host.waitForFunction(() => window.ready);
 		expect(
 			await host.evaluate(() => performance.getEntriesByType('resource').some(r => r.name.includes('workbench.')))
@@ -200,6 +222,34 @@ async function handoff(closeFirst) {
 			expect(await a.evaluate(() => [window.prompts, window.confirmed])).toEqual([0, true]);
 			await a.close();
 			expect(await host.evaluate(() => window.busy)).toBe(true);
+		}
+		if (restart) {
+			await host.evaluate(() => window.reader.finish('verified before shutdown'));
+			await a.waitForFunction(() => document.querySelector('.sc-team-running-progress')?.textContent === '2/5');
+			await browser.close();
+			expect(JSON.parse(disk).info.done).toBe(2);
+			interrupted = true;
+			browser = await launch();
+			host = await surface('host');
+			await host.waitForFunction(() => window.ready);
+			const reopened = await surface('A');
+			await reopened.click('.sidex-chat-bubble');
+			await reopened.waitForFunction(() => document.querySelector('.sc-model-btn')?.textContent.includes('Main'));
+			await reopened.waitForSelector('.sc-team-recovery-row');
+			expect(await reopened.locator('.sc-team-recovery-row').innerText()).toContain('Build a helper');
+			expect(await host.evaluate(() => window.calls)).toEqual([]);
+			await reopened.click('.sc-team-resume');
+			await reopened.waitForSelector('.sc-team-approve');
+			expect(await host.evaluate(() => window.writes)).toEqual([]);
+			await reopened.click('.sc-team-approve');
+			await reopened.getByText('Final report from original host', { exact: false }).first().waitFor();
+			expect(await host.evaluate(() => window.calls)).toEqual(['worker', 'reviewer', 'summary']);
+			expect(await host.evaluate(() => window.writes.length)).toBe(1);
+			expect(stored.map(m => m.role)).toEqual(['user', 'assistant']);
+			expect(disk).toBeUndefined();
+			await reopened.waitForSelector('.sc-team-recovery-row', { state: 'hidden' });
+			expect(errors).toEqual([]);
+			return;
 		}
 		if (closeFirst) await closeEditor();
 		const b = await surface('B');

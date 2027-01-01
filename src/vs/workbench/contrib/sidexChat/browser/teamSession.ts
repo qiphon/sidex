@@ -1,4 +1,4 @@
-import { TeamRuntime, type TeamSnapshot } from './teamRuntime.js';
+import { TeamRuntime, type RuntimeCheckpoint, type TeamSnapshot } from './teamRuntime.js';
 import { TeamTransport, type TeamApproval, type TeamTool, type TransportOptions } from './teamTransport.js';
 
 export interface TeamSettings {
@@ -90,6 +90,7 @@ export class TeamSession {
 			budgetUSD: options.budgetUSD,
 			readOnly: options.mode !== 'agent' || options.permission === 'plan_only',
 			run: async req => {
+				if (options.journal) { await options.journal.flush(); }
 				if (options.canRun && !await options.canRun(req.task.model)) {
 					throw new Error('此模型已停用或不可用');
 				}
@@ -98,13 +99,14 @@ export class TeamSession {
 			onChange: snapshot => {
 				this.state.snapshot = snapshot;
 				this.state.busy = ['planning', 'running', 'summarizing'].includes(snapshot.status);
+				options.journal?.save(this.runtime.checkpoint());
 				this.persist();
 				this.update();
 			},
 		});
 		this.state = {
-			id: crypto.randomUUID(), root: options.root, cwd: options.cwd, isolated: options.isolated, snapshot: this.runtime.snapshot,
-			busy: false, approvals: [], tools: [], files: [],
+			id: options.journal?.turn ?? crypto.randomUUID(), root: options.root, cwd: options.cwd, isolated: options.isolated, snapshot: this.runtime.snapshot,
+			busy: false, approvals: [], tools: [], files: options.journal?.files ?? [],
 		};
 	}
 
@@ -144,6 +146,7 @@ export class TeamSession {
 		} catch { /* The live round stays usable if storage is unavailable. */ }
 	}
 
+	resume(data: RuntimeCheckpoint): Promise<TeamSnapshot> { return this.runtime.resume(data); }
 	start(goal: string): Promise<TeamSnapshot> { return this.runtime.start(goal); }
 	cancel(id?: string): void { this.runtime.cancel(id); }
 	retry(id: string): Promise<TeamSnapshot> { return this.runtime.retry(id); }

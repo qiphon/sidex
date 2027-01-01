@@ -50,8 +50,8 @@ pub fn create_session(db: &Database, session: &ChatSession) -> Result<()> {
                 session.mode,
                 session.workspace,
                 session.message_count,
-                session.pinned as i32,
-                session.archived as i32,
+                i32::from(session.pinned),
+                i32::from(session.archived),
             ],
         )
         .context("create chat session")?;
@@ -81,8 +81,8 @@ pub fn save_session(db: &Database, session: &ChatSession) -> Result<()> {
                 session.mode,
                 session.workspace,
                 session.message_count,
-                session.pinned as i32,
-                session.archived as i32,
+                i32::from(session.pinned),
+                i32::from(session.archived),
             ],
         )
         .context("save chat session")?;
@@ -91,13 +91,22 @@ pub fn save_session(db: &Database, session: &ChatSession) -> Result<()> {
 
 /// Save a chat message, updating the parent session's `message_count` and `updated_at`.
 pub fn save_message(db: &Database, msg: &ChatMessage) -> Result<()> {
-    db.conn()
+    let tx = db.conn().unchecked_transaction()?;
+    insert_message(&tx, msg)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn insert_message(conn: &rusqlite::Connection, msg: &ChatMessage) -> Result<()> {
+    let rows = conn
         .execute(
             "INSERT INTO chat_messages (id, session_id, role, content, tool_calls, tool_call_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+             WHERE NOT EXISTS (SELECT 1 FROM team_checkpoints WHERE session_id = ?2)
              ON CONFLICT(id) DO UPDATE SET
                 content = excluded.content,
-                tool_calls = excluded.tool_calls",
+                tool_calls = excluded.tool_calls
+             WHERE chat_messages.session_id = excluded.session_id AND chat_messages.role = excluded.role",
             params![
                 msg.id,
                 msg.session_id,
@@ -110,15 +119,15 @@ pub fn save_message(db: &Database, msg: &ChatMessage) -> Result<()> {
         )
         .context("save chat message")?;
 
-    db.conn()
-        .execute(
-            "UPDATE chat_sessions
+    anyhow::ensure!(rows == 1, "该会话有未完成的协作或消息已变更");
+    conn.execute(
+        "UPDATE chat_sessions
              SET message_count = (SELECT COUNT(*) FROM chat_messages WHERE session_id = ?1),
                  updated_at = ?2
              WHERE id = ?1",
-            params![msg.session_id, msg.created_at],
-        )
-        .context("update session message_count")?;
+        params![msg.session_id, msg.created_at],
+    )
+    .context("update session message_count")?;
     Ok(())
 }
 
@@ -197,18 +206,20 @@ pub fn load_messages(db: &Database, session_id: &str) -> Result<Vec<ChatMessage>
 
 /// Delete a session and all its messages.
 pub fn delete_session(db: &Database, session_id: &str) -> Result<()> {
-    db.conn()
-        .execute(
-            "DELETE FROM chat_messages WHERE session_id = ?1",
-            params![session_id],
-        )
-        .context("delete session messages")?;
-    db.conn()
-        .execute(
-            "DELETE FROM chat_sessions WHERE id = ?1",
-            params![session_id],
-        )
-        .context("delete chat session")?;
+    // A pending checkpoint restricts deletion of the parent row. If this
+    // fails, the existing messages must survive too.
+    let tx = db.conn().unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM chat_messages WHERE session_id = ?1",
+        params![session_id],
+    )
+    .context("delete session messages")?;
+    tx.execute(
+        "DELETE FROM chat_sessions WHERE id = ?1",
+        params![session_id],
+    )
+    .context("delete chat session")?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -271,7 +282,7 @@ pub fn update_session_pin(db: &Database, session_id: &str, pinned: bool) -> Resu
     db.conn()
         .execute(
             "UPDATE chat_sessions SET pinned = ?2 WHERE id = ?1",
-            params![session_id, pinned as i32],
+            params![session_id, i32::from(pinned)],
         )
         .context("update session pin")?;
     Ok(())
@@ -282,7 +293,7 @@ pub fn update_session_archive(db: &Database, session_id: &str, archived: bool) -
     db.conn()
         .execute(
             "UPDATE chat_sessions SET archived = ?2 WHERE id = ?1",
-            params![session_id, archived as i32],
+            params![session_id, i32::from(archived)],
         )
         .context("update session archive")?;
     Ok(())
@@ -301,7 +312,9 @@ mod tests {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_secs() as i64
+            .as_secs()
+            .try_into()
+            .unwrap()
     }
 
     #[test]

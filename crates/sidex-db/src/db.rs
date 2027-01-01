@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 /// Current schema version. Bump when adding migrations.
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 /// Wraps a `SQLite` connection and ensures schema migrations run on open.
 pub struct Database {
@@ -34,6 +34,53 @@ impl Database {
         };
         db.migrate(CURRENT_SCHEMA_VERSION)?;
         Ok(db)
+    }
+
+    /// Open the desktop's private state store. `SQLite` inherits the main
+    /// file's permissions when creating WAL files. Restrict older files too.
+    pub fn open_private(path: &Path) -> Result<Self> {
+        use std::fs::{self, OpenOptions};
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Simultaneous cold launches can race while switching to WAL, before
+        // SQLite's transaction lock applies. Serialize just the open/migration.
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".init");
+        let guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        guard.lock().context("lock state database initialization")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            for suffix in ["", "-wal", "-shm"] {
+                let mut file = path.as_os_str().to_owned();
+                file.push(suffix);
+                if let Ok(metadata) = fs::symlink_metadata(&file) {
+                    anyhow::ensure!(metadata.is_file(), "expected private state file");
+                }
+                match OpenOptions::new()
+                    .write(true)
+                    .create(suffix.is_empty())
+                    .truncate(false)
+                    .mode(0o600)
+                    .open(file)
+                {
+                    Ok(handle) => {
+                        if handle.metadata()?.permissions().mode() & 0o077 != 0 {
+                            handle.set_permissions(fs::Permissions::from_mode(0o600))?;
+                        }
+                    }
+                    Err(e) if !suffix.is_empty() && e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Self::open(path)
     }
 
     /// Opens the database at the default path: `~/.sidex/state.db`.
@@ -102,6 +149,36 @@ impl Database {
         }
         if current < 4 {
             self.migration_v4()?;
+        }
+
+        if current < 5 && target_version >= 5 {
+            let tx = self
+                .conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(include_str!("chat_v5.sql"))
+                .context("migration v5")?;
+            // Keep existing frame geometry and any legacy columns. The v4
+            // geometry-only table is missing fields read by WindowState.
+            if Self::table_exists(&tx, "window_state")? {
+                for (name, definition) in [
+                    ("sidebar_width", "REAL NOT NULL DEFAULT 260"),
+                    ("panel_height", "REAL NOT NULL DEFAULT 200"),
+                    ("active_editor", "TEXT"),
+                ] {
+                    let present: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('window_state') WHERE name = ?)",
+                        [name], |row| row.get(0),
+                    )?;
+                    if !present {
+                        tx.execute_batch(&format!(
+                            "ALTER TABLE window_state ADD COLUMN {name} {definition}"
+                        ))?;
+                    }
+                }
+            }
+            tx.pragma_update(None, "user_version", target_version)?;
+            tx.commit()?;
+            return Ok(());
         }
 
         self.conn

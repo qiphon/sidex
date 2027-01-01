@@ -154,3 +154,22 @@ async fn distinct_sessions_cannot_simultaneously_modify_the_same_file() {
     drop(guard);
     assert!(b.lock_write(&file).is_ok());
 }
+
+#[tokio::test]
+async fn checkpoint_operations_share_the_live_session_lock_and_refuse_remote_resumes() {
+    let dir = Temp::new();
+    let a = editor(&dir.0).await;
+    let b = editor(&dir.0).await;
+    assert!(b.call(a.id(), json!({"type":"resume"})).await.is_err());
+    assert!(a.lock_session("turn").unwrap().is_some());
+    assert!(a.claim("turn").unwrap());
+    assert!(a.lock_session("turn").unwrap().is_none());
+    assert!(b.lock_session("turn").unwrap().is_none());
+    assert!(b.owned("turn").is_err());
+    let saving = a.owned("turn").unwrap();
+    a.release("turn");
+    assert!(!b.claim("turn").unwrap());
+    drop(saving);
+    assert!(b.claim("turn").unwrap());
+    assert!(a.owned("turn").is_err());
+}

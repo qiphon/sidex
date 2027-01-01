@@ -1,13 +1,15 @@
 //! Only a process starting a team needs the independent executor webview.
 //! Other workbenches send RPCs to it and may disappear without cancelling it.
+use super::db_state::SidexDbState;
 use super::team_peer::{Peer, PeerList};
 use serde_json::{json, Value};
+use sidex_db::team_checkpoints::{self as checkpoints, RecoveryInfo};
 use std::{
     collections::HashMap,
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -156,7 +158,7 @@ pub async fn team_host_call(
     if host != peer.id() {
         return peer.call(&host, request).await;
     }
-    if request["type"] == "start" {
+    if matches!(request["type"].as_str(), Some("start" | "resume")) {
         state.create(&app).await?;
     }
     dispatch(&app, peer.id().to_owned(), request).await
@@ -219,18 +221,123 @@ pub async fn team_host_dirty(
     Ok(())
 }
 
-#[allow(clippy::needless_pass_by_value)]
+// Fresh starts and recovery contend for the same cross-process lock.
+// Re-read the durable ticket after locking, never trust the discovery list.
+fn claim<T>(
+    peer: &Peer,
+    session: &str,
+    check: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    if !peer.claim(session).map_err(|e| e.to_string())? {
+        return Err("其他窗口正在此会话执行任务".to_owned());
+    }
+    let checked = check();
+    if checked.is_err() {
+        peer.release(session);
+    }
+    checked
+}
+
 #[tauri::command]
-pub fn team_host_claim(
+pub async fn team_host_claim(
+    app: AppHandle,
     window: WebviewWindow,
-    state: tauri::State<'_, TeamHost>,
     session: String,
 ) -> Result<bool, String> {
     require(&window, LABEL)?;
-    state
-        .registered()?
-        .claim(&session)
-        .map_err(|e| e.to_string())
+    let state = app.state::<TeamHost>();
+    let peer = state.peer(&app).await?;
+    let database = app.state::<Arc<SidexDbState>>();
+    claim(peer, &session, || {
+        let db = database.lock_db().map_err(|e| e.to_string())?;
+        if checkpoints::exists(&db, &session).map_err(|e| e.to_string())? {
+            return Err("请先恢复或放弃此会话未完成的协作".to_owned());
+        }
+        Ok(true)
+    })
+}
+
+#[tauri::command]
+pub async fn team_checkpoint_claim(
+    app: AppHandle,
+    window: WebviewWindow,
+    session: String,
+    turn: String,
+    ticket: String,
+    root: String,
+) -> Result<Value, String> {
+    require(&window, LABEL)?;
+    let state = app.state::<TeamHost>();
+    let peer = state.peer(&app).await?;
+    let database = app.state::<Arc<SidexDbState>>();
+    claim(peer, &session, || {
+        let db = database.lock_db().map_err(|e| e.to_string())?;
+        checkpoints::load(&db, &session, &turn, &ticket, &root).map_err(|e| e.to_string())
+    })
+}
+
+#[tauri::command]
+pub async fn team_checkpoint_list(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Vec<RecoveryInfo>, String> {
+    require(&window, MAIN)?;
+    let state = app.state::<TeamHost>();
+    let peer = state.peer(&app).await?;
+    let database = app.state::<Arc<SidexDbState>>();
+    let db = database.lock_db().map_err(|e| e.to_string())?;
+    let mut list = checkpoints::list(&db).map_err(|e| e.to_string())?;
+    list.retain(|info| matches!(peer.lock_session(&info.session), Ok(Some(_))));
+    Ok(list)
+}
+
+#[tauri::command]
+pub async fn team_checkpoint_discard(
+    app: AppHandle,
+    window: WebviewWindow,
+    session: String,
+    turn: String,
+    ticket: String,
+) -> Result<(), String> {
+    require(&window, MAIN)?;
+    let state = app.state::<TeamHost>();
+    let peer = state.peer(&app).await?;
+    let _guard = peer
+        .lock_session(&session)
+        .map_err(|e| e.to_string())?
+        .ok_or("协作仍在执行，不可放弃")?;
+    let database = app.state::<Arc<SidexDbState>>();
+    let db = database.lock_db().map_err(|e| e.to_string())?;
+    checkpoints::discard(&db, &session, &turn, &ticket).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn team_checkpoint_save(
+    app: AppHandle,
+    window: WebviewWindow,
+    checkpoint: Value,
+) -> Result<(), String> {
+    require(&window, LABEL)?;
+    let session = checkpoint["info"]["session"]
+        .as_str()
+        .ok_or("缺少会话标识")?;
+    let state = app.state::<TeamHost>();
+    let _guard = state.peer(&app).await?.owned(session)?;
+    let database = app.state::<Arc<SidexDbState>>();
+    let db = database.lock_db().map_err(|e| e.to_string())?;
+    checkpoints::save(&db, &checkpoint).map_err(|e| e.to_string())
+}
+
+pub fn save_result(
+    window: &WebviewWindow,
+    state: &TeamHost,
+    db: &sidex_db::Database,
+    turn: &str,
+    message: &sidex_db::ChatMessage,
+) -> Result<(), String> {
+    require(window, LABEL)?;
+    let _guard = state.registered()?.owned(&message.session_id)?;
+    checkpoints::finish(db, turn, message).map_err(|e| e.to_string())
 }
 
 #[allow(clippy::needless_pass_by_value)]

@@ -75,7 +75,9 @@ pub fn session_create(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
-        .as_secs() as i64;
+        .as_secs()
+        .try_into()
+        .unwrap_or(i64::MAX);
 
     sidex_db::create_session(
         &db,
@@ -120,9 +122,13 @@ pub fn session_load(
         .map_err(|e| e.to_string())
 }
 
-#[allow(clippy::needless_pass_by_value)]
+// Keep the flat arguments used by existing chat clients and older sessions.
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 #[tauri::command]
 pub fn session_save_message(
+    window: tauri::WebviewWindow,
+    host: State<'_, super::team_host::TeamHost>,
+    team_turn: Option<String>,
     state: State<'_, Arc<SidexDbState>>,
     id: String,
     session_id: String,
@@ -137,22 +143,24 @@ pub fn session_save_message(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_secs() as i64
+            .as_secs()
+            .try_into()
+            .unwrap_or(i64::MAX)
     });
 
-    sidex_db::save_message(
-        &db,
-        &sidex_db::ChatMessage {
-            id,
-            session_id,
-            role,
-            content,
-            tool_calls,
-            tool_call_id,
-            created_at: ts,
-        },
-    )
-    .map_err(|e| e.to_string())
+    let message = sidex_db::ChatMessage {
+        id,
+        session_id,
+        role,
+        content,
+        tool_calls,
+        tool_call_id,
+        created_at: ts,
+    };
+    if let Some(turn) = team_turn {
+        return super::team_host::save_result(&window, &host, &db, &turn, &message);
+    }
+    sidex_db::save_message(&db, &message).map_err(|e| e.to_string())
 }
 
 #[allow(clippy::needless_pass_by_value)]

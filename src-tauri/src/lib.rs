@@ -628,16 +628,10 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
 
             let state_db = startup::StartupScope::start("state-db");
             let sidex_db_path = app_data.join("sidex_state.db");
-            // Same graceful-recreate policy as the storage DB above.
-            let sidex_db = match sidex_db::Database::open(&sidex_db_path) {
-                Ok(db) => db,
-                Err(e) => {
-                    log::error!("state DB open failed ({e}); recreating {}", sidex_db_path.display());
-                    let _ = std::fs::remove_file(&sidex_db_path);
-                    sidex_db::Database::open(&sidex_db_path)
-                        .map_err(|e| format!("failed to initialize sidex-db state database: {e}"))?
-                }
-            };
+            // A failed open can be transient: another instance may be migrating.
+            // Never delete the user's history and unfinished work on an open error.
+            let sidex_db = sidex_db::Database::open_private(&sidex_db_path)
+                .map_err(|e| format!("failed to initialize sidex-db state database: {e}"))?;
             app.manage(Arc::new(SidexDbState::new(sidex_db)));
             state_db.ready();
 
@@ -730,6 +724,10 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             commands::team_host::team_host_dirty,
             commands::team_host::team_host_claim,
             commands::team_host::team_host_release,
+            commands::team_host::team_checkpoint_list,
+            commands::team_host::team_checkpoint_save,
+            commands::team_host::team_checkpoint_claim,
+            commands::team_host::team_checkpoint_discard,
             commands::agent::agent_team_tool,
             commands::agent::agent_cancel_team_tool,
             // Local account, providers, and the local agent server

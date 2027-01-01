@@ -67,7 +67,7 @@
 	background: var(--vscode-editorWidget-background);
 }
 .sc-team-running[hidden], .sc-team-running [hidden] { display: none !important; }
-.sc-team-running-header, .sc-team-running-row {
+.sc-team-running-header, .sc-team-running-row, .sc-team-recovery-row {
 	display: flex;
 	align-items: center;
 	gap: 7px;
@@ -115,7 +115,7 @@
 	overscroll-behavior: contain;
 	min-height: 3.75em;
 }
-.sc-team-running-row {
+.sc-team-running-row, .sc-team-recovery-row {
 	border-top: 1px solid var(--sc-running-border);
 }
 .sc-team-running-row.current { background: var(--vscode-list-inactiveSelectionBackground); }
@@ -148,7 +148,7 @@
 .sc-team-running-progress { font-variant-numeric: tabular-nums; }
 .sc-team-running-error { color: var(--vscode-errorForeground); }
 .sc-team-remote-notice, .sc-team-running-error, .sc-team-running-empty { padding: 3px 9px 6px; }
-.sc-team-running .sc-team-takeover {
+.sc-team-running :is(.sc-team-takeover, .sc-team-resume) {
 	background: var(--vscode-button-secondaryBackground, transparent);
 	color: var(--vscode-button-secondaryForeground, inherit);
 	border-color: var(--sc-running-border);
@@ -163,6 +163,24 @@
 	background: var(--vscode-button-secondaryHoverBackground);
 	color: var(--vscode-button-secondaryForeground, inherit);
 }
+
+.sc-team-recovery-row .sc-team-running-info { grid-template-columns: auto minmax(0, 1fr) auto; }
+.sc-team-recovery-row .sc-team-running-project { max-width: 6em; }
+.sc-team-recovery-row .uncertain { color: var(--vscode-editorWarning-foreground); }
+.sc-team-running :is(.sc-team-discard, .sc-team-discard-cancel, .sc-team-discard-confirm) {
+	background: transparent;
+	border-color: var(--sc-running-border);
+}
+.sc-team-running .sc-team-discard-confirm { color: var(--vscode-errorForeground); }
+.sc-team-recovery-row button:disabled {
+	opacity: .65;
+	cursor: default;
+}
+.sc-team-running:has(.sc-team-recovery-row:not([hidden])) .sc-team-running-toggle {
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+.sc-team-running:has(.sc-team-recovery-row:not([hidden])) .sc-team-running-search { min-width: 4em; }
 
 /* On small floating panels the composer can be taller than the available space.
    Keep each section reachable instead of shrinking the approval card to zero. */

@@ -27,7 +27,7 @@ SideX 是一款跨平台桌面代码编辑器。它在 Tauri 2 的系统 WebView
 | 编辑与导航 | Monaco 编辑器、TextMate 语法高亮和内置主题。JS/TS 支持定义导航。在 Vue 单文件组件的模板中，可用 Cmd+点击或“转到定义”定位当前缓冲区中的脚本变量、属性或循环绑定。[TS/Vue 高亮](docs/TS_VUE_HIGHLIGHTING.md) |
 | 项目开发 | 资源管理器、文件监控、文本搜索和集成终端。终端通过原生 PTY 运行 shell。源代码管理面板提供差异、暂存、提交和分支操作。 |
 | 扩展 | 可以搜索和安装扩展。SideX 默认查询自己的扩展市场，主服务不可用时可回退到 Open VSX。自定义市场的查询不会发送到默认备用服务。第三方扩展的可用能力取决于宿主已实现的 API。[市场路由](src/vs/platform/extensionManagement/common/marketplaceQuery.ts) · [API 覆盖情况](EXTENSION_API_COVERAGE.md) · [故障排查](docs/MARKETPLACE_TROUBLESHOOTING.md) |
-| AI 对话与代码评论 | 在 **SideX Settings → Models** 中配置并启用模型，在 **General** 中选择默认模型。点击编辑器右下角气泡展开[浮动对话](docs/AI_TEAM_CHAT.md)，可选单 Agent、自动分工或多 Agent。在聊天顶部查看所有运行中的协作任务，点击「接管」即可换窗口处理，关闭原窗口后任务继续执行。支持多处添加评论后统一发送。[代码评论用法](docs/AI_CODE_COMMENTS.md) |
+| AI 对话与代码评论 | 在 **SideX Settings → Models** 中配置并启用模型，在 **General** 中选择默认模型。点击编辑器右下角气泡展开[浮动对话](docs/AI_TEAM_CHAT.md)，可选单 Agent、自动分工或多 Agent。在聊天顶部查看所有运行中的协作任务，点击「接管」即可换窗口处理，关闭原窗口后任务继续执行。彻底退出或重启后，在原项目的「待恢复」中点击[恢复](docs/AI_TEAM_CHAT.md#退出或重启后继续)，已保存完成的子任务会跳过。支持多处添加评论后统一发送。[代码评论用法](docs/AI_CODE_COMMENTS.md) |
 | 云盘备份 | 从左下角齿轮进入 **云盘备份**，选择百度网盘、123 云盘、坚果云、群晖 NAS 或自定义 WebDAV。百度保留原有的配置文件登录和设备码授权。其他服务使用 WebDAV 账号和应用密码。可备份配置、扩展和指定文件夹，支持自定义自动备份间隔。 |
 
 ## 技术架构

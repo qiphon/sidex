@@ -3,6 +3,7 @@
  *  the model only supplies tool arguments.
  *--------------------------------------------------------------------------------------------*/
 
+import type { TeamJournal } from './teamCheckpoint.js';
 import type { TeamRequest, TeamResponse } from './teamRuntime.js';
 import type { PermissionMode } from './sidexChatService.js';
 
@@ -40,6 +41,7 @@ export interface TeamApproval {
 
 export interface TransportOptions {
 	url: string;
+	journal?: TeamJournal;
 	cwd: string;
 	mode: string;
 	permission: PermissionMode;
@@ -105,7 +107,7 @@ export class TeamTransport {
 					socket.send(JSON.stringify({
 						session_id: session, sidex_team_role: task.role, cwd: opts.cwd,
 						mode: readOnly && task.role === 'worker' && opts.mode === 'agent' ? 'ask' : opts.mode, model: task.model, permission_mode: opts.permission,
-						message: req.prompt, local_exec: true, tool_execution: 'local',
+						message: req.prompt + (opts.journal?.context(task.id) ?? ''), local_exec: true, tool_execution: 'local',
 						context: { workspace_folders: [opts.cwd] },
 					}));
 				} catch { finish('请求发送失败'); }
@@ -183,15 +185,23 @@ export class TeamTransport {
 		if (write && (!path || !task.paths.includes(path))) { throw new Error('未分配此文件 ' + path); }
 		const id = crypto.randomUUID();
 		opts.changed(tool);
-		if (shell || (write && opts.permission !== 'auto_edits' && opts.permission !== 'auto_all')) {
+		const journal = (write || shell) ? opts.journal : undefined;
+		if (journal?.restored && await journal.alreadyExecuted(tool, args)) {
+			return '此操作在中断前已成功，本次未重复执行。请重新检查当前状态。';
+		}
+		signal.throwIfAborted();
+		if (shell || (write && (journal?.restored || (opts.permission !== 'auto_edits' && opts.permission !== 'auto_all')))) {
 			const detail = shell
 				? '命令可访问工作区外的资源，可能产生不可撤销的影响。执行目录为 ' + opts.cwd + '\n' + args.command
 				: path + '\n' + (write && name === 'edit_file' ? '- ' + args.old_string + '\n+ ' + args.new_string : args.content);
-			const allowed = await opts.approve({ id, taskId: task.id, title: task.title, name, detail }, signal);
+			const warning = journal?.restored?.info.uncertain ? '上次操作的结果未确认，请先检查工作区，避免重复执行。\n' : '';
+			const allowed = await opts.approve({ id, taskId: task.id, title: task.title, name, detail: warning + detail }, signal);
 			if (!allowed) { throw new Error('操作已拒绝或授权超时'); }
 		}
 		signal.throwIfAborted();
 		if (write && opts.dirty(path)) { throw new Error('文件有未保存的更改，已暂停写入 ' + path); }
+		const effect = journal ? await journal.prepare(tool, args) : undefined;
+		signal.throwIfAborted();
 		const cancel = () => { void opts.invoke('agent_cancel_team_tool', { id }).catch(() => {}); };
 		signal.addEventListener('abort', cancel, { once: true });
 		try {
@@ -201,6 +211,8 @@ export class TeamTransport {
 					paths: task.paths, expected: versions.get(path),
 				},
 			}) as { output: string; version?: string; before?: string };
+			signal.throwIfAborted();
+			if (journal && effect) { await journal.complete(effect); }
 			if (write) { tool.before = result.before; }
 			if (result.version) { versions.set(path, result.version); }
 			return result.output;

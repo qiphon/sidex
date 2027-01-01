@@ -1,5 +1,6 @@
 /* A single, application-owned executor per originating process. Editor windows
  * only see snapshots. Transferring control never migrates a socket or a tool. */
+import { checkRecovery, neededModels, TeamJournal, type TeamCheckpoint, type ResumeOptions } from './teamCheckpoint.js';
 import { TeamSession, teamReport, type TeamState, type TeamSettings } from './teamSession.js';
 import type { TeamSnapshot } from './teamRuntime.js';
 import type { TeamApproval, TransportOptions } from './teamTransport.js';
@@ -16,6 +17,7 @@ export type HostAction =
 
 export type HostRequest =
 	| { type: 'list'; known: Record<string, number> }
+	| { type: 'resume'; session: string; turn: string; ticket: string; options: ResumeOptions }
 	| { type: 'start'; session: string; config: StartConfig; title: string; goal: string }
 	| (HostAction & { session: string; turn: string; epoch: number });
 
@@ -41,6 +43,7 @@ export interface HostReply {
 
 interface Entry {
 	round: TeamSession;
+	journal: TeamJournal;
 	root: string;
 	title: string;
 	owner: string;
@@ -112,23 +115,9 @@ export class TeamHost {
 		const { session } = request;
 		const entry = this.rounds.get(session);
 		if (this.starting.has(session)) { return { error: '该会话正在启动协作' }; }
-		if (request.type === 'start') {
+		if (request.type === 'start' || request.type === 'resume') {
 			if (entry?.active) { return { error: '该会话已有运行中的协作' }; }
-			const { config, goal, title } = request;
-			const models = new Set([config.model, config.reviewerModel, config.workerModel]);
-			const round = new TeamSession(session, {
-				...config, invoke: this.invoke, storage: this.storage, create: this.create,
-				enabled: model => models.has(model),
-				canRun: async model => {
-					const raw = await this.invoke('settings_get', { section: 'sidex.models.enabled' });
-					const ids = typeof raw === 'string' ? JSON.parse(raw) : raw;
-					return ids == null || (Array.isArray(ids) && ids.includes(model));
-				},
-				// The native write guard checks dirty buffers in every live editor.
-				dirty: () => false,
-			}, () => { next.revision++; });
-			const next: Entry = { round, root: config.root, title, owner: client, participants: new Set([client]), epoch: 1, revision: 1, active: true };
-			return this.launch(next, () => round.start(goal));
+			return this.launch(session, client, request);
 		}
 		if (!entry || entry.round.state.id !== request.turn || entry.epoch !== request.epoch) {
 			return { error: '控制权或任务已变化，请刷新后重试' };
@@ -149,7 +138,7 @@ export class TeamHost {
 						!round.state.snapshot.tasks.some(t => t.id === request.task && ['cancelled', 'failed'].includes(t.status))) {
 						return { error: '当前任务无法重试' };
 					}
-					return this.launch(entry, () => round.retry(request.task));
+					return this.launch(session, client, { type: 'retry', entry, task: request.task });
 				case 'approve': {
 					const approval = round.state.approvals.find(a => a.id === request.approval);
 					if (!approval) { return { error: '审批已处理或过期' }; }
@@ -164,26 +153,90 @@ export class TeamHost {
 			}
 		}
 		entry.revision++;
+		if (request.type === 'supplement' || request.type === 'cancel') {
+			await entry.journal.flush();
+		}
 		return { item: this.describe(client, entry) };
 	}
 
-	private async launch(entry: Entry, run: () => Promise<TeamSnapshot>): Promise<HostReply> {
-		const { session } = entry.round;
+	private async enabled(model: string): Promise<boolean> {
+		const raw = await this.invoke('settings_get', { section: 'sidex.models.enabled' });
+		const ids = typeof raw === 'string' ? JSON.parse(raw) : raw;
+		return ids == null || (Array.isArray(ids) && ids.includes(model));
+	}
+
+	private createEntry(session: string, client: string, title: string, config: StartConfig, saved?: TeamCheckpoint): Entry {
+		const { root, model, workerModel, reviewerModel, cwd, permission, mode, isolated, concurrency, budgetUSD } = config;
+		// Explicit allowlist: url contains a short-lived server credential.
+		const journal = new TeamJournal(this.invoke, session, title, {
+			root, model, workerModel, reviewerModel, cwd, permission, mode, isolated, concurrency, budgetUSD
+		}, saved);
+		const models = new Set([model, workerModel, reviewerModel]);
+		const round = new TeamSession(session, {
+			...config, journal, invoke: this.invoke, storage: this.storage, create: this.create,
+			enabled: id => models.has(id), canRun: id => this.enabled(id),
+			// The native write guard checks dirty buffers in every live editor.
+			dirty: () => false,
+		}, () => { entry.revision++; });
+		const previous = this.rounds.get(session);
+		const generation = Math.max(Date.now(), (previous?.epoch ?? 0) + 1, (previous?.revision ?? 0) + 1);
+		const entry: Entry = {
+			round, journal, root, title, owner: client, participants: new Set([client]),
+			epoch: generation, revision: generation, active: true,
+		};
+		return entry;
+	}
+
+	private async launch(session: string, client: string, request: Extract<HostRequest, { type: 'start' | 'resume' }>
+		| { type: 'retry'; entry: Entry; task: string }): Promise<HostReply> {
 		this.starting.add(session);
 		let claimed = false;
+		let launched = false;
 		try {
 			await this.updateBusy();
-			claimed = await this.invoke('team_host_claim', { session }) === true;
-			if (!claimed) { return { error: '其他窗口正在此会话执行任务' }; }
+			let entry: Entry;
+			let run: Promise<TeamSnapshot>;
+			if (request.type === 'resume') {
+				const { turn, ticket, options } = request;
+				const saved = await this.invoke('team_checkpoint_claim', { session, turn, ticket, root: options.root }) as TeamCheckpoint;
+				claimed = true;
+				checkRecovery(saved, options, session, turn, ticket);
+				for (const model of neededModels(saved.config, saved.runtime)) {
+					if (!await this.enabled(model)) { throw new Error('请先启用原协作模型。'); }
+				}
+				// Never inherit an automatic grant or a URL from the previous process.
+				const permission = saved.config.permission === 'plan_only' ? 'plan_only' : 'default';
+				entry = this.createEntry(session, client, saved.info.title, { ...saved.config, permission, url: options.url }, saved);
+				run = entry.round.resume(saved.runtime);
+			} else {
+				claimed = await this.invoke('team_host_claim', { session }) === true;
+				if (!claimed) { return { error: '此会话已有协作任务，请接管或恢复。' }; }
+				if (request.type === 'retry') {
+					entry = request.entry;
+					entry.journal.messageId = crypto.randomUUID();
+					run = entry.round.retry(request.task);
+				} else {
+					entry = this.createEntry(session, client, request.title, request.config);
+					run = entry.round.start(request.goal);
+				}
+			}
+			// Acknowledge only after a new durable checkpoint invalidated stale tickets.
+			await entry.journal.flush();
 			this.rounds.set(session, entry);
 			entry.result = undefined;
 			entry.active = true;
 			entry.epoch++;
-			void this.finish(entry, run());
-			return { item: this.describe(entry.owner, entry) };
+			launched = true;
+			void this.finish(entry, run);
+			return { item: this.describe(client, entry) };
+		} catch (error) {
+			return { error: error instanceof Error ? error.message : '无法启动协作，请检查原项目和保存的进度。' };
 		} finally {
 			this.starting.delete(session);
-			if (!claimed) { await this.updateBusy(); }
+			if (!launched) {
+				if (claimed) { await this.invoke('team_host_release', { session }).catch(() => {}); }
+				await this.updateBusy();
+			}
 		}
 	}
 
@@ -192,8 +245,14 @@ export class TeamHost {
 		try {
 			await run;
 			const content = teamReport(round.state);
-			const id = crypto.randomUUID();
-			const record = { id, sessionId: round.session, role: 'assistant', content, toolCalls: null, toolCallId: null, createdAt: Math.floor(Date.now() / 1000) };
+			const id = entry.journal.messageId;
+			try {
+				await entry.journal.flush();
+			} catch {
+				entry.result = { id, content: '进度保存失败，已停止。请检查本地磁盘和工作区，再从上次保存的进度恢复。', saved: false };
+				return;
+			}
+			const record = { id, teamTurn: round.state.id, sessionId: round.session, role: 'assistant', content, toolCalls: null, toolCallId: null, createdAt: Math.floor(Date.now() / 1000) };
 			let saved = false;
 			for (let attempt = 0; attempt < 3 && !saved; attempt++) {
 				try { await this.invoke('session_save_message', record); saved = true; }

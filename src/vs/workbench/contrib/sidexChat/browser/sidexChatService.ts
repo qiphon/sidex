@@ -17,6 +17,7 @@ import { IEditorGroupsService } from '../../../services/editor/common/editorGrou
 import { isCodeEditor } from '../../../../editor/browser/editorBrowser.js';
 import { LocalToolExecutor, ILocalToolRequest, LOCAL_TOOLS_SUPPORTED } from './localToolExecutor.js';
 import { TeamHub } from './teamHub.js';
+import type { RecoveryInfo } from './teamCheckpoint.js';
 import type { TeamSettings } from './teamSession.js';
 import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
 import { URI } from '../../../../base/common/uri.js';
@@ -135,6 +136,7 @@ export interface ISidexChatService {
 
 	readonly teams: TeamHub;
 	takeOverTeam(session: string, turn: string): Promise<boolean>;
+	resumeTeam(info: RecoveryInfo): Promise<boolean>;
 	sendTeam(text: string, comments: string, settings: TeamSettings): Promise<boolean>;
 	connect(): void;
 	disconnect(): void;
@@ -655,6 +657,45 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		return true;
 	}
 
+	async resumeTeam(info: RecoveryInfo): Promise<boolean> {
+		const refuse = (content: string) => {
+			this._onDidReceiveChunk.fire({ type: 'notice', content });
+			return false;
+		};
+		const busy = () => this._loadingSession || (this.isStreaming && !this.teams.state?.busy);
+		if (busy()) { return refuse('请先停止或等待当前对话完成，再恢复任务。'); }
+		const previous = this.sessionId;
+		const root = this.workspacePath;
+		if (!root || info.root !== root) { return refuse('请在原项目中恢复任务。'); }
+
+		// A completed round awaiting its history write needs neither network nor model access.
+		if (!info.finalizing && !(await resolveServerEndpoint()).running) {
+			return refuse('本地 AI 服务不可用，请稍后重试。');
+		}
+		if (busy() || this.sessionId !== previous || this.workspacePath !== root) {
+			return refuse('当前会话或项目已切换，请重新选择要恢复的任务。');
+		}
+		const current = this.teams.recoverable.find(item =>
+			item.session === info.session && item.turn === info.turn && item.ticket === info.ticket);
+		if (!current || current.root !== root || current.finalizing !== info.finalizing) {
+			return refuse('任务状态已变化，请刷新后重试。');
+		}
+		const missing = current.models.filter(id => !this._availableModels.some(m => m.id === id));
+		if (!current.finalizing && missing.length) {
+			return refuse('请先在 Models 中启用或解锁原任务的模型 ' + missing.join('、'));
+		}
+		const resumed = await this.teams.resume(current, {
+			root, url: current.finalizing ? '' : this._buildStreamUrl(), mode: this._currentMode, permission: this._permissionMode
+		});
+		if (!resumed) { return false; }
+		// The host may already have accepted this turn when the user switched
+		// conversations. Leave it in the directory without taking focus back.
+		if (this.sessionId === previous && this.workspacePath === root && !busy()) {
+			await this.loadSessionAsync(current.session);
+		}
+		return true;
+	}
+
 	async sendTeam(text: string, comments: string, settings: TeamSettings): Promise<boolean> {
 		if (this.isStreaming) { return false; }
 		this._ensureLocalConversation();
@@ -768,6 +809,9 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			this.clearMessages();
 			// An inline chat toast would be discarded when the pane switches sessions.
 			this.notificationService.info('上一任务属于其他项目，已在当前项目开启新会话。');
+		} else if (this.teams?.recoverable?.some(item => item.session === this.sessionId)) {
+			this.clearMessages();
+			this.notificationService.info('原会话有待恢复的任务，已为本次消息开启新会话。');
 		}
 	}
 
@@ -852,6 +896,10 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			return;
 		}
 
+		if (this.teams.recoverable?.some(item => item.root === this.workspacePath)) {
+			this._onDidReceiveChunk.fire({ type: 'notice', content: '请先处理当前项目中待恢复的任务，再回滚修改。' });
+			return;
+		}
 		if (this.isStreaming || this.teams.state?.busy || this.teams.background.some(r => r.state.busy)
 			|| this.teams.running?.length) {
 			this._onDidReceiveChunk.fire({ type: 'notice', content: '请先停止或等待当前和后台任务完成，再回滚修改。' });
@@ -1133,6 +1181,10 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		if (!invoke) { return; }
 		try {
 			if (this.teams.hosted) { await this.teams.refresh(); }
+			if (this.teams.recoverable?.some(item => item.session === sessionId)) {
+				this._onDidReceiveChunk.fire({ type: 'notice', content: '请先恢复或放弃该任务，再删除会话。' });
+				return;
+			}
 			if (this.teams.running?.some(item => item.session === sessionId)
 				|| (this.sessionId === sessionId && (this.teams.state?.busy || this._pendingSend))) {
 				this._onDidReceiveChunk.fire({ type: 'notice', content: '请先停止或等待任务完成，再删除会话。' });

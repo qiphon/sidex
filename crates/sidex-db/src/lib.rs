@@ -25,6 +25,7 @@ pub mod history;
 pub mod recent;
 pub mod state;
 pub mod storage_kv;
+pub mod team_checkpoints;
 pub mod validation;
 pub mod window_state;
 
