@@ -355,6 +355,14 @@ func TurnCost(model string, input, output, cacheWrite, cacheRead int) float64 {
 		float64(cacheRead)/1000*p.CacheReadPer1K
 }
 
+// HasPricing distinguishes a catalog rate from the default cost estimate.
+func HasPricing(model string) bool {
+	modelsMu.RLock()
+	defer modelsMu.RUnlock()
+	_, known := lookupPricingLocked(model)
+	return known
+}
+
 // LookupPricing returns a rate without logging. Used when building the live
 // picker so unknown-but-reachable models (a new Claude snapshot, a Codex
 // slug) don't spam the log on every /v1/models call.

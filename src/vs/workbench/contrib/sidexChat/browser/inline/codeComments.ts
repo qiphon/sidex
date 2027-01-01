@@ -11,10 +11,12 @@ import { IModelService } from '../../../../../editor/common/services/model.js';
 import { InstantiationType, registerSingleton } from '../../../../../platform/instantiation/common/extensions.js';
 import { createDecorator } from '../../../../../platform/instantiation/common/instantiation.js';
 import { IWorkspaceContextService } from '../../../../../platform/workspace/common/workspace.js';
+import { getWorkbenchContribution } from '../../../../common/contributions.js';
 import { IEditorService } from '../../../../services/editor/common/editorService.js';
 import { IWorkbenchLayoutService, Parts } from '../../../../services/layout/browser/layoutService.js';
 import { CodeComment, DiffComment, formatCodeComments } from './codeCommentContext.js';
 
+export const SIDEX_FLOATING_CHAT_ID = 'sidex.floatingChat';
 export const ISidexCodeComments = createDecorator<SidexCodeComments>('sidexCodeComments');
 
 export interface CommentTarget {
@@ -131,6 +133,8 @@ export class SidexCodeComments extends Disposable {
 		if (!body.trim()) { return; }
 		this.items.add(new CommentDraft(target, this.path(target.uri), body.trim(), this.models, () => this.changes.fire()));
 		this.changes.fire();
+		// An editor can accept comments before idle workbench contributions have mounted.
+		getWorkbenchContribution(SIDEX_FLOATING_CHAT_ID);
 		this.layout.setPartHidden(false, Parts.SIDEX_PART);
 	}
 

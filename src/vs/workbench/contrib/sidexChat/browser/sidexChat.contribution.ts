@@ -1,6 +1,6 @@
 /*---------------------------------------------------------------------------------------------
  *  Sidex — The built-in AI panel for Sidex IDE.
- *  Registered in the AuxiliaryBar with its own status bar toggle.
+ *  A floating view with a persistent bubble and a status bar toggle.
  *--------------------------------------------------------------------------------------------*/
 
 import * as nls from '../../../../nls.js';
@@ -23,6 +23,7 @@ import { KeybindingWeight } from '../../../../platform/keybinding/common/keybind
 import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
 import { IStatusbarService, StatusbarAlignment } from '../../../services/statusbar/browser/statusbar.js';
+import { FloatingChat } from './floatingChat.js';
 import { SidexChatViewPane } from './sidexChatView.js';
 import './sidexChatService.js';
 import { scheduleModelUpdates } from './modelUpdates.js';
@@ -94,9 +95,8 @@ registerAction2(class extends Action2 {
 			f1: true,
 		});
 	}
-	async run(accessor: ServicesAccessor): Promise<void> {
-		const layoutService = accessor.get(IWorkbenchLayoutService);
-		layoutService.setPartHidden(layoutService.isVisible(Parts.SIDEX_PART), Parts.SIDEX_PART);
+	async run(): Promise<void> {
+		(getWorkbenchContribution(FloatingChat.ID) as FloatingChat).toggle();
 	}
 });
 
@@ -108,17 +108,29 @@ registerAction2(class extends Action2 {
 			title: nls.localize2('sidexStatusBarToggle', 'Toggle Sidex'),
 		});
 	}
-	async run(accessor: ServicesAccessor): Promise<void> {
-		const layoutService = accessor.get(IWorkbenchLayoutService);
-		const isVisible = layoutService.isVisible(Parts.SIDEX_PART);
-		layoutService.setPartHidden(isVisible, Parts.SIDEX_PART);
+	async run(): Promise<void> {
+		(getWorkbenchContribution(FloatingChat.ID) as FloatingChat).toggle();
+	}
+});
+
+registerAction2(class extends Action2 {
+	constructor() {
+		super({
+			id: 'workbench.action.toggleSidexBubble',
+			title: nls.localize2('toggleSidexBubble', 'SideX: Toggle Chat Bubble'),
+			f1: true,
+		});
+	}
+
+	async run(): Promise<void> {
+		(getWorkbenchContribution(FloatingChat.ID) as FloatingChat).toggleBubble();
 	}
 });
 
 // Register the status bar entries on startup
-import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
+import { getWorkbenchContribution, IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import './selfCheckContribution.js';
-import { IDisposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, IDisposable } from '../../../../base/common/lifecycle.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { ICodeEditorService } from '../../../../editor/browser/services/codeEditorService.js';
 import { InlineEditController } from './inline/inlineEditController.js';
@@ -135,13 +147,16 @@ class ModelUpdatesContribution implements IWorkbenchContribution {
 
 registerWorkbenchContribution2('sidex.modelUpdates', ModelUpdatesContribution, WorkbenchPhase.AfterRestored);
 
-class SidexStatusBarContribution implements IWorkbenchContribution {
+registerWorkbenchContribution2(FloatingChat.ID, FloatingChat, WorkbenchPhase.AfterRestored);
+
+class SidexStatusBarContribution extends Disposable implements IWorkbenchContribution {
 	static readonly ID = 'sidex.statusbar';
 
 	constructor(
 		@IStatusbarService private readonly statusbarService: IStatusbarService,
 		@IWorkbenchLayoutService private readonly layoutService: IWorkbenchLayoutService,
 	) {
+		super();
 		// Sidex panel toggle (far right)
 		const sidexEntry = statusbarService.addEntry(
 			{
@@ -188,11 +203,9 @@ class SidexStatusBarContribution implements IWorkbenchContribution {
 			});
 		};
 
-		// Listen for layout changes
-		(layoutService as any).onDidChangePartVisibility?.(() => update());
-		// Fallback: poll every 500ms (some layout changes don't fire events)
-		const interval = setInterval(update, 500);
-		(this as unknown as { dispose?: IDisposable }).dispose = { dispose: () => clearInterval(interval) } as IDisposable;
+		this._register(sidexEntry);
+		this._register(auxEntry);
+		this._register(layoutService.onDidChangePartVisibility(update));
 	}
 
 	private _sidexIcon(): string {

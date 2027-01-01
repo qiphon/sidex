@@ -21,6 +21,7 @@ import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
+import { Schemas } from '../../../../base/common/network.js';
 import { URI } from '../../../../base/common/uri.js';
 import { ILanguageService } from '../../../../editor/common/languages/language.js';
 import { IModelService } from '../../../../editor/common/services/model.js';
@@ -33,10 +34,9 @@ import { renderMarkdown } from './components/markdownRenderer.js';
 import { PermissionRequestDialog, PermissionRequestData } from './components/messages/permissionRequest.js';
 import { QuestionDialog } from './components/messages/questionDialog.js';
 import { SubagentCard, SubagentInfo } from './components/messages/subagentCard.js';
-import { SidexOrchestrator, OrchestrationView, StreamConsumer } from './orchestrator/index.js';
+import { TeamControls } from './teamControls.js';
 import { IAccountService } from './account/accountService.js';
 import { AccountPanel } from './account/accountPanel.js';
-import { serverWsUrl } from './localServer.js';
 
 const $ = DOM.$;
 
@@ -55,9 +55,6 @@ export class SidexChatViewPane extends ViewPane {
 	private _renderPending = false;
 	private _pendingMessages: readonly IChatMessage[] = [];
 	private _renderedMessageCount = 0;
-	private _orchestrator: SidexOrchestrator | null = null;
-	private _orchView: OrchestrationView | null = null;
-	private _orchStream: StreamConsumer | null = null;
 	private _subagentCards: Map<string, SubagentCard> = new Map();
 	private _redoLinkEl: HTMLElement | null = null;
 	private _revertedContainer: HTMLElement | null = null;
@@ -183,9 +180,24 @@ export class SidexChatViewPane extends ViewPane {
 			dismiss.onclick = () => dismissModelUpdates(localStorage);
 		}));
 
-		this._input = new ChatInput(this.chatService, this.codeComments, (text, comments) => {
+		const controls = this._viewDisposables.add(new TeamControls(parent, this.chatService, (cwd, path, turn, before) => {
+			const resource = URI.joinPath(URI.file(cwd), path);
+			if (before === undefined) {
+				void this.editorService.openEditor({ resource });
+				return;
+			}
+			const original = URI.from({ scheme: Schemas.inMemory, path: '/sidex-team/' + turn + '/' + path });
+			if (!this.modelService.getModel(original)) {
+				this.modelService.createModel(before, this.languageService.createByFilepathOrFirstLine(resource), original);
+			}
+			void this.editorService.openEditor({
+				original: { resource: original }, modified: { resource },
+				label: path + ' · 协作前 ↔ 当前', options: { pinned: true },
+			});
+		}));
+		this._input = new ChatInput(this.chatService, this.codeComments, (text, raw, comments) => {
 			this._prepareTurn();
-			return this.chatService.sendCodeComments(text, comments);
+			return controls.submit(text, raw, comments);
 		});
 		this._input.appendTo(parent);
 		this._viewDisposables.add(this._input);
@@ -279,14 +291,6 @@ export class SidexChatViewPane extends ViewPane {
 	}
 
 	private _bindEvents(): void {
-		this._viewDisposables.add(this._input.onSend(text => {
-			if (text.startsWith('/orchestrate ')) {
-				this._startOrchestration(text.slice('/orchestrate '.length));
-				return;
-			}
-			this._prepareTurn();
-			this.chatService.sendMessage(text);
-		}));
 		this._viewDisposables.add(this._input.onStop(() => this.chatService.stopStreaming()));
 		this._viewDisposables.add(this._input.onModeChange(mode => this.chatService.setMode(mode)));
 		this._viewDisposables.add(this._input.onMaxModeChange(on => this.chatService.setMaxMode(on)));
@@ -936,48 +940,5 @@ export class SidexChatViewPane extends ViewPane {
 			this.chatService.respondToQuestion(result.toolCallId, result.selectedIds);
 		}));
 		this._scrollToBottom();
-	}
-
-	private _startOrchestration(goal: string): void {
-		// Clean up previous orchestration
-		this._orchStream?.cancel();
-		this._orchStream?.dispose();
-		this._orchView?.dispose();
-		this._orchestrator?.dispose();
-
-		const wsUrl = serverWsUrl(this.configurationService.getValue<string>('sidex.chat.serverUrl'));
-
-		this._orchestrator = new SidexOrchestrator();
-		this._viewDisposables.add(this._orchestrator);
-
-		// Create the orchestration view component
-		this._orchView = new OrchestrationView();
-		this._orchView.appendTo(this._messagesEl);
-		this._viewDisposables.add(this._orchView);
-		this._viewDisposables.add(this._orchView.onCancel(() => {
-			this._orchestrator?.cancel('User cancelled from UI');
-		}));
-
-		// Stream events into the UI with RAF throttling
-		this._orchStream = new StreamConsumer(this._orchestrator.onEvent, {
-			throttleToFrame: true,
-		});
-		this._viewDisposables.add(this._orchStream);
-
-		// Pipe events to the view
-		this._viewDisposables.add(this._orchestrator.onEvent(event => {
-			this._orchView?.handleEvent(event);
-			if (!this._userHasScrolledUp) {
-				this._scrollToBottom();
-			}
-		}));
-
-		// Kick off
-		const workspace = this.chatService.messages.length > 0
-			? '.'
-			: '.';
-		this._orchestrator.orchestrate(goal, wsUrl, workspace).catch(() => {
-			// Orchestration failed
-		});
 	}
 }

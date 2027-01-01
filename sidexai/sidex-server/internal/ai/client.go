@@ -3,6 +3,7 @@ package ai
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -56,6 +57,8 @@ type ToolFuncDef struct {
 }
 
 type StreamChunk struct {
+	// Incomplete distinguishes a compatibility EOF from a confirmed end of turn.
+	Incomplete bool       `json:"-"`
 	Type       string     `json:"type"`
 	Content    string     `json:"content,omitempty"`
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
@@ -183,6 +186,7 @@ func compressMessages(messages []Message, maxTokens int) []Message {
 
 // StreamOptions configures optional per-request behaviors.
 type StreamOptions struct {
+	Context        context.Context
 	ThinkingBudget int
 	// Effort is none|low|medium|high|ultra from the chat slider. When set it
 	// wins over ThinkingBudget for providers that take a named level.
@@ -200,6 +204,13 @@ type StreamOptions struct {
 
 func (c *Client) StreamChat(messages []Message, tools []ToolDef, systemPrompt string, onChunk func(StreamChunk)) error {
 	return c.StreamChatWithOptions(messages, tools, systemPrompt, nil, onChunk)
+}
+
+func (o *StreamOptions) requestContext() context.Context {
+	if o != nil && o.Context != nil {
+		return o.Context
+	}
+	return context.Background()
 }
 
 // StreamChatWithOptions streams a chat completion using the configured provider.
@@ -258,7 +269,7 @@ func (c *Client) StreamChatWithOptions(messages []Message, tools []ToolDef, syst
 
 	body, _ := json.Marshal(reqBody)
 
-	req, err := http.NewRequest("POST", c.baseURL+"/chat/completions", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(opts.requestContext(), "POST", c.baseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -290,6 +301,11 @@ func (c *Client) applyChatParameters(reqBody map[string]any, model string, maxTo
 	if c.usesOpenAIChat() {
 		// Chat Completions counts both reasoning and visible output in this limit.
 		reqBody["max_completion_tokens"] = maxTokens
+		// Only the native streaming endpoint guarantees this option. Keep
+		// compatible proxies and non-streaming calls unchanged.
+		if reqBody["stream"] == true && strings.EqualFold(c.baseURL, DirectProviders["openai"]) {
+			reqBody["stream_options"] = map[string]any{"include_usage": true}
+		}
 		id := strings.ToLower(strings.TrimPrefix(model, "openai/"))
 		if strings.HasPrefix(id, "gpt-4") || strings.HasPrefix(id, "gpt-3.5") {
 			reqBody["temperature"] = 0
@@ -448,6 +464,7 @@ func (c *Client) parseSSEStream(reader io.Reader, onChunk func(StreamChunk)) err
 	scanner.Buffer(make([]byte, 256*1024), 1024*1024)
 
 	var toolCalls []ToolCall
+	var finished, truncated, malformed bool
 	toolCallArgs := make(map[int]*ToolCall)
 
 	for scanner.Scan() {
@@ -462,7 +479,7 @@ func (c *Client) parseSSEStream(reader io.Reader, onChunk func(StreamChunk)) err
 			if len(toolCalls) > 0 {
 				onChunk(StreamChunk{Type: "tool_calls_complete", ToolCalls: toolCalls})
 			}
-			onChunk(StreamChunk{Type: "done", Done: true})
+			onChunk(StreamChunk{Type: "done", Done: true, Incomplete: malformed || truncated || len(toolCallArgs) != 0})
 			return nil
 		}
 
@@ -490,6 +507,7 @@ func (c *Client) parseSSEStream(reader io.Reader, onChunk func(StreamChunk)) err
 		}
 
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			malformed = true
 			continue
 		}
 
@@ -510,6 +528,10 @@ func (c *Client) parseSSEStream(reader io.Reader, onChunk func(StreamChunk)) err
 		}
 
 		choice := chunk.Choices[0]
+		if choice.FinishReason != nil {
+			finished = true
+			truncated = *choice.FinishReason == "length" || *choice.FinishReason == "content_filter"
+		}
 
 		// Stream text content
 		if choice.Delta.Content != "" {
@@ -560,7 +582,7 @@ func (c *Client) parseSSEStream(reader io.Reader, onChunk func(StreamChunk)) err
 	if len(toolCalls) > 0 {
 		onChunk(StreamChunk{Type: "tool_calls_complete", ToolCalls: toolCalls})
 	}
-	onChunk(StreamChunk{Type: "done", Done: true})
+	onChunk(StreamChunk{Type: "done", Done: true, Incomplete: malformed || !finished || truncated || len(toolCallArgs) != 0})
 	return nil
 }
 

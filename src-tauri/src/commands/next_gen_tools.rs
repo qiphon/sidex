@@ -138,6 +138,23 @@ impl CheckpointStore {
         }
     }
 
+    /// A team edit is independent of ordinary chat checkpoints. An older
+    /// rollback must neither overwrite its content nor delete a created file.
+    pub fn forget_path(&self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        let target = Path::new(path);
+        let keep = |candidate: &String| !Path::new(candidate).starts_with(target);
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dirty = self.dirty_files.lock().unwrap_or_else(|e| e.into_inner());
+        dirty.retain(keep);
+        for entry in entries.iter_mut() {
+            entry.files.retain(|file, _| keep(file));
+            entry.created.retain(keep);
+        }
+    }
+
     /// Record that `path` is about to be modified. Must be called BEFORE the
     /// write. Copy-on-write: the file's pre-edit content is snapshotted into
     /// the most recent checkpoint the first time it's touched after that
@@ -193,6 +210,67 @@ impl CheckpointStore {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn team_write_invalidates_previous_snapshots_and_pending_changes_only_for_its_path() {
+        let store = CheckpointStore::new();
+        let file = "repo/src/item.ts";
+        let sibling = "repo/src/item.tsx";
+        let other = "other/src/item.ts";
+        {
+            let mut entries = store.entries.lock().unwrap();
+            for label in ["older", "latest"] {
+                entries.push(CheckpointEntry {
+                    label: label.into(),
+                    timestamp: 0,
+                    files: HashMap::from([
+                        (file.into(), "old".into()),
+                        (sibling.into(), "keep".into()),
+                    ]),
+                    created: vec!["repo/./src/item.ts".into(), other.into()],
+                });
+            }
+        }
+        let mut dirty = store.dirty_files.lock().unwrap();
+        dirty.extend([file.to_owned(), sibling.to_owned(), other.to_owned()]);
+        drop(dirty);
+
+        store.forget_path(file);
+        store.forget_path(file);
+
+        let entries = store.entries.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        for entry in entries.iter() {
+            assert_eq!(entry.files.len(), 1);
+            assert_eq!(entry.files[sibling], "keep");
+            assert_eq!(entry.created, [other]);
+        }
+        assert_eq!(
+            *store.dirty_files.lock().unwrap(),
+            HashSet::from([sibling.to_owned(), other.to_owned()])
+        );
+    }
+
+    #[test]
+    fn forgetting_a_directory_respects_component_boundaries() {
+        let store = CheckpointStore::new();
+        let mut dirty = store.dirty_files.lock().unwrap();
+        dirty.extend(["repo/src/module/a.ts".into(), "repo/src2/b.ts".into()]);
+        drop(dirty);
+
+        store.forget_path("");
+        assert_eq!(store.dirty_files.lock().unwrap().len(), 2);
+        store.forget_path("repo/src");
+        assert_eq!(
+            *store.dirty_files.lock().unwrap(),
+            HashSet::from(["repo/src2/b.ts".into()])
+        );
     }
 }
 

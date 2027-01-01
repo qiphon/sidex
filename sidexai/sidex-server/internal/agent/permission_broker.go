@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -46,7 +47,14 @@ func (b *PermissionBroker) Cancel(toolCallID string) {
 // Wait blocks until a permission response arrives or the timeout elapses.
 // Returns (response, true) on success, (zero, false) on timeout.
 func (b *PermissionBroker) Wait(toolCallID string, ch <-chan PermissionResponse, timeout time.Duration) (PermissionResponse, bool) {
+	return b.WaitContext(context.Background(), toolCallID, ch, timeout)
+}
+
+func (b *PermissionBroker) WaitContext(ctx context.Context, toolCallID string, ch <-chan PermissionResponse, timeout time.Duration) (PermissionResponse, bool) {
 	select {
+	case <-ctx.Done():
+		b.Cancel(toolCallID)
+		return PermissionResponse{}, false
 	case resp := <-ch:
 		return resp, true
 	case <-time.After(timeout):

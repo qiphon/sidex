@@ -8,6 +8,7 @@
 //! The Tauri app wraps its functions as IPC commands.
 
 pub mod skills;
+pub mod team;
 pub mod tools;
 
 #[cfg(test)]

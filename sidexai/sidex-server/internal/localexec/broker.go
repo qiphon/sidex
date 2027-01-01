@@ -24,6 +24,7 @@
 package localexec
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"time"
@@ -90,7 +91,14 @@ func (b *Broker) Cancel(toolCallID string) {
 // Wait blocks until Resolve is called for toolCallID, or the timeout
 // elapses. On timeout the waiter is deregistered and ErrTimeout is returned.
 func (b *Broker) Wait(toolCallID string, ch <-chan Response, timeout time.Duration) (Response, error) {
+	return b.WaitContext(context.Background(), toolCallID, ch, timeout)
+}
+
+func (b *Broker) WaitContext(ctx context.Context, toolCallID string, ch <-chan Response, timeout time.Duration) (Response, error) {
 	select {
+	case <-ctx.Done():
+		b.Cancel(toolCallID)
+		return Response{ToolCallID: toolCallID}, ctx.Err()
 	case resp := <-ch:
 		return resp, nil
 	case <-time.After(timeout):

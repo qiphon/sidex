@@ -720,6 +720,8 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             cli::uninstall_shell_command,
             // AI Agent
             commands::agent::agent_execute_tool,
+            commands::agent::agent_team_tool,
+            commands::agent::agent_cancel_team_tool,
             // Local account, providers, and the local agent server
             server::server_endpoint,
             server::server_restart,

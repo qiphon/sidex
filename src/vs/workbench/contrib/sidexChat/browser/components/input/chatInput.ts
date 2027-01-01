@@ -104,7 +104,7 @@ export class ChatInput extends Component {
 	constructor(
 		private readonly _chatService: ISidexChatService,
 		private readonly _comments: SidexCodeComments,
-		private readonly _submitComments: (text: string, comments: string) => Promise<boolean>,
+		private readonly _submit: (text: string, raw: string, comments: string) => Promise<boolean>,
 	) {
 		super('div', 'sc-input-area');
 		this._maxMode = this._reasoningLevel === 'Ultra';
@@ -816,7 +816,7 @@ export class ChatInput extends Component {
 					if (data && typeof data === 'object') {
 						const mode = data.defaultAgent;
 						if (mode === 'agent' || mode === 'plan' || mode === 'ask') {
-							this.setMode(mode);
+							this._setMode(mode);
 						}
 					}
 				})
@@ -1444,7 +1444,7 @@ export class ChatInput extends Component {
 			this._commentTray.setBusy(true);
 			this._textareaEl.readOnly = true;
 			try {
-				const sent = await this._comments.send(comments => this._submitComments(fullMessage, comments));
+				const sent = await this._comments.send(comments => this._submit(fullMessage, text, comments));
 				if (!sent) {
 					this._commentTray.showError('Comments not sent. Check the connection and selected model, then retry.');
 					return;
@@ -1455,6 +1455,12 @@ export class ChatInput extends Component {
 				this._commentTray.setBusy(this._chatService.isStreaming);
 			}
 		} else {
+			this._textareaEl.readOnly = true;
+			try {
+				if (!await this._submit(fullMessage, text, '')) { return; }
+			} finally {
+				this._textareaEl.readOnly = false;
+			}
 			this._onSend.fire(fullMessage);
 		}
 

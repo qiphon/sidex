@@ -364,7 +364,7 @@ func (c *Client) streamAnthropic(
 	if c.authMode == AuthModeOAuth {
 		url += "?beta=true"
 	}
-	req, err := http.NewRequest("POST", url, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(opts.requestContext(), "POST", url, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -449,6 +449,7 @@ func parseAnthropicSSE(r io.Reader, onChunk func(StreamChunk)) error {
 	}
 	pending := map[int]*pendingTool{}
 	var completed []ToolCall
+	var stopped, truncated, malformed bool
 	usage := Usage{}
 
 	for scanner.Scan() {
@@ -463,6 +464,7 @@ func parseAnthropicSSE(r io.Reader, onChunk func(StreamChunk)) error {
 
 		var ev anthropicEvent
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			malformed = true
 			continue // a malformed frame should not kill the turn
 		}
 
@@ -521,6 +523,9 @@ func parseAnthropicSSE(r io.Reader, onChunk func(StreamChunk)) error {
 			onChunk(StreamChunk{Type: "tool_call", ToolCalls: []ToolCall{tc}})
 
 		case "message_delta":
+			if ev.Delta != nil && ev.Delta.StopReason == "max_tokens" {
+				truncated = true
+			}
 			if ev.Usage != nil {
 				usage.CompletionTokens = ev.Usage.OutputTokens
 			}
@@ -532,7 +537,7 @@ func parseAnthropicSSE(r io.Reader, onChunk func(StreamChunk)) error {
 			return fmt.Errorf("Anthropic stream error")
 
 		case "message_stop":
-			// Terminal event; totals are emitted below.
+			stopped = true
 		}
 	}
 
@@ -548,7 +553,7 @@ func parseAnthropicSSE(r io.Reader, onChunk func(StreamChunk)) error {
 	if len(completed) > 0 {
 		onChunk(StreamChunk{Type: "tool_calls_complete", ToolCalls: completed})
 	}
-	onChunk(StreamChunk{Type: "done", Done: true})
+	onChunk(StreamChunk{Type: "done", Done: true, Incomplete: malformed || !stopped || truncated || len(pending) != 0})
 	return nil
 }
 

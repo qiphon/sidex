@@ -15,7 +15,10 @@ import { IWorkspaceContextService } from '../../../../platform/workspace/common/
 import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { isCodeEditor } from '../../../../editor/browser/editorBrowser.js';
 import { LocalToolExecutor, ILocalToolRequest, LOCAL_TOOLS_SUPPORTED } from './localToolExecutor.js';
-import { SubagentRegistry, SubagentType, SUBAGENT_CONFIGS, getAllowedTools, buildSubagentPrompt } from './subagentTypes.js';
+import { TeamHub } from './teamHub.js';
+import type { TeamSettings } from './teamSession.js';
+import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
+import { URI } from '../../../../base/common/uri.js';
 import { IExplorerService } from '../../files/browser/files.js';
 import { resolveServerEndpoint, serverWsUrl, SERVER_RESTARTED_EVENT } from './localServer.js';
 import { readEnabledProviderModels, readModelPreferences } from './modelPreferences.js';
@@ -128,6 +131,8 @@ export interface ISidexChatService {
 	readonly onDidChangeConnectionState: Event<ConnectionState>;
 	readonly onDidChangeStreaming: Event<boolean>;
 
+	readonly teams: TeamHub;
+	sendTeam(text: string, comments: string, settings: TeamSettings): Promise<boolean>;
 	connect(): void;
 	disconnect(): void;
 	sendMessage(text: string): void;
@@ -207,7 +212,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	private readonly _localExecutor = new LocalToolExecutor(() => ({
 		cwd: this.workspacePath ?? '',
 	}));
-	private readonly _subagentRegistry = new SubagentRegistry();
+	private _loadingSession?: { id: string; changed: boolean };
 	private readonly _indexing: WorkspaceIndexScheduler;
 
 	/** Tool names whose execution makes the semantic index stale. */
@@ -218,8 +223,11 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	/** Set when the agent edits files during a turn; consumed on 'done'. */
 	private _indexDirty = false;
 	private _cachedSessions: Array<{ id: string; title: string; date: string; messageCount: number; pinned?: boolean; archived?: boolean }> = [];
-	private _dbSessionCreated = false;
-	private _msgCounter = 0;
+	// The Go server binds a socket to its first solo transcript. Its assigned ID
+	// is separate from the local history ID, which exists before the first reply.
+	private _soloSocket?: WebSocket;
+	private readonly _soloSessionIds = new Map<string, string>();
+	private readonly _sessionWrites = new Map<string, Promise<unknown>>();
 	private readonly _persistedMessages = new Set<IChatMessage>();
 
 	private readonly _onDidReceiveChunk = this._register(new Emitter<IStreamChunk>());
@@ -264,10 +272,14 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		@IExplorerService private readonly explorerService: IExplorerService,
 		@IUpdateService private readonly updateService: IUpdateService,
 		@IRecentEditTracker private readonly recentEditTracker: IRecentEditTracker,
+		@ITextFileService private readonly textFileService: ITextFileService,
 		@ILifecycleService lifecycleService: ILifecycleService,
 	) {
 		super();
 		SidexChatService.INSTANCE = this;
+		this._register(this.teams.onChange(() => {
+			if (this.teams.state?.busy) { this._setStreaming(true); }
+		}));
 		// Only restore the last selection for legacy profiles without an enabled list.
 		try { this._serverModel = localStorage.getItem(SidexChatService.MODEL_STORAGE_KEY) || ''; } catch { /* unavailable */ }
 
@@ -337,6 +349,8 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			refresh: root => SidexChatService._getTauriInvoke()!('index_refresh', { root }),
 		}));
 		const updateRoot = () => {
+			if (this.teams.state?.busy) { this._setStreaming(false); }
+			this.teams.clear();
 			if (this._pendingSend) { this._setStreaming(false); }
 			this._indexing.activate(LOCAL_TOOLS_SUPPORTED() ? this.workspacePath : null);
 		};
@@ -470,13 +484,14 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			return;
 		}
 		const ctx = this._gatherWorkspaceContext();
+		const session = this.sessionId;
 		this._localExecutor.execute({
 			type: 'tool_request',
 			tool_call_id: `git-status-${Date.now()}`,
 			name: 'git_status',
 			arguments: JSON.stringify({ cwd: ctx.cwd }),
 		}).then(result => {
-			if (result.output && !result.error) {
+			if (session === this.sessionId && result.output && !result.error) {
 				this._sessionGitStatus = result.output;
 			}
 		}).catch(() => { /* git status is best-effort */ });
@@ -550,7 +565,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 				console.warn('[sidex-ws] CLOSED code:', event.code, 'reason:', event.reason, 'wasClean:', event.wasClean);
 				this._ws = null;
 				this._setConnectionState('disconnected');
-				this._setStreaming(false);
+				if (!this.teams.state?.busy) { this._setStreaming(false); }
 				// Connection lost (1006 = abnormal close, server restart after a
 				// credential change, HMR reload, etc.)
 				this._scheduleReconnect();
@@ -576,6 +591,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			this._reconnectTimer = null;
 		}
 		this._reconnectAttempts = 0;
+		this._soloSocket = undefined;
 
 		if (this._ws) {
 			this._ws.onclose = null;
@@ -583,7 +599,83 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			this._ws = null;
 		}
 		this._setConnectionState('disconnected');
-		this._setStreaming(false);
+		if (!this.teams.state?.busy) { this._setStreaming(false); }
+	}
+
+	readonly teams = this._register(new TeamHub((session, content) => {
+		const result: IChatMessage = { role: 'assistant', content, timestamp: Date.now() };
+		if (session === this.sessionId) {
+			this._messages.push(result);
+			this._persistMessage(result);
+			this._onDidChangeMessages.fire(this._messages);
+			this._setStreaming(false);
+			if (this.teams.state?.files.length) {
+				this._indexing.scheduleRefresh();
+				this._refreshExplorerIfNeeded('write_file');
+			}
+		} else {
+			this._persistMessage(result, session);
+		}
+	}));
+
+	async sendTeam(text: string, comments: string, settings: TeamSettings): Promise<boolean> {
+		if (this.isStreaming) { return false; }
+		const root = this.workspacePath;
+		const invoke = SidexChatService._getTauriInvoke();
+		const enabled = (id: string) => this._availableModels.some(m => m.id === id);
+		const error = (content: string) => {
+			this._onDidReceiveChunk.fire({ type: 'error', content });
+			return false;
+		};
+		if (!root || !invoke) { return error('请打开本地项目后再使用多 Agent 协作。'); }
+		if (!enabled(this._serverModel) || (settings.workerModel && !enabled(settings.workerModel)) ||
+			(settings.reviewerModel && !enabled(settings.reviewerModel))) {
+			return error('请在 Models 中启用所选模型，或在协作设置里改为跟随主模型。');
+		}
+		if (settings.isolated && (this._currentMode !== 'agent' || this._permissionMode === 'plan_only')) {
+			return error('只读模式不能创建工作树。请取消勾选独立工作树。');
+		}
+		const ctx = this._gatherWorkspaceContext();
+		const model = this._serverModel;
+		const mode = this._currentMode;
+		const permission = this._permissionMode;
+		this._ensureSessionId();
+		const pending = this._beginSend();
+		let cwd = root;
+		try {
+			const endpoint = await resolveServerEndpoint();
+			if (!this._isPending(pending)) { return false; }
+			if (!endpoint.running) { throw new Error('本地 AI 服务不可用'); }
+			if (settings.isolated) {
+				const result = await this._localExecutor.execute({
+					type: 'tool_request', tool_call_id: crypto.randomUUID(), name: 'create_worktree', arguments: '{}',
+				});
+				const path = /^ +path:\s+(.+)$/m.exec(result.output)?.[1].trim();
+				if (!path || result.error) { throw new Error(result.error || '无法创建独立工作树'); }
+				cwd = path;
+			}
+			if (!this._isPending(pending)) { return false; }
+			const userText = [text, comments].filter(Boolean).join('\n\n');
+			const previous = this._messages.slice(-4).map(m => ({ role: m.role, content: m.content.slice(0, 2500) }));
+			const context = {
+				previous, activeFile: comments ? null : ctx.activeFile,
+				selection: comments ? null : ctx.selection?.slice(0, 16000),
+			};
+			this._enqueueUserMessage(userText, true);
+			const session = this.sessionId!;
+			this._pendingSend = undefined;
+			this.teams.start(session, {
+				...settings, root, cwd, mode, model, permission, invoke, storage: localStorage,
+				url: this._buildStreamUrl(),
+				dirty: path => this.textFileService.isDirty(URI.joinPath(URI.file(cwd), path)),
+				enabled: id => root === this.workspacePath && enabled(id),
+			}, userText + '\n\n<context>\n' + JSON.stringify(context) + '\n</context>');
+			return true;
+		} catch (e) {
+			if (!this._isPending(pending)) { return false; }
+			this._setStreaming(false);
+			return error(String(e));
+		}
 	}
 
 	sendMessage(text: string): void {
@@ -627,6 +719,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	// Turn identity matters when a stopped request finishes preparing after
 	// another send has started in the same conversation and workspace.
 	private _beginSend(): PendingSend {
+		this._loadingSession = undefined;
 		const pending = { session: this._sessionId, root: this.workspacePath };
 		this._pendingSend = pending;
 		this._setStreaming(true);
@@ -670,7 +763,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	}
 
 	/** Show the user's turn immediately, even if the socket is down. */
-	private _enqueueUserMessage(text: string): void {
+	private _enqueueUserMessage(text: string, team = false): void {
 		this._ensureSessionId();
 
 		const lastMsg = this._messages[this._messages.length - 1];
@@ -678,7 +771,9 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			return;
 		}
 
-		const checkpointLabel = `msg-${Date.now()}`;
+		// Team writes may outlive the current conversation. They must not share
+		// the foreground chat's global rollback checkpoint.
+		const checkpointLabel = team ? undefined : `msg-${Date.now()}`;
 		const userMsg: IChatMessage = {
 			role: 'user',
 			content: text,
@@ -687,9 +782,9 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		};
 		this._messages.push(userMsg);
 		this._revertedMessages = [];
+		if (checkpointLabel) { void this._createCheckpoint(checkpointLabel); }
+		this._persistMessage(userMsg);
 		this._onDidChangeMessages.fire(this._messages);
-		void this._createCheckpoint(checkpointLabel);
-		void this._persistUserMessage(userMsg);
 	}
 
 	revertToMessage(messageIndex: number): void {
@@ -698,6 +793,10 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 			return;
 		}
 
+		if (this.isStreaming || this.teams.state?.busy || this.teams.background.some(r => r.state.busy)) {
+			this._onDidReceiveChunk.fire({ type: 'notice', content: '请先停止或等待当前和后台任务完成，再回滚修改。' });
+			return;
+		}
 		void this._rollbackToCheckpoint(msg.checkpointLabel);
 
 		// Store reverted messages for redo instead of permanently deleting
@@ -810,6 +909,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 
 		const payload = {
 			session_id: this._sessionId || '',
+			sidex_team_role: 'solo',
 			message: messageText,
 			mode: this._currentMode,
 			model: this._serverModel,
@@ -859,6 +959,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		}
 
 		this._ws.send(JSON.stringify(payload));
+		this._soloSocket = this._ws;
 		this._pendingSend = undefined;
 		if (review) { this._enqueueUserMessage(userText); }
 		console.info('[SideX-AI] message sent to local server');
@@ -880,6 +981,9 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	}
 
 	clearMessages(): void {
+		this._loadingSession = undefined;
+		this._leaveSoloSession();
+		this.teams?.select();
 		this._manualSelection = false;
 		if (this._newChatModel && this._availableModels.some(m => m.id === this._newChatModel)) {
 			this._serverModel = this._newChatModel;
@@ -888,10 +992,8 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		this._messages = [];
 		this._revertedMessages = [];
 		this._sessionId = null;
+		this._sessionGitStatus = null;
 		this._dbSessionId = null;
-		this._dbSessionCreated = false;
-		this._dbSessionPromise = null;
-		this._msgCounter = 0;
 		this._persistedMessages.clear();
 		this._currentAssistantMessage = null;
 		this._lastPromptTokens = 0;
@@ -915,14 +1017,25 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	}
 
 	async loadSessionAsync(sessionId: string): Promise<void> {
+		this._leaveSoloSession();
 		if (this._pendingSend) { this._setStreaming(false); }
 		const invoke = SidexChatService._getTauriInvoke();
 		if (!invoke) { return; }
+		const load = this._loadingSession = { id: sessionId, changed: false };
 		try {
-			const dbMessages = await invoke('session_load', { sessionId }) as Array<{
+			let dbMessages: Array<{
 				id: string; session_id: string; role: string; content: string;
 				tool_calls: string | null; tool_call_id: string | null; created_at: number;
 			}>;
+			// A background round can finish while the history query is in flight.
+			// Discard that stale read, even if its write has already completed.
+			do {
+				load.changed = false;
+				await this._sessionWrites?.get(sessionId);
+				if (load !== this._loadingSession) { return; }
+				dbMessages = await invoke('session_load', { sessionId }) as typeof dbMessages;
+				if (load !== this._loadingSession) { return; }
+			} while (load.changed);
 			this._messages = dbMessages.map(m => {
 				const msg: IChatMessage = {
 					role: m.role as IChatMessage['role'],
@@ -934,26 +1047,34 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 				}
 				return msg;
 			});
-			this._sessionId = sessionId;
+			this._sessionId = this._soloSessionIds?.get(sessionId) ?? sessionId;
 			this._dbSessionId = sessionId;
-			this._dbSessionCreated = true;
-			this._dbSessionPromise = null;
-			this._msgCounter = this._messages.length;
+			this._revertedMessages = [];
+			this._sessionGitStatus = null;
+			this._gitStatusSent = false;
 			this._currentAssistantMessage = null;
 			this._persistedMessages.clear();
 			for (const msg of this._messages) {
 				this._persistedMessages.add(msg);
 			}
-			this._setStreaming(false);
+			this.teams?.select(sessionId, this.workspacePath ?? undefined);
+			this._setStreaming(!!this.teams?.state?.busy);
 			this._onDidChangeMessages.fire(this._messages);
 		} catch { /* ignore */ }
+		finally {
+			if (load === this._loadingSession) { this._loadingSession = undefined; }
+		}
 	}
 
 	async deleteSession(sessionId: string): Promise<void> {
 		const invoke = SidexChatService._getTauriInvoke();
 		if (!invoke) { return; }
 		try {
+			if (this._loadingSession?.id === sessionId) { this._loadingSession = undefined; }
+			this.teams.remove(sessionId);
+			await this._sessionWrites.get(sessionId);
 			await invoke('session_delete', { sessionId });
+			this._soloSessionIds.delete(sessionId);
 			this._cachedSessions = this._cachedSessions.filter(s => s.id !== sessionId);
 		} catch { /* ignore */ }
 	}
@@ -1014,97 +1135,46 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		return g.__TAURI_INVOKE__ ?? g.__TAURI_INTERNALS__?.invoke ?? null;
 	}
 
-	private _dbSessionPromise: Promise<void> | null = null;
-
-	private _ensureDbSession(): Promise<void> {
-		if (this._dbSessionCreated) { return Promise.resolve(); }
-		if (this._dbSessionPromise) { return this._dbSessionPromise; }
-
+	// Serialize creation and saves per conversation, including results from
+	// background teams. No continuation reads the new selection to route a save.
+	private _persistMessage(msg: IChatMessage, backgroundSession?: string): void {
 		const invoke = SidexChatService._getTauriInvoke();
-		if (!invoke) { return Promise.resolve(); }
+		if (!invoke || this._persistedMessages.has(msg)) { return; }
 
-		if (!this._dbSessionId) {
-			this._dbSessionId = `session-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-		}
-		const dbId = this._dbSessionId;
-
-		const firstUserMsg = this._messages.find(m => m.role === 'user');
-		const title = firstUserMsg
-			? firstUserMsg.content.slice(0, 50) + (firstUserMsg.content.length > 50 ? '...' : '')
-			: 'Untitled';
-		const ctx = this._gatherWorkspaceContext();
-
-		this._dbSessionPromise = invoke('session_create', {
-			id: dbId,
-			title,
-			model: this._serverModel,
-			mode: this._currentMode,
-			workspace: ctx.cwd,
-		}).then(() => {
-			this._dbSessionCreated = true;
-			this._dbSessionPromise = null;
-		}).catch(() => {
-			this._dbSessionPromise = null;
-		}) as Promise<void>;
-
-		return this._dbSessionPromise;
-	}
-
-	private async _persistUserMessage(msg: IChatMessage): Promise<void> {
-		const invoke = SidexChatService._getTauriInvoke();
-		if (!invoke) { return; }
-
-		try {
-			await this._ensureDbSession();
-			if (!this._dbSessionId) { return; }
-
-			this._msgCounter++;
-			await invoke('session_save_message', {
-				id: `${this._dbSessionId}-msg-${this._msgCounter}`,
-				sessionId: this._dbSessionId,
-				role: msg.role,
-				content: msg.content,
-				toolCalls: msg.toolCalls ? JSON.stringify(msg.toolCalls) : null,
-				toolCallId: null,
-				createdAt: Math.floor(msg.timestamp / 1000),
-			});
+		const sessionId = backgroundSession ?? this._dbSessionId ?? this._ensureSessionId();
+		if (this._loadingSession?.id === sessionId) { this._loadingSession.changed = true; }
+		if (!backgroundSession) {
 			this._persistedMessages.add(msg);
-		} catch { /* persist failed silently */ }
-	}
-
-	private _persistAssistantMessage(msg: IChatMessage): void {
-		if (this._persistedMessages.has(msg)) { return; }
-		const invoke = SidexChatService._getTauriInvoke();
-		if (!invoke) { return; }
-
-		this._persistedMessages.add(msg);
-
-		const doSave = () => {
-			if (!this._dbSessionId) { return; }
-			this._msgCounter++;
-			const msgId = `${this._dbSessionId}-msg-${this._msgCounter}`;
-			invoke('session_save_message', {
-				id: msgId,
-				sessionId: this._dbSessionId,
-				role: msg.role,
-				content: msg.content,
-				toolCalls: msg.toolCalls ? JSON.stringify(msg.toolCalls) : null,
-				toolCallId: null,
-				createdAt: Math.floor(msg.timestamp / 1000),
-			}).catch(() => { /* persist failed silently */ });
-		};
-
-		if (this._dbSessionCreated) {
-			doSave();
-		} else {
-			this._ensureDbSession().then(() => doSave()).catch(() => { /* ignore */ });
+			if (!this._dbSessionId) {
+				this._dbSessionId = sessionId;
+				const title = this._messages.find(m => m.role === 'user')?.content || 'Untitled';
+				const create = invoke('session_create', {
+					id: sessionId, title: title.slice(0, 50) + (title.length > 50 ? '...' : ''),
+					model: this._serverModel, mode: this._currentMode, workspace: this.workspacePath ?? '',
+				}).catch(() => {
+					if (this._dbSessionId === sessionId) { this._dbSessionId = null; }
+				});
+				this._sessionWrites.set(sessionId, create);
+			}
 		}
+		const record = {
+			id: crypto.randomUUID(), sessionId, role: msg.role, content: msg.content,
+			toolCalls: msg.toolCalls ? JSON.stringify(msg.toolCalls) : null,
+			toolCallId: null, createdAt: Math.floor(msg.timestamp / 1000),
+		};
+		const previous = this._sessionWrites.get(sessionId) ?? Promise.resolve();
+		const save = previous.then(() => invoke('session_save_message', record))
+			.catch(() => { this._persistedMessages.delete(msg); })
+			.finally(() => {
+				if (this._sessionWrites.get(sessionId) === save) { this._sessionWrites.delete(sessionId); }
+			});
+		this._sessionWrites.set(sessionId, save);
 	}
 
 	private _persistAllUnpersistedAssistantMessages(): void {
 		for (const msg of this._messages) {
 			if (msg.role === 'assistant' && !this._persistedMessages.has(msg)) {
-				this._persistAssistantMessage(msg);
+				this._persistMessage(msg);
 			}
 		}
 	}
@@ -1134,23 +1204,26 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 	}
 
 	stopStreaming(): void {
+		if (this.teams?.state?.busy) { this.teams.active?.cancel(); return; }
+		if (!this._pendingSend && this._isStreaming && this._ws) {
+			this.disconnect();
+			this.connect();
+		}
 		this._currentAssistantMessage = null;
 		this._setStreaming(false);
 	}
 
-	private async _handleLocalToolRequest(req: ILocalToolRequest): Promise<void> {
-		// Intercept spawn_agents: run REAL subagents client-side with full tool access
-		const AGENT_TOOLS = new Set([
-			'spawn_agents', 'spawn_agent', 'subagent', 'delegate',
-			'create_agent', 'parallel_agents',
-		]);
+	private _leaveSoloSession(): void {
+		if (this._ws && this._ws === this._soloSocket) {
+			this.disconnect();
+			this.connect();
+		}
+	}
 
-		if (AGENT_TOOLS.has(req.name)) {
-			const result = await this._runSubagents(req);
-			if (this._ws && this._connectionState === 'connected') {
-				this._ws.send(JSON.stringify(result));
-			}
-			this._refreshExplorerIfNeeded(req.name);
+	private async _handleLocalToolRequest(req: ILocalToolRequest): Promise<void> {
+		const socket = this._ws;
+		if (['spawn_agents', 'spawn_agent', 'subagent', 'delegate', 'create_agent', 'parallel_agents', 'task'].includes(req.name)) {
+			socket?.send(JSON.stringify({ type: 'tool_response', tool_call_id: req.tool_call_id, output: '', error: 'Select multi-agent mode to delegate.' }));
 			return;
 		}
 
@@ -1176,6 +1249,7 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		}
 
 		const resp = await this._localExecutor.execute(req);
+		if (socket !== this._ws) { return; }
 		if (this._ws && this._connectionState === 'connected') {
 			this._ws.send(JSON.stringify(resp));
 		}
@@ -1254,485 +1328,13 @@ export class SidexChatService extends Disposable implements ISidexChatService {
 		}
 	}
 
-	/**
-	 * Runs real subagents — each gets its own WebSocket to the server + full local tool access.
-	 * This is how Cursor's Task tool works: subagents are parallel agent loops with full capabilities.
-	 */
-	private async _runSubagents(req: ILocalToolRequest): Promise<{ type: string; tool_call_id: string; output: string; error: string }> {
-		let tasks: Array<{ description: string; prompt: string }> = [];
-
-		try {
-			const args = JSON.parse(req.arguments || '{}');
-			// Handle different argument formats the server might use
-			if (Array.isArray(args.tasks)) {
-				tasks = args.tasks.map((t: { description?: string; prompt?: string; task?: string; goal?: string }) => ({
-					description: t.description || t.task || 'subtask',
-					prompt: t.prompt || t.goal || t.description || '',
-				}));
-			} else if (args.prompt || args.task || args.goal) {
-				tasks = [{ description: args.description || 'subtask', prompt: args.prompt || args.task || args.goal }];
-			} else if (typeof args === 'string') {
-				tasks = [{ description: 'subtask', prompt: args }];
-			}
-		} catch {
-			return {
-				type: 'tool_response',
-				tool_call_id: req.tool_call_id,
-				output: '',
-				error: 'Failed to parse subagent task arguments',
-			};
-		}
-
-		if (tasks.length === 0) {
-			return {
-				type: 'tool_response',
-				tool_call_id: req.tool_call_id,
-				output: '',
-				error: 'No tasks provided for subagents',
-			};
-		}
-
-		// Run all subagent tasks in parallel
-		const results = await Promise.all(
-			tasks.map(task => this._runSingleSubagent(task.description, task.prompt))
-		);
-
-		const output = results.map((r, i) => {
-			const header = `=== Subagent ${i + 1}: ${tasks[i].description} ===`;
-			return `${header}\n${r.success ? r.output : `Error: ${r.error}`}`;
-		}).join('\n\n');
-
-		return {
-			type: 'tool_response',
-			tool_call_id: req.tool_call_id,
-			output,
-			error: '',
-		};
-	}
-
-	/**
-	 * Runs a single subagent: opens a new WebSocket, sends the task, handles tool_requests locally.
-	 */
-	/**
-	 * Runs a typed subagent with tool restrictions based on its type.
-	 */
-	private _runTypedSubagent(
-		agentId: string,
-		type: SubagentType,
-		description: string,
-		prompt: string,
-	): Promise<{ success: boolean; output: string; error: string; toolsUsed: string[] }> {
-		const allowedTools = getAllowedTools(type);
-		const message = buildSubagentPrompt(type, prompt);
-
-		return new Promise((resolve) => {
-			const wsUrl = this._buildStreamUrl();
-			let ws: WebSocket;
-
-			try {
-				ws = new WebSocket(wsUrl);
-			} catch {
-				resolve({ success: false, output: '', error: 'Failed to connect', toolsUsed: [] });
-				return;
-			}
-
-			let content = '';
-			let settled = false;
-			const toolsUsed: string[] = [];
-			const ctx = this._gatherWorkspaceContext();
-
-			const finish = (success: boolean, error = '') => {
-				if (settled) { return; }
-				settled = true;
-				try { ws.close(); } catch { /* */ }
-				resolve({ success, output: content, error, toolsUsed });
-			};
-
-			const timer = setTimeout(() => finish(true), 120000);
-
-			ws.onopen = () => {
-				ws.send(JSON.stringify({
-					session_id: `${agentId}`,
-					message,
-					mode: 'agent',
-					model: this._serverModel,
-					permission_mode: 'auto_all',
-					cwd: ctx.cwd,
-					local_exec: true,
-					tool_execution: 'local',
-					context: {
-						workspace_folders: ctx.workspaceFolders,
-						active_file: ctx.activeFile,
-					},
-				}));
-			};
-
-			ws.onmessage = async (event) => {
-				try {
-					const chunk = JSON.parse(event.data);
-					switch (chunk.type) {
-						case 'text':
-							content += chunk.content || '';
-							break;
-						case 'tool_request': {
-							const toolName = chunk.name;
-
-							// Enforce tool restrictions based on subagent type
-							if (!allowedTools.has(toolName)) {
-								ws.send(JSON.stringify({
-									type: 'tool_response',
-									tool_call_id: chunk.tool_call_id,
-									output: '',
-									error: `Tool "${toolName}" is not available for ${type} agents. Available: ${[...allowedTools].join(', ')}`,
-								}));
-								break;
-							}
-
-							// Handle nested subagent spawning (generalPurpose can call 'task')
-							if (toolName === 'task') {
-								try {
-									const taskArgs = JSON.parse(chunk.arguments || '{}');
-									const subType = (taskArgs.subagent_type || taskArgs.type || 'explore') as SubagentType;
-									const subPrompt = taskArgs.prompt || taskArgs.task || '';
-									const subDesc = taskArgs.description || 'sub-subtask';
-									const subId = `sub-${agentId}-${Date.now()}`;
-
-									const subResult = await this._runTypedSubagent(subId, subType, subDesc, subPrompt);
-									ws.send(JSON.stringify({
-										type: 'tool_response',
-										tool_call_id: chunk.tool_call_id,
-										output: subResult.output || '(no output)',
-										error: subResult.error || '',
-									}));
-								} catch (e) {
-									ws.send(JSON.stringify({
-										type: 'tool_response',
-										tool_call_id: chunk.tool_call_id,
-										output: '',
-										error: `Sub-subagent failed: ${(e as Error).message}`,
-									}));
-								}
-								break;
-							}
-
-							toolsUsed.push(toolName);
-							const resp = await this._localExecutor.execute({
-								type: 'tool_request',
-								tool_call_id: chunk.tool_call_id,
-								name: toolName,
-								arguments: chunk.arguments || '{}',
-							});
-							if (!settled) {
-								ws.send(JSON.stringify(resp));
-							}
-							if (!resp.error) {
-								this._refreshExplorerIfNeeded(toolName);
-							}
-
-							// Emit tool update for UI
-							this._onDidReceiveChunk.fire({
-								type: 'subagent_update',
-								subagent_id: agentId,
-								subagent_tools: toolsUsed.map(n => ({ name: n, status: 'done' })),
-							});
-							break;
-						}
-						case 'done':
-						case 'turn_complete':
-							clearTimeout(timer);
-							finish(true);
-							break;
-						case 'error':
-							clearTimeout(timer);
-							finish(false, chunk.error || chunk.content || 'Unknown error');
-							break;
-					}
-				} catch { /* ignore */ }
-			};
-
-			ws.onerror = () => { clearTimeout(timer); finish(false, 'WebSocket error'); };
-			ws.onclose = () => { clearTimeout(timer); if (!settled) { finish(true); } };
-		});
-	}
-
-	private _runSingleSubagent(description: string, prompt: string): Promise<{ success: boolean; output: string; error: string }> {
-		return new Promise((resolve) => {
-			const wsUrl = this._buildStreamUrl();
-			let ws: WebSocket;
-
-			try {
-				ws = new WebSocket(wsUrl);
-			} catch {
-				resolve({ success: false, output: '', error: 'Failed to connect' });
-				return;
-			}
-
-			let content = '';
-			let settled = false;
-			const ctx = this._gatherWorkspaceContext();
-
-			const finish = (success: boolean, error = '') => {
-				if (settled) { return; }
-				settled = true;
-				try { ws.close(); } catch { /* */ }
-				resolve({ success, output: content, error });
-			};
-
-			// Timeout after 2 minutes
-			const timer = setTimeout(() => finish(true), 120000);
-
-			ws.onopen = () => {
-				const payload = {
-					session_id: `subagent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-					message: `Complete this task directly using tools. Do not use spawn_agents.
-
-Task: ${description}
-${prompt}`,
-					mode: 'agent',
-					model: this._serverModel,
-					permission_mode: 'auto_all',
-					cwd: ctx.cwd,
-					local_exec: true,
-					disabled_tools: ['spawn_agents', 'spawn_agent', 'subagent'],
-					tool_execution: 'local',
-					context: {
-						workspace_folders: ctx.workspaceFolders,
-						active_file: ctx.activeFile,
-					},
-				};
-				ws.send(JSON.stringify(payload));
-			};
-
-			ws.onmessage = async (event) => {
-				try {
-					const chunk = JSON.parse(event.data);
-					switch (chunk.type) {
-						case 'text':
-							content += chunk.content || '';
-							break;
-						case 'tool_request': {
-							// Execute tool locally via Tauri — subagent has full access!
-							const resp = await this._localExecutor.execute({
-								type: 'tool_request',
-								tool_call_id: chunk.tool_call_id,
-								name: chunk.name,
-								arguments: chunk.arguments || '{}',
-							});
-							if (!settled) {
-								ws.send(JSON.stringify(resp));
-							}
-							if (!resp.error) {
-								this._refreshExplorerIfNeeded(chunk.name);
-							}
-							// Surface tool calls in main chat UI
-							if (this._currentAssistantMessage) {
-								this._currentAssistantMessage.toolCalls!.push({
-									id: chunk.tool_call_id,
-									name: chunk.name,
-									input: chunk.arguments || '',
-									status: 'running',
-								});
-								this._onDidChangeMessages.fire(this._messages);
-								// Mark done after a short delay
-								setTimeout(() => {
-									const tc = this._currentAssistantMessage?.toolCalls?.find(
-										t => t.id === chunk.tool_call_id
-									);
-									if (tc) {
-										tc.status = 'done';
-										tc.output = resp.output?.slice(0, 200);
-										this._onDidChangeMessages.fire(this._messages);
-									}
-								}, 100);
-							}
-							break;
-						}
-						case 'done':
-						case 'turn_complete':
-							clearTimeout(timer);
-							finish(true);
-							break;
-						case 'error':
-							clearTimeout(timer);
-							finish(false, chunk.error || chunk.content || 'Unknown error');
-							break;
-					}
-				} catch { /* ignore */ }
-			};
-
-			ws.onerror = () => {
-				clearTimeout(timer);
-				finish(false, 'WebSocket error');
-			};
-
-			ws.onclose = () => {
-				clearTimeout(timer);
-				if (!settled) { finish(true); }
-			};
-		});
-	}
-
-	/**
-	 * Intercepts spawn_agents tool_call — runs real subagents locally and sends result back to server.
-	 */
-	private async _interceptSpawnAgents(toolCallId: string, argsJson: string): Promise<void> {
-		// Full Cursor-style Task tool interface
-		interface TaskArgs {
-			description?: string;
-			prompt?: string;
-			task?: string;
-			goal?: string;
-			subagent_type?: string;
-			type?: string;
-			run_in_background?: boolean;
-			model?: string;
-			resume?: string;
-			interrupt?: boolean;
-			readonly?: boolean;
-			tasks?: TaskArgs[];
-		}
-
-		let taskList: TaskArgs[] = [];
-		try {
-			const args: TaskArgs = JSON.parse(argsJson || '{}');
-			if (Array.isArray(args.tasks)) {
-				taskList = args.tasks;
-			} else {
-				taskList = [args];
-			}
-		} catch { /* */ }
-
-		if (taskList.length === 0 || (!taskList[0].prompt && !taskList[0].task && !taskList[0].goal)) {
-			if (this._ws && this._connectionState === 'connected') {
-				this._ws.send(JSON.stringify({ type: 'tool_response', tool_call_id: toolCallId, output: '', error: 'No tasks provided. Pass { prompt, description, subagent_type }.' }));
-			}
-			return;
-		}
-
-		const subagentIds: string[] = [];
-		const promises: Promise<{ success: boolean; output: string; toolsUsed: string[]; error: string }>[] = [];
-
-		for (const task of taskList) {
-			const description = task.description || 'subtask';
-			const prompt = task.prompt || task.task || task.goal || '';
-			let type = (task.subagent_type || task.type || 'generalPurpose') as SubagentType;
-			const model = task.model || this._serverModel;
-			const isReadonly = task.readonly || false;
-			const resumeId = task.resume;
-
-			// Validate type
-			if (!SUBAGENT_CONFIGS[type]) { type = 'generalPurpose'; }
-			// Force readonly if specified
-			if (isReadonly && type === 'generalPurpose') { type = 'explore'; }
-
-			// RESUME: continue a previous agent's conversation
-			if (resumeId && resumeId !== 'self') {
-				const canResume = this._subagentRegistry.canResume(resumeId);
-				if (canResume) {
-					const prev = this._subagentRegistry.get(resumeId)!;
-					// Re-register as running
-					this._subagentRegistry.update(resumeId, { status: 'running', completedAt: null });
-					subagentIds.push(resumeId);
-
-					this._onDidReceiveChunk.fire({
-						type: 'subagent_spawned',
-						subagent_id: resumeId,
-						subagent_description: `${prev.description} (resumed)`,
-						subagent_model: model,
-						subagent_status: 'running',
-						subagent_prompt: prompt,
-					});
-
-					// Resume = send follow-up prompt to same session
-					const resumePrompt = `${prev.conversationHistory.map(m => `[${m.role}]: ${m.content}`).join('\n')}\n\n[user]: ${prompt}`;
-					promises.push(this._runTypedSubagent(resumeId, prev.type, prev.description, resumePrompt));
-					continue;
-				}
-			}
-
-			// NEW AGENT
-			const id = `subagent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-			subagentIds.push(id);
-
-			this._subagentRegistry.register({
-				id,
-				type,
-				description,
-				status: 'running',
-				output: '',
-				toolsUsed: [],
-				startedAt: Date.now(),
-				completedAt: null,
-				model,
-				conversationHistory: [{ role: 'user', content: prompt }],
-				parentId: null,
-			});
-
-			this._onDidReceiveChunk.fire({
-				type: 'subagent_spawned',
-				subagent_id: id,
-				subagent_description: description,
-				subagent_model: model,
-				subagent_status: 'running',
-				subagent_prompt: prompt,
-			});
-
-			promises.push(this._runTypedSubagent(id, type, description, prompt));
-		}
-
-		// Run all in parallel
-		const results = await Promise.all(
-			promises.map((p, i) => p.then(r => {
-				const agentId = subagentIds[i];
-				this._subagentRegistry.update(agentId, {
-					status: r.success ? 'completed' : 'failed',
-					output: r.output,
-					toolsUsed: r.toolsUsed || [],
-					completedAt: Date.now(),
-					conversationHistory: [
-						...(this._subagentRegistry.get(agentId)?.conversationHistory || []),
-						{ role: 'assistant', content: r.output },
-					],
-				});
-				this._onDidReceiveChunk.fire({
-					type: 'subagent_complete',
-					subagent_id: agentId,
-					subagent_status: r.success ? 'completed' : 'failed',
-					subagent_output: r.output.slice(0, 500),
-					subagent_tools: (r.toolsUsed || []).map((name: string) => ({ name, status: 'done' })),
-				});
-				return r;
-			}))
-		);
-
-		const output = results.map((r, i) => {
-			const desc = this._subagentRegistry.get(subagentIds[i])?.description || `Task ${i + 1}`;
-			const type = this._subagentRegistry.get(subagentIds[i])?.type || 'generalPurpose';
-			return `=== ${desc} (${type}) ===\n${r.success ? r.output : `Error: ${r.error}`}`;
-		}).join('\n\n');
-
-		// Mark tool call done in UI
-		if (this._currentAssistantMessage?.toolCalls) {
-			const tc = this._currentAssistantMessage.toolCalls.find(t => t.id === toolCallId);
-			if (tc) {
-				tc.status = 'done';
-				tc.output = `${results.length} subagents completed`;
-				this._onDidChangeMessages.fire(this._messages);
-			}
-		}
-
-		// Send combined result back to server
-		if (this._ws && this._connectionState === 'connected') {
-			this._ws.send(JSON.stringify({ type: 'tool_response', tool_call_id: toolCallId, output, error: '' }));
-		}
-	}
-
 	private _handleChunk(chunk: IStreamChunk): void {
 		this._onDidReceiveChunk.fire(chunk);
 
 		switch (chunk.type) {
 			case 'session':
 				if (chunk.content) {
+					if (this._dbSessionId) { this._soloSessionIds.set(this._dbSessionId, chunk.content); }
 					this._sessionId = chunk.content;
 				}
 				break;
@@ -1768,18 +1370,7 @@ ${prompt}`,
 						if (SidexChatService.EDIT_TOOLS.has(tc.function.name)) {
 							this._indexDirty = true;
 						}
-						// Intercept spawn_agents: run real subagents locally with full tool access
-						if (tc.function.name === 'spawn_agents' || tc.function.name === 'spawn_agent') {
-							this._currentAssistantMessage.toolCalls!.push({
-								id: tc.id,
-								name: tc.function.name,
-								input: tc.function.arguments,
-								status: 'running',
-							});
-							this._onDidChangeMessages.fire(this._messages);
-							// Server handles subagents now — cards created via subagent_running chunks
-							continue;
-						}
+
 						this._currentAssistantMessage.toolCalls!.push({
 							id: tc.id,
 							name: tc.function.name,
@@ -1846,7 +1437,7 @@ ${prompt}`,
 
 		case 'done':
 				if (this._currentAssistantMessage) {
-					this._persistAssistantMessage(this._currentAssistantMessage);
+					this._persistMessage(this._currentAssistantMessage);
 				}
 				this._currentAssistantMessage = null;
 				this._setStreaming(false);
@@ -1865,7 +1456,7 @@ ${prompt}`,
 				// so the view can show it as a dismissible banner above the input.
 				this._onDidReceiveChunk.fire({ type: 'error', content: chunk.error || 'An unexpected error occurred.' } as IStreamChunk);
 				if (this._currentAssistantMessage) {
-					this._persistAssistantMessage(this._currentAssistantMessage);
+					this._persistMessage(this._currentAssistantMessage);
 					this._currentAssistantMessage = null;
 				}
 				this._setStreaming(false);
@@ -1941,7 +1532,7 @@ ${prompt}`,
 
 			case 'turn_complete':
 				if (this._currentAssistantMessage) {
-					this._persistAssistantMessage(this._currentAssistantMessage);
+					this._persistMessage(this._currentAssistantMessage);
 					this._currentAssistantMessage = null;
 				}
 				break;

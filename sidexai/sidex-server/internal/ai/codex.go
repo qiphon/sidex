@@ -246,7 +246,7 @@ func (c *Client) streamCodex(
 		return fmt.Errorf("failed to encode request: %w", err)
 	}
 
-	req, err := http.NewRequest("POST", strings.TrimRight(c.baseURL, "/")+"/responses", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(opts.requestContext(), "POST", strings.TrimRight(c.baseURL, "/")+"/responses", bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -279,6 +279,11 @@ type codexEvent struct {
 		Arguments string `json:"arguments"`
 	} `json:"item"`
 	Response struct {
+		Usage *struct {
+			Input  int `json:"input_tokens"`
+			Output int `json:"output_tokens"`
+			Total  int `json:"total_tokens"`
+		} `json:"usage"`
 		Error *struct {
 			Message string `json:"message"`
 		} `json:"error"`
@@ -298,7 +303,7 @@ func parseCodexSSE(r io.Reader, onChunk func(StreamChunk)) error {
 
 	var dataLines []string
 	var calls []ToolCall
-	var completed, emittedText bool
+	var completed, emittedText, malformed bool
 	flush := func() error {
 		if len(dataLines) == 0 {
 			return nil
@@ -310,6 +315,7 @@ func parseCodexSSE(r io.Reader, onChunk func(StreamChunk)) error {
 		}
 		var ev codexEvent
 		if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+			malformed = true
 			return nil
 		}
 		switch ev.Type {
@@ -334,6 +340,9 @@ func parseCodexSSE(r io.Reader, onChunk func(StreamChunk)) error {
 				})
 			}
 		case "response.completed":
+			if u := ev.Response.Usage; !completed && u != nil {
+				onChunk(StreamChunk{Type: "usage", TokensUsed: &Usage{PromptTokens: u.Input, CompletionTokens: u.Output, TotalTokens: u.Total}})
+			}
 			completed = true
 		case "response.incomplete":
 			if reason := ev.Response.IncompleteDetails.Reason; reason != "" {
@@ -380,6 +389,6 @@ func parseCodexSSE(r io.Reader, onChunk func(StreamChunk)) error {
 	if len(calls) != 0 {
 		onChunk(StreamChunk{Type: "tool_calls_complete", ToolCalls: calls})
 	}
-	onChunk(StreamChunk{Type: "done", Done: true})
+	onChunk(StreamChunk{Type: "done", Done: true, Incomplete: malformed || !completed})
 	return nil
 }

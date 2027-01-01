@@ -1,6 +1,6 @@
 /*---------------------------------------------------------------------------------------------
  *  Sidex Part — a dedicated workbench Part for the Sidex AI chat panel.
- *  Sits between the editor and the auxiliary bar in the workbench grid.
+ *  Hosted by the editor overlay and sized independently of the grid.
  *--------------------------------------------------------------------------------------------*/
 
 import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
@@ -9,12 +9,10 @@ import { IInstantiationService } from '../../../../platform/instantiation/common
 import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { IStorageService } from '../../../../platform/storage/common/storage.js';
-import { contrastBorder } from '../../../../platform/theme/common/colorRegistry.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
 import { ActiveSidexContext, SidexFocusContext } from '../../../common/contextkeys.js';
 import {
 	SIDE_BAR_BACKGROUND,
-	SIDE_BAR_BORDER,
 	SIDE_BAR_FOREGROUND,
 	SIDE_BAR_TITLE_BORDER,
 	PANEL_ACTIVE_TITLE_FOREGROUND,
@@ -85,7 +83,7 @@ export class SidexPart extends AbstractPaneCompositePart {
 			{
 				hasTitle: false,
 				trailingSeparator: false,
-				borderWidth: () => (this.getColor(SIDE_BAR_BORDER) || this.getColor(contrastBorder) ? 1 : 0),
+				borderWidth: () => 0,
 			},
 			SidexPart.activeViewSettingsKey,
 			ActiveSidexContext.bindTo(contextKeyService),
@@ -119,14 +117,6 @@ export class SidexPart extends AbstractPaneCompositePart {
 		const container = assertReturnsDefined(this.getContainer());
 		container.style.backgroundColor = this.getColor(SIDE_BAR_BACKGROUND) || '';
 		container.style.color = this.getColor(SIDE_BAR_FOREGROUND) || '';
-
-		const borderColor = this.getColor(SIDE_BAR_BORDER) || this.getColor(contrastBorder);
-		container.style.borderLeftColor = borderColor ?? '';
-		container.style.borderLeftStyle = borderColor ? 'solid' : 'none';
-		container.style.borderLeftWidth = borderColor ? '1px' : '0px';
-		container.style.borderRightColor = borderColor ?? '';
-		container.style.borderRightStyle = borderColor ? 'solid' : 'none';
-		container.style.borderRightWidth = borderColor ? '1px' : '0px';
 	}
 
 	protected getCompositeBarOptions(): IPaneCompositeBarOptions {

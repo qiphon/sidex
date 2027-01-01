@@ -247,7 +247,7 @@ func (c *Client) streamBedrock(
 	endpoint := "https://bedrock-runtime." + region + ".amazonaws.com" +
 		"/model/" + modelPath + "/invoke-with-response-stream"
 
-	req, err := http.NewRequest("POST", endpoint, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(opts.requestContext(), "POST", endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -550,6 +550,7 @@ func parseBedrockEventStream(r io.Reader, onChunk func(StreamChunk)) error {
 	}
 	pending := map[int]*pendingTool{}
 	var completed []ToolCall
+	var stopped, truncated, malformed bool
 	usage := Usage{}
 
 	for {
@@ -580,15 +581,18 @@ func parseBedrockEventStream(r io.Reader, onChunk func(StreamChunk)) error {
 
 		var part bedrockPayloadPart
 		if err := json.Unmarshal(msg.payload, &part); err != nil || part.Bytes == "" {
+			malformed = true
 			continue // a malformed frame should not kill the turn
 		}
 		eventJSON, err := base64.StdEncoding.DecodeString(part.Bytes)
 		if err != nil {
+			malformed = true
 			continue
 		}
 
 		var ev anthropicEvent
 		if err := json.Unmarshal(eventJSON, &ev); err != nil {
+			malformed = true
 			continue
 		}
 
@@ -651,6 +655,9 @@ func parseBedrockEventStream(r io.Reader, onChunk func(StreamChunk)) error {
 			onChunk(StreamChunk{Type: "tool_call", ToolCalls: []ToolCall{tc}})
 
 		case "message_delta":
+			if ev.Delta != nil && ev.Delta.StopReason == "max_tokens" {
+				truncated = true
+			}
 			if ev.Usage != nil {
 				usage.CompletionTokens = ev.Usage.OutputTokens
 			}
@@ -662,7 +669,7 @@ func parseBedrockEventStream(r io.Reader, onChunk func(StreamChunk)) error {
 			return errors.New("Bedrock stream error")
 
 		case "message_stop":
-			// Terminal event; totals are emitted below.
+			stopped = true
 		}
 	}
 
@@ -674,6 +681,6 @@ func parseBedrockEventStream(r io.Reader, onChunk func(StreamChunk)) error {
 	if len(completed) > 0 {
 		onChunk(StreamChunk{Type: "tool_calls_complete", ToolCalls: completed})
 	}
-	onChunk(StreamChunk{Type: "done", Done: true})
+	onChunk(StreamChunk{Type: "done", Done: true, Incomplete: malformed || !stopped || truncated || len(pending) != 0})
 	return nil
 }

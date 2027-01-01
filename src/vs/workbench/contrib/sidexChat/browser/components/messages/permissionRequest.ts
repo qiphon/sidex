@@ -85,10 +85,6 @@ export class PermissionRequestDialog extends Component {
 			this._onRespond.fire({ toolCallId: data.toolCallId, approved: true, alwaysAllow: false });
 			this._dismiss();
 		});
-
-		requestAnimationFrame(() => allowBtn.focus());
-
-		
 	}
 
 	/** Plan approval dialog: render the proposed plan and ask for explicit sign-off. */
@@ -126,8 +122,6 @@ export class PermissionRequestDialog extends Component {
 			this._onRespond.fire({ toolCallId: data.toolCallId, approved: true, alwaysAllow: false });
 			this._dismiss();
 		});
-
-		requestAnimationFrame(() => allowBtn.focus());
 	}
 
 	private _buildDescription(toolName: string, args?: Record<string, unknown>): string {

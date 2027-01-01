@@ -16,17 +16,26 @@ pub fn create_worktree(args: &Args, ctx: &ToolContext) -> Result<String> {
         format!("sidex/wt-{suffix}-{id}")
     };
 
-    let wt_dir = std::env::temp_dir().join("sidex-worktrees").join(&id);
+    // Reserve our own private directory. Never let Git reuse an existing path.
+    let wt_dir = std::env::temp_dir().join(format!("sidex-worktree-{id}"));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&wt_dir)?;
     let wt_path = wt_dir.to_string_lossy().to_string();
 
-    if let Some(parent) = wt_dir.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
     let output = Command::new("git")
-        .args(["worktree", "add", &wt_path, "-b", &branch])
+        .args(["worktree", "add", "-b", &branch, "--", &wt_path, "HEAD"])
         .current_dir(&ctx.cwd)
-        .output()?;
+        .output();
+    if !matches!(&output, Ok(out) if out.status.success()) {
+        // Only remove our own still-empty reservation on error.
+        let _ = std::fs::remove_dir(&wt_dir);
+    }
+    let output = output?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -116,11 +125,76 @@ fn is_git_repo(dir: &str) -> bool {
 }
 
 fn short_id() -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::SystemTime;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let ts = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis();
-    let rand_part: u32 = (ts as u32).wrapping_mul(2654435761);
-    format!("{:x}-{:04x}", ts / 1000, rand_part & 0xFFFF)
+        .as_nanos();
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{ts:x}-{:x}-{sequence:x}", std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::HashSet, fs};
+
+    #[test]
+    fn worktree_names_do_not_collide_in_parallel_turns() {
+        let handles: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(|| (0..128).map(|_| short_id()).collect::<Vec<_>>()))
+            .collect();
+        let ids: HashSet<_> = handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 1024);
+    }
+
+    #[test]
+    fn worktree_starts_at_head_and_preserves_local_edits() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(repo.path())
+                .args([
+                    "-c",
+                    "user.name=SideX",
+                    "-c",
+                    "user.email=fixture@invalid.test",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output.stderr);
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(repo.path().join("test.txt"), "start").unwrap();
+        git(&["add", "test.txt"]);
+        git(&["commit", "-m", "test fixture"]);
+        fs::write(repo.path().join("test.txt"), "unsaved").unwrap();
+
+        let ctx = ToolContext {
+            cwd: repo.path().display().to_string(),
+            token: String::new(),
+        };
+        let message = create_worktree(&Args::new(), &ctx).unwrap();
+        let path = message
+            .lines()
+            .find_map(|l| l.strip_prefix("  path:   "))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(std::path::Path::new(path).join("test.txt")).unwrap(),
+            "start"
+        );
+        git(&["worktree", "remove", path]);
+        assert_eq!(
+            fs::read_to_string(repo.path().join("test.txt")).unwrap(),
+            "unsaved"
+        );
+        assert_eq!(git(&["branch", "--show-current"]).trim(), "main");
+    }
 }

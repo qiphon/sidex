@@ -1,0 +1,129 @@
+/* Independent of grid sizing, below notifications, context menus and modal dialogs. */
+.monaco-workbench .sidex-chat-bubble,
+.monaco-workbench .sidex-chat-floating {
+	position: absolute;
+	z-index: 45;
+	box-sizing: border-box;
+	box-shadow: 0 10px 34px var(--vscode-widget-shadow, #0005);
+}
+.monaco-workbench .sidex-chat-bubble[hidden],
+.monaco-workbench .sidex-chat-floating[hidden] { display: none; }
+.monaco-workbench .sidex-chat-bubble {
+	width: 44px;
+	height: 44px;
+	padding: 0;
+	display: grid;
+	place-items: center;
+	border-radius: 50%;
+	touch-action: none;
+	cursor: pointer;
+	background: var(--vscode-button-background);
+	color: var(--vscode-button-foreground);
+	border: 1px solid var(--vscode-contrastBorder, var(--vscode-button-border, transparent));
+}
+.monaco-workbench .sidex-chat-bubble:hover { background: var(--vscode-button-hoverBackground); }
+.monaco-workbench .sidex-chat-bubble .codicon { font-size: 22px; }
+.sidex-chat-badge {
+	position: absolute;
+	top: -4px;
+	right: -4px;
+	min-width: 16px;
+	padding: 0 2px;
+	border-radius: 12px;
+	border: 2px solid var(--vscode-editor-background);
+	font-weight: 600;
+	font-size: 12px;
+	line-height: 18px;
+	background: var(--vscode-badge-background);
+	color: var(--vscode-badge-foreground);
+}
+.sidex-chat-badge:empty { display: none; }
+.sidex-chat-bubble[data-state="failed"] .sidex-chat-badge { background: var(--vscode-inputValidation-errorBackground); color: var(--vscode-errorForeground); }
+.sidex-chat-bubble[data-state="pending"] .sidex-chat-badge { background: var(--vscode-editorWarning-foreground, #ffc066); color: var(--vscode-editor-background); }
+.sidex-chat-bubble[data-state="unread"] .sidex-chat-badge { background: var(--vscode-testing-iconPassed, #65cb99); color: var(--vscode-editor-background); }
+.sidex-chat-bubble[data-state="running"]::before {
+	content: '';
+	position: absolute;
+	inset: -4px;
+	border-radius: 50%;
+	border: 2px solid transparent;
+	border-top-color: var(--vscode-progressBar-background);
+	border-right-color: var(--vscode-progressBar-background);
+	pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+	.sidex-chat-bubble[data-state="running"]::before { animation: sidex-chat-activity 1.2s linear infinite; }
+}
+@keyframes sidex-chat-activity { to { transform: rotate(360deg); } }
+
+.monaco-workbench .sidex-chat-floating {
+	display: flex;
+	flex-direction: column;
+	border: 1px solid var(--vscode-contrastBorder, var(--vscode-widget-border, var(--vscode-focusBorder)));
+	border-radius: 12px;
+	background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+	color: var(--vscode-foreground);
+	overflow: hidden;
+}
+.monaco-workbench .sidex-chat-floating > .part.sidex {
+	position: relative;
+	flex: 1;
+	min-height: 0;
+}
+.sidex-chat-bar {
+	display: flex;
+	align-items: center;
+	padding: 0 8px;
+	flex: 0 0 38px;
+	gap: 3px;
+	border-bottom: 1px solid var(--vscode-widget-border, var(--vscode-panel-border));
+}
+.sidex-chat-grip {
+	display: flex;
+	align-items: center;
+	padding-left: 6px;
+	height: 100%;
+	min-width: 0;
+	flex: 1;
+	gap: 9px;
+	user-select: none;
+	cursor: move;
+	touch-action: none;
+}
+.sidex-chat-grip .codicon { color: var(--vscode-textLink-foreground); }
+.sidex-chat-project, .sidex-chat-title {
+	color: var(--vscode-descriptionForeground);
+	font-size: 12px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.sidex-chat-project { max-width: 38%; }
+.sidex-chat-title { color: inherit; }
+.sidex-chat-bar button {
+	display: grid;
+	place-items: center;
+	border: none;
+	padding: 0;
+	width: 26px;
+	height: 26px;
+	cursor: pointer;
+	border-radius: 5px;
+	background: transparent;
+	color: inherit;
+}
+.sidex-chat-bar button:hover { background: var(--vscode-toolbar-hoverBackground); }
+.sidex-chat-floating.maximized .sidex-chat-resize { display: none; }
+.sidex-chat-floating.maximized .sidex-chat-grip { cursor: default; }
+.sidex-chat-resize { position: absolute; z-index: 3; touch-action: none; }
+.sidex-chat-resize-n, .sidex-chat-resize-s { height: 5px; left: 10px; right: 10px; cursor: ns-resize; }
+.sidex-chat-resize-w, .sidex-chat-resize-e { width: 5px; top: 10px; bottom: 10px; cursor: ew-resize; }
+.sidex-chat-resize-n { top: 0; }
+.sidex-chat-resize-s { bottom: 0; }
+.sidex-chat-resize-e { right: 0; }
+.sidex-chat-resize-w { left: 0; }
+.sidex-chat-resize-nw { top: 0; left: 0; cursor: nwse-resize; }
+.sidex-chat-resize-sw { bottom: 0; left: 0; cursor: nesw-resize; }
+.sidex-chat-resize-ne { top: 0; right: 0; cursor: nesw-resize; }
+.sidex-chat-resize-se { bottom: 0; right: 0; cursor: nwse-resize; }
+.sidex-chat-resize-nw, .sidex-chat-resize-sw, .sidex-chat-resize-ne, .sidex-chat-resize-se { width: 12px; height: 12px; }

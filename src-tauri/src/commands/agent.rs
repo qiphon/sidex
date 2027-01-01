@@ -116,3 +116,33 @@ pub async fn agent_execute_tool(
         error: format!("internal error: {e}"),
     }))
 }
+
+/// A delegated tool has immutable limits supplied separately from model arguments.
+/// Register before waiting on the semaphore so queued tools can be cancelled too.
+#[tauri::command]
+pub async fn agent_team_tool(
+    app: tauri::AppHandle,
+    id: String,
+    request: sidex_agent::team::Request,
+) -> Result<sidex_agent::team::Reply, String> {
+    use tauri::Manager;
+    let ticket = sidex_agent::team::Ticket::register(&id).map_err(|e| e.to_string())?;
+    let _permit = tool_semaphore()
+        .acquire()
+        .await
+        .map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        sidex_agent::team::execute_with_on_write(&ticket, &request, |path| {
+            app.state::<CheckpointStore>()
+                .forget_path(&path.to_string_lossy());
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn agent_cancel_team_tool(id: String) {
+    sidex_agent::team::Ticket::cancel(&id);
+}

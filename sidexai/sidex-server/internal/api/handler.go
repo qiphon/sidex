@@ -1,6 +1,7 @@
 package api
 
 import (
+	stdctx "context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -139,6 +140,7 @@ type UserInfo struct {
 }
 
 type ChatRequest struct {
+	TeamRole       teamRole    `json:"sidex_team_role,omitempty"`
 	SessionID      string      `json:"session_id"`
 	Message        string      `json:"message"`
 	CWD            string      `json:"cwd"`
@@ -175,6 +177,8 @@ type permissionResponseFrame struct {
 // --- thread-safe websocket conn (implements agent.Conn) ---
 
 type safeConn struct {
+	ctx             stdctx.Context
+	teamRole        teamRole
 	conn            *websocket.Conn
 	mu              sync.Mutex
 	broker          *localexec.Broker
@@ -226,7 +230,17 @@ func (b *elicitationBroker) Resolve(id, answer string) {
 	}
 }
 
+func (sc *safeConn) requestContext() stdctx.Context {
+	if sc.ctx != nil {
+		return sc.ctx
+	}
+	return stdctx.Background()
+}
+
 func (sc *safeConn) WriteJSON(v interface{}) {
+	if sc.requestContext().Err() != nil {
+		return
+	}
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	if err := sc.conn.WriteJSON(v); err != nil {
@@ -266,8 +280,11 @@ func (a *localExecAdapter) RunViaClient(tc ai.ToolCall) (string, string) {
 	if tc.Function.Name == "run_background" || tc.Function.Name == "shell" {
 		timeout = 5 * time.Minute
 	}
-	resp, err := a.sc.broker.Wait(tc.ID, ch, timeout)
+	resp, err := a.sc.broker.WaitContext(a.sc.requestContext(), tc.ID, ch, timeout)
 	if err != nil {
+		if err != localexec.ErrTimeout {
+			return "", err.Error()
+		}
 		return "", fmt.Sprintf("local execution timed out after %s", timeout)
 	}
 	return resp.Output, resp.Error
@@ -451,7 +468,9 @@ func (h *Handler) Stream(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
-	sc := &safeConn{conn: conn, broker: localexec.NewBroker(), permBroker: agent.NewPermissionBroker(), elicitBroker: newElicitationBroker(), authUser: auth.GetUser(r.Context()), flowTracker: context.NewFlowTracker()}
+	requestCtx, cancel := stdctx.WithCancel(r.Context())
+	defer cancel()
+	sc := &safeConn{ctx: requestCtx, conn: conn, broker: localexec.NewBroker(), permBroker: agent.NewPermissionBroker(), elicitBroker: newElicitationBroker(), authUser: auth.GetUser(r.Context()), flowTracker: context.NewFlowTracker()}
 
 	// Proactive server-pushed update notifications:
 	// If the client passed its "version" query parameter and it is older
@@ -542,7 +561,7 @@ func (h *Handler) Stream(w http.ResponseWriter, r *http.Request) {
 			// Only the session bound to THIS connection may be reverted.
 			// A global session lookup would let any authenticated client
 			// truncate arbitrary transcripts by guessing session IDs.
-			if sess != nil && (frame.SessionID == "" || frame.SessionID == sess.ID) && frame.KeepUserMessages > 0 {
+			if !sc.teamRole.delegated() && sess != nil && (frame.SessionID == "" || frame.SessionID == sess.ID) && frame.KeepUserMessages > 0 {
 				truncateAfterUserMessage(sess, frame.KeepUserMessages)
 				h.sm.SaveTranscript(sess)
 			}
@@ -553,6 +572,17 @@ func (h *Handler) Stream(w http.ResponseWriter, r *http.Request) {
 		if err := json.Unmarshal(message, &req); err != nil {
 			sc.WriteJSON(ai.StreamChunk{Type: "error", Error: err.Error()})
 			continue
+		}
+
+		if err := req.TeamRole.validate(req); err != nil {
+			sc.WriteJSON(ai.StreamChunk{Type: "error", Error: err.Error()})
+			return
+		}
+		if sess == nil {
+			sc.teamRole = req.TeamRole
+		} else if sc.teamRole.delegated() || req.TeamRole != sc.teamRole {
+			sc.WriteJSON(ai.StreamChunk{Type: "error", Error: "team role is fixed for this connection"})
+			return
 		}
 
 		if req.LocalExec {
@@ -585,7 +615,14 @@ func (h *Handler) Stream(w http.ResponseWriter, r *http.Request) {
 			sc.permMode = requested
 		}
 
-		if sess == nil {
+		if sc.teamRole.delegated() {
+			// Do not attach another session's transcript, tools, MCP, or sandbox.
+			sess = &session.Session{ID: uuid.NewString(), CWD: req.CWD, Tools: tools.NewRegistry(req.CWD)}
+			if sc.authUser != nil {
+				sess.UserID = sc.authUser.UserID
+			}
+			sc.WriteJSON(ai.StreamChunk{Type: "session", Content: sess.ID})
+		} else if sess == nil {
 			resolvedCWD := resolveCWD(req.CWD)
 			if req.SandboxImage != "" && req.CWD != "" {
 				// Sandbox mode: trust CWD exists inside the container
@@ -709,6 +746,7 @@ func (h *Handler) Stream(w http.ResponseWriter, r *http.Request) {
 		}(sc, sess, ctx)
 	}
 
+	cancel()
 	// Connection closed — clean up background shells for this session.
 	// Note: sandbox is NOT auto-deleted here — the client verification step
 	// needs it alive to extract git diff and run tests. Client deletes it after.
@@ -724,18 +762,20 @@ func (h *Handler) Stream(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) runAgentLoop(sc *safeConn, sess *session.Session, ctx *IDEContext) {
 	msgs := sess.GetMessages()
-	if len(msgs) > 0 {
+	if len(msgs) > 0 && (sc.teamRole == "" || (sc.teamRole == "solo" && sc.currentMode == agent.ModeAgent)) {
 		lastMsg := msgs[len(msgs)-1]
 		if lastMsg.Role == ai.RoleUser {
-			if cfg, ok := agent.ParseBestOfN(lastMsg.Content); ok {
-				agent.RunBestOfN(cfg, sc, sess.CWD, h.aiClient, h.store, agent.DefaultConfig())
-				h.sm.SaveTranscript(sess)
-				return
-			}
-			if cfg, ok := agent.ParseMultitask(lastMsg.Content); ok {
-				agent.RunMultitask(cfg, sc, sess.CWD, h.aiClient, h.store, agent.DefaultConfig())
-				h.sm.SaveTranscript(sess)
-				return
+			if sc.teamRole == "" {
+				if cfg, ok := agent.ParseBestOfN(lastMsg.Content); ok {
+					agent.RunBestOfN(cfg, sc, sess.CWD, h.aiClient, h.store, agent.DefaultConfig())
+					h.sm.SaveTranscript(sess)
+					return
+				}
+				if cfg, ok := agent.ParseMultitask(lastMsg.Content); ok {
+					agent.RunMultitask(cfg, sc, sess.CWD, h.aiClient, h.store, agent.DefaultConfig())
+					h.sm.SaveTranscript(sess)
+					return
+				}
 			}
 			if bugDesc, ok := agent.ParseDebug(lastMsg.Content); ok {
 				sc.currentMode = agent.ModeDebug
@@ -782,7 +822,10 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 	hooks.Register(agent.HookBeforeTurn, "exploration_nudge", agent.ExplorationNudgeHook, 90)
 	hooks.Register(agent.HookBeforeTurn, "verify_after_edit", agent.VerifyAfterEditHook, 80)
 	hooks.Register(agent.HookBeforeToolUse, "security_gate", agent.SecurityGateHook, 100)
-	loadSessionHooks(hooks, sess.CWD)
+	if !sc.teamRole.delegated() {
+		// Custom hooks can launch shell processes. Only the desktop owns side effects for delegated work.
+		loadSessionHooks(hooks, sess.CWD)
+	}
 	cfg.Hooks = hooks
 
 	// Initialize AutoMode if configured via environment or if permission mode is auto_all.
@@ -860,25 +903,32 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 		return
 	}
 
-	toolDefs := agent.BuildToolDefs(sess.Tools)
-	sysPrompt := h.buildSystemPromptWithFlow(sess, ctx, sc.localExec, sc.flowTracker, sc.userInfo, sc.modelOverride)
 	client := h.clientFor(sc.modelOverride, userID)
-
-	// --- Context Engine: augment system prompt with retrieved code and memories ---
-	sysPrompt = h.augmentWithContextEngine(sysPrompt, sess, ctx)
-
 	currentMode := sc.currentMode
-	toolDefs = agent.FilterToolDefs(toolDefs, currentMode)
-
-	if currentMode == agent.ModePlan {
-		sysPrompt += agent.PlanModePromptSuffix()
-	} else if currentMode == agent.ModeAsk {
-		sysPrompt += agent.AskModePromptSuffix()
-	} else if currentMode == agent.ModeProactive {
-		sysPrompt += agent.ProactivePromptSuffix()
-	} else if currentMode == agent.ModeDebug && sc.debugBugDesc != "" {
-		sysPrompt += agent.DebugModePromptSuffix(sc.debugBugDesc)
+	toolDefs := sc.toolDefs(sess.Tools, currentMode)
+	var sysPrompt string
+	if sc.teamRole.delegated() {
+		sysPrompt = sc.teamRole.prompt(sess.CWD)
+		if currentMode != agent.ModeAgent {
+			sysPrompt += "\nYou may only inspect the workspace. Do not change files or execute commands."
+		}
+	} else {
+		sysPrompt = h.buildSystemPromptWithFlow(sess, ctx, sc.localExec, sc.flowTracker, sc.userInfo, sc.modelOverride)
+		sysPrompt = h.augmentWithContextEngine(sysPrompt, sess, ctx)
+		if currentMode == agent.ModePlan {
+			sysPrompt += agent.PlanModePromptSuffix()
+		} else if currentMode == agent.ModeAsk {
+			sysPrompt += agent.AskModePromptSuffix()
+		} else if currentMode == agent.ModeProactive {
+			sysPrompt += agent.ProactivePromptSuffix()
+		} else if currentMode == agent.ModeDebug && sc.debugBugDesc != "" {
+			sysPrompt += agent.DebugModePromptSuffix(sc.debugBugDesc)
+		}
+		if sc.teamRole == "solo" {
+			sysPrompt += "\nWork independently. Delegation and parallel agent tools are disabled."
+		}
 	}
+	seenCalls := make(map[string]bool)
 
 	local := &localExecAdapter{sc: sc}
 	tracker := cost.NewTracker(requestedModel)
@@ -886,6 +936,9 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 	// Custom loop that handles spawn_agents specially (subagents need the
 	// aiClient and memory store which are Handler-level concerns).
 	for turn := 0; ; turn++ {
+		if sc.requestContext().Err() != nil {
+			return
+		}
 		// Max turns guard: stop the agent if it's exceeded the configured limit.
 		if turn >= cfg.MaxTurns {
 			sc.WriteJSON(ai.StreamChunk{Type: "error", Error: "agent reached maximum turns"})
@@ -928,8 +981,10 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 		var fullText string
 		var pendingToolCalls []ai.ToolCall
 		hadToolCalls := false
+		var complete bool
 
 		streamOpts := &ai.StreamOptions{
+			Context:        sc.requestContext(),
 			SessionID:      sess.ID,
 			ThinkingBudget: cfg.ThinkingBudget,
 			Effort:         cfg.Effort,
@@ -955,10 +1010,11 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 						chunk.TokensUsed.CacheReadInputTokens,
 					)
 					sc.WriteJSON(map[string]interface{}{
-						"type":       "cost_update",
-						"turn_cost":  turnCost,
-						"total_cost": tracker.TotalCost(),
-						"usage":      tracker.ToJSON(),
+						"type":          "cost_update",
+						"pricing_known": cost.HasPricing(requestedModel),
+						"turn_cost":     turnCost,
+						"total_cost":    tracker.TotalCost(),
+						"usage":         tracker.ToJSON(),
 					})
 					h.usageService.RecordLocalTurn(
 						userID, sess.ID, requestedModel, "agent",
@@ -971,9 +1027,16 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 				}
 				sc.WriteJSON(chunk)
 			case "done":
+				complete = !chunk.Incomplete
 			}
 		})
 
+		if sc.requestContext().Err() != nil {
+			return
+		}
+		if err == nil && sc.teamRole.delegated() && (!complete || (!hadToolCalls && strings.TrimSpace(fullText) == "")) {
+			err = fmt.Errorf("model stream ended without a complete team result")
+		}
 		if err != nil {
 			errMsg := ai.SanitizeErrorForDisplay(err)
 			sc.WriteJSON(ai.StreamChunk{Type: "error", Error: errMsg})
@@ -984,7 +1047,9 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 		if fullText != "" && !hadToolCalls {
 			sess.AddMessage(ai.Message{Role: ai.RoleAssistant, Content: fullText})
 
-			h.autoTitleAndSave(sess)
+			if !sc.teamRole.delegated() {
+				h.autoTitleAndSave(sess)
+			}
 
 			sc.WriteJSON(map[string]interface{}{
 				"type": "cost_summary", "usage": tracker.ToJSON(), "summary": tracker.Summary(),
@@ -1004,11 +1069,20 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 			}
 
 			sc.WriteJSON(ai.StreamChunk{Type: "done", Done: true})
-			go h.learnFromConversation(sess)
+			if !sc.teamRole.delegated() {
+				go h.learnFromConversation(sess)
+			}
 			return
 		}
 
 		if hadToolCalls {
+			if sc.teamRole != "" {
+				if err := sc.checkTeamCalls(pendingToolCalls, currentMode, seenCalls); err != nil {
+					sc.WriteJSON(ai.StreamChunk{Type: "error", Error: err.Error()})
+					sc.WriteJSON(ai.StreamChunk{Type: "done", Done: true})
+					return
+				}
+			}
 			pendingToolCalls = agent.DedupeIdempotentCalls(pendingToolCalls)
 			for _, tc := range pendingToolCalls {
 				sc.WriteJSON(ai.StreamChunk{Type: "tool_call", Content: tc.Function.Name, ToolCalls: []ai.ToolCall{tc}})
@@ -1032,6 +1106,15 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 				continue
 			}
 
+			if sc.teamRole.delegated() {
+				if err := sc.runDelegatedTools(sess, cfg.Hooks, pendingToolCalls, turn, tracker.TotalCost()); err != nil {
+					sc.WriteJSON(ai.StreamChunk{Type: "error", Error: err.Error()})
+					sc.WriteJSON(ai.StreamChunk{Type: "done", Done: true})
+					return
+				}
+				sc.WriteJSON(ai.StreamChunk{Type: "turn_complete"})
+				continue
+			}
 			allReadOnly := true
 			for _, tc := range pendingToolCalls {
 				if !agent.ReadOnlyTools[tc.Function.Name] {
@@ -1044,6 +1127,9 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 				agent.ExecuteToolsConcurrent(sc, sess, pendingToolCalls, local)
 			} else {
 				for _, tc := range pendingToolCalls {
+					if sc.requestContext().Err() != nil {
+						return
+					}
 					if tc.Function.Name == "enter_plan_mode" || tc.Function.Name == "exit_plan_mode" {
 						// Ask mode is user-controlled: models can emit tool names
 						// that were never advertised, so honoring exit_plan_mode
@@ -1067,7 +1153,7 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 								req := agent.NewPermissionRequest(tc.ID, "exit_plan_mode", tc.Function.Arguments)
 								ch := sc.permBroker.Register(tc.ID)
 								sc.WriteJSON(req)
-								resp, ok := sc.permBroker.Wait(tc.ID, ch, 10*time.Minute)
+								resp, ok := sc.permBroker.WaitContext(sc.requestContext(), tc.ID, ch, 10*time.Minute)
 								if !ok || !resp.Approved {
 									output := "The user did NOT approve the plan. Stay in Plan mode: ask what they'd like changed, refine the plan, and call exit_plan_mode again once they're satisfied."
 									if !ok {
@@ -1085,7 +1171,7 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 
 						currentMode = newMode
 						sc.currentMode = newMode
-						toolDefs = agent.FilterToolDefs(agent.BuildToolDefs(sess.Tools), currentMode)
+						toolDefs = sc.toolDefs(sess.Tools, currentMode)
 						if currentMode == agent.ModePlan {
 							sysPrompt = h.buildSystemPromptWithFlow(sess, ctx, sc.localExec, sc.flowTracker, sc.userInfo, sc.modelOverride) + agent.PlanModePromptSuffix()
 						} else if currentMode == agent.ModeAsk {
@@ -1141,7 +1227,9 @@ func (h *Handler) runAgentLoopWithAgents(sc *safeConn, sess *session.Session, ct
 		}
 
 		sc.WriteJSON(ai.StreamChunk{Type: "done", Done: true})
-		go h.learnFromConversation(sess)
+		if !sc.teamRole.delegated() {
+			go h.learnFromConversation(sess)
+		}
 		return
 	}
 }
@@ -1296,7 +1384,7 @@ func (h *Handler) checkPermAndMaybeDeny(sc *safeConn, sess *session.Session, tc 
 			ch := sc.permBroker.Register(tc.ID)
 			sc.WriteJSON(req)
 
-			resp, ok := sc.permBroker.Wait(tc.ID, ch, 5*time.Minute)
+			resp, ok := sc.permBroker.WaitContext(sc.requestContext(), tc.ID, ch, 5*time.Minute)
 			if !ok {
 				output := "ERROR: permission request timed out — tool execution skipped"
 				sc.WriteJSON(ai.StreamChunk{Type: "tool_result", Content: output, ToolCalls: []ai.ToolCall{tc}})
@@ -1337,7 +1425,7 @@ func (h *Handler) checkPermAndMaybeDeny(sc *safeConn, sess *session.Session, tc 
 		ch := sc.permBroker.Register(tc.ID)
 		sc.WriteJSON(req)
 
-		resp, ok := sc.permBroker.Wait(tc.ID, ch, 5*time.Minute)
+		resp, ok := sc.permBroker.WaitContext(sc.requestContext(), tc.ID, ch, 5*time.Minute)
 		if !ok {
 			output := "ERROR: permission request timed out — tool execution skipped"
 			sc.WriteJSON(ai.StreamChunk{Type: "tool_result", Content: output, ToolCalls: []ai.ToolCall{tc}})
