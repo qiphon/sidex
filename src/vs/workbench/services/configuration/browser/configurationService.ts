@@ -5,7 +5,7 @@
 
 import { URI } from '../../../../base/common/uri.js';
 import { Event, Emitter } from '../../../../base/common/event.js';
-import { ResourceMap } from '../../../../base/common/map.js';
+import { CounterSet, ResourceMap } from '../../../../base/common/map.js';
 import { equals } from '../../../../base/common/objects.js';
 import { Disposable, DisposableMap, DisposableStore } from '../../../../base/common/lifecycle.js';
 import { Queue, Barrier, Promises, Delayer, Throttler } from '../../../../base/common/async.js';
@@ -555,6 +555,12 @@ export class WorkspaceService extends Disposable implements IWorkbenchConfigurat
 		return this._configuration.getValue(section, overrides);
 	}
 
+	private readonly pendingUpdates = new CounterSet<string>();
+
+	isUpdatingValue(key: string): boolean {
+		return this.pendingUpdates.has(key);
+	}
+
 	updateValue(key: string, value: unknown): Promise<void>;
 	updateValue(
 		key: string,
@@ -612,7 +618,12 @@ export class WorkspaceService extends Disposable implements IWorkbenchConfigurat
 			}
 		}
 
-		await Promises.settled(targets.map(target => this.writeConfigurationValue(key, value, target, overrides, options)));
+		this.pendingUpdates.add(key);
+		try {
+			await Promises.settled(targets.map(target => this.writeConfigurationValue(key, value, target, overrides, options)));
+		} finally {
+			this.pendingUpdates.delete(key);
+		}
 	}
 
 	async reloadConfiguration(target?: ConfigurationTarget | IWorkspaceFolder): Promise<void> {
@@ -1470,19 +1481,15 @@ export class WorkspaceService extends Disposable implements IWorkbenchConfigurat
 			await this.configurationEditing
 		).writeConfiguration(editableConfigurationTarget, { key, value }, { scopes: overrides, ...options });
 
-		// Bridge write to Rust sidex-settings so the in-memory SettingsStore
-		// stays in sync with what was just persisted to disk. This is best
-		// effort: if the Tauri command is unavailable we already wrote the
-		// file above and the next reload will pick it up.
-		try {
-			const scopeForRust =
-				editableConfigurationTarget === EditableConfigurationTarget.WORKSPACE ||
-				editableConfigurationTarget === EditableConfigurationTarget.WORKSPACE_FOLDER
-					? 'workspace'
-					: 'user';
-			await invoke('settings_update', { key, value: value === undefined ? null : value, scope: scopeForRust });
-		} catch (error) {
-			this.logService.trace(`WorkspaceService: settings_update bridge failed for key '${key}': ${error}`);
+		// User settings are already written as JSONC. The user-data provider
+		// refreshes the native snapshot without replaying an unscoped key.
+		if (editableConfigurationTarget === EditableConfigurationTarget.WORKSPACE ||
+			editableConfigurationTarget === EditableConfigurationTarget.WORKSPACE_FOLDER) {
+			try {
+				await invoke('settings_update', { key, value: value === undefined ? null : value, scope: 'workspace' });
+			} catch {
+				this.logService.trace('WorkspaceService: settings_update bridge failed');
+			}
 		}
 		switch (editableConfigurationTarget) {
 			case EditableConfigurationTarget.USER_LOCAL:

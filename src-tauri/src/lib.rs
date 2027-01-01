@@ -620,7 +620,7 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             {
                 let settings = startup::StartupScope::start("settings");
                 let settings_store = app.state::<Arc<SettingsStore>>();
-                let user_settings_path = app_data.join("UserData").join("User").join("settings.json");
+                let user_settings_path = commands::os::prepare_user_settings(app.handle(), &app_data);
                 // Always record the path so user-scope updates persist to
                 // disk, even on first launch when the file doesn't exist yet.
                 settings_store.set_user_path(&user_settings_path);
@@ -851,6 +851,7 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             commands::get_env,
             commands::get_all_env,
             commands::get_user_data_dir,
+            commands::get_user_settings_path,
             commands::storage_get,
             commands::storage_set,
             commands::storage_delete,
@@ -890,6 +891,7 @@ pub fn run_with_startup_focus(mut focus_on_startup: bool) {
             commands::backup::backup_confirm_restore,
             commands::backup::backup_disconnect,
             commands::settings_update,
+            commands::settings_refresh_user,
             commands::settings_load,
             commands::settings_parse_jsonc,
             commands::settings_modify_jsonc,

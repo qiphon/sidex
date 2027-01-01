@@ -85,6 +85,10 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 		return TauriFileSystemProvider.toPath(resource);
 	}
 
+	protected async resolveWatchPaths(resource: URI): Promise<string[]> {
+		return [await this.resolveFilePath(resource)];
+	}
+
 	protected toWatchResource(path: string): URI | undefined {
 		return URI.file(path);
 	}
@@ -352,12 +356,12 @@ export class TauriFileSystemProvider extends Disposable implements IFileSystemPr
 		});
 		this._watches.add(registration);
 
-		void Promise.all([this._ensureWatchBatchListener(), this.resolveFilePath(resource)]).then(async ([, path]) => {
+		void Promise.all([this._ensureWatchBatchListener(), this.resolveWatchPaths(resource)]).then(async ([, paths]) => {
 			if (!this._watches.has(registration)) {
 				return;
 			}
 			const start = invoke<number>('watch_start', {
-				paths: [path],
+				paths,
 				options: {
 					recursive: opts.recursive,
 					debounce_ms: 100,

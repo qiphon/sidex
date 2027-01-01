@@ -1,6 +1,7 @@
 //! Layered settings store: default < user < workspace.
 
 use std::collections::HashMap;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -8,7 +9,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::defaults::builtin_defaults;
-use crate::jsonc::parse_jsonc;
+use crate::jsonc::{modify_jsonc, parse_jsonc, strip_comments};
 
 /// Callback type for change notifications.
 type ChangeHandler = Box<dyn Fn(&Value) + Send + Sync>;
@@ -58,10 +59,60 @@ impl Settings {
     pub fn load_user(&mut self, path: &Path) -> Result<()> {
         let contents =
             std::fs::read_to_string(path).context("failed to read user settings file")?;
-        let parsed = parse_jsonc(&contents)?;
-        let old_layer = std::mem::replace(&mut self.user_layer, parsed);
-        self.fire_changes(&old_layer, &self.user_layer.clone());
+        self.replace_user(parse_user(&contents)?);
         Ok(())
+    }
+
+    /// Refresh after the editor saved or removed the file. Never write back.
+    pub fn refresh_user(&mut self, path: &Path) -> Result<()> {
+        let contents = read_user_file(path)?.unwrap_or_default();
+        self.replace_user(parse_user(&contents)?);
+        Ok(())
+    }
+
+    /// Native controls also edit the user file. Patch the latest contents,
+    /// never a serialization of the potentially stale in-memory user layer.
+    pub fn update_user_file(&mut self, path: &Path, key: &str, value: &Value) -> Result<()> {
+        // Preserve a symlink used to share dotfiles across machines.
+        let target = if path.is_symlink() {
+            path.canonicalize()?
+        } else {
+            path.to_owned()
+        };
+        let original = read_user_file(&target)?;
+        let mut input = original.clone().unwrap_or_default();
+        if strip_comments(&input).trim().is_empty() {
+            if !input.is_empty() {
+                input.push('\n');
+            }
+            input.push_str("{\n}\n");
+        }
+        let edited = modify_jsonc(&input, &[key], value)?;
+        let parsed = parse_user(&edited)?;
+        if edited != input {
+            let dir = target.parent().context("missing settings directory")?;
+            std::fs::create_dir_all(dir)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            tmp.write_all(edited.as_bytes())?;
+            if original.is_some() {
+                tmp.as_file()
+                    .set_permissions(std::fs::metadata(&target)?.permissions())?;
+                anyhow::ensure!(
+                    read_user_file(&target)? == original,
+                    "user settings changed during update"
+                );
+                tmp.persist(&target)?;
+            } else {
+                tmp.persist_noclobber(&target)?;
+            }
+        }
+        self.replace_user(parsed);
+        Ok(())
+    }
+
+    fn replace_user(&mut self, parsed: Value) {
+        let old_layer = std::mem::replace(&mut self.user_layer, parsed);
+        self.fire_changes(&old_layer, &self.user_layer);
     }
 
     /// Load workspace-level settings from a `settings.json` file (JSONC).
@@ -168,6 +219,23 @@ impl Settings {
             }
         }
     }
+}
+
+fn read_user_file(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("failed to read user settings file"),
+    }
+}
+
+fn parse_user(input: &str) -> Result<Value> {
+    if strip_comments(input).trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    let parsed = parse_jsonc(input)?;
+    anyhow::ensure!(parsed.is_object(), "expected a user settings object");
+    Ok(parsed)
 }
 
 fn set_in_layer(layer: &mut Value, key: &str, value: Value) {

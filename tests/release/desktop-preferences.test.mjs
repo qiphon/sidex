@@ -151,3 +151,34 @@ test('invalid or inaccessible zoom preferences cannot block startup or manual zo
   await CommandsRegistry.getCommand('workbench.action.zoomReset').handler({});
   assert.deepEqual(zoom, [1.2, 1]);
 });
+
+test('mapped settings survive file replacement without redirecting other profile data', async t => {
+  const previous = URI.joinPath(root, '..', '..', 'dev.sidex.app', 'UserData');
+  const watches = [];
+  const changes = [];
+  let handler;
+  const callbacks = mockTauri(t, async (command, args) => {
+    if (command === 'get_user_data_dir') return previous.fsPath;
+    if (command === 'get_user_settings_path') return { path: settingsPath };
+    if (command === 'plugin:event|listen') { handler = callbacks[args.handler]; return 1; }
+    if (command === 'watch_start') { watches.push(...args.paths); return 21; }
+  });
+  const provider = new TauriUserDataProvider();
+  t.after(() => provider.dispose());
+  provider.onDidChangeFile(events => changes.push(...events));
+  const watch = provider.watch(settings.with({ path: '/User' }), { recursive: false, excludes: [] });
+  t.after(() => watch.dispose());
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.ok(watches.includes(URI.joinPath(root, 'User').fsPath));
+  assert.ok(watches.includes(URI.joinPath(previous, 'User').fsPath));
+  assert.equal(await provider.resolveFilePath(settings), settingsPath);
+  const custom = '/User/profiles/other/settings.json';
+  assert.equal(await provider.resolveFilePath(settings.with({ path: custom })), URI.joinPath(previous, custom).fsPath);
+  for (const kind of ['created', 'modified']) {
+    handler({ payload: { watch_id: 21, events: [
+      { path: settingsPath, kind }, { path: URI.joinPath(previous, 'User/settings.json').fsPath, kind },
+      { path: URI.joinPath(root, 'User/other.json').fsPath, kind }
+    ] } });
+  }
+  assert.deepEqual(changes.map(change => change.resource.toString()), [settings.toString(), settings.toString()]);
+});

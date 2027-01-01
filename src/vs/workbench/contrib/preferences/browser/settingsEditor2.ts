@@ -13,7 +13,7 @@ import { ToggleActionViewItem } from '../../../../base/browser/ui/toggle/toggle.
 import { ITreeElement } from '../../../../base/browser/ui/tree/tree.js';
 import { CodeWindow } from '../../../../base/browser/window.js';
 import { Action } from '../../../../base/common/actions.js';
-import { CancelablePromise, createCancelablePromise, Delayer, raceTimeout } from '../../../../base/common/async.js';
+import { CancelablePromise, createCancelablePromise, Delayer, raceTimeout, RunOnceScheduler } from '../../../../base/common/async.js';
 import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { Color } from '../../../../base/common/color.js';
 import { fromNow } from '../../../../base/common/date.js';
@@ -243,7 +243,6 @@ export class SettingsEditor2 extends EditorPane {
 			type === SettingValueType.BooleanObject ||
 			type === SettingValueType.Object ||
 			type === SettingValueType.Complex ||
-			type === SettingValueType.Boolean ||
 			type === SettingValueType.Exclude ||
 			type === SettingValueType.Include
 		);
@@ -284,9 +283,8 @@ export class SettingsEditor2 extends EditorPane {
 	private searchInputDelayer: Delayer<void>;
 	private updatedConfigSchemaDelayer: Delayer<void>;
 
-	private settingFastUpdateDelayer: Delayer<void>;
-	private settingSlowUpdateDelayer: Delayer<void>;
-	private pendingSettingUpdate: { key: string; value: unknown; languageFilter: string | undefined } | null = null;
+	private readonly settingUpdateScheduler: RunOnceScheduler;
+	private pendingSettingUpdate?: { key: string; languageFilter: string | undefined; target: SettingsTarget; apply: () => Promise<void> };
 
 	private readonly viewState: ISettingsEditorViewState;
 	private readonly _searchResultModel = this._register(new MutableDisposable<SearchResultModel>());
@@ -355,8 +353,9 @@ export class SettingsEditor2 extends EditorPane {
 		this.searchDelayer = this._register(new Delayer(200));
 		this.viewState = { settingsTarget: ConfigurationTarget.USER_LOCAL };
 
-		this.settingFastUpdateDelayer = this._register(new Delayer<void>(SettingsEditor2.SETTING_UPDATE_FAST_DEBOUNCE));
-		this.settingSlowUpdateDelayer = this._register(new Delayer<void>(SettingsEditor2.SETTING_UPDATE_SLOW_DEBOUNCE));
+		this.settingUpdateScheduler = this._register(new RunOnceScheduler(
+			() => this.flushPendingSettingUpdate(), SettingsEditor2.SETTING_UPDATE_SLOW_DEBOUNCE
+		));
 
 		this.searchInputDelayer = this._register(new Delayer<void>(SettingsEditor2.SEARCH_DEBOUNCE));
 		this.updatedConfigSchemaDelayer = this._register(new Delayer<void>(SettingsEditor2.CONFIG_SCHEMA_UPDATE_DELAYER));
@@ -1337,7 +1336,7 @@ export class SettingsEditor2 extends EditorPane {
 		this.settingRenderers = this._register(this.instantiationService.createInstance(SettingTreeRenderers));
 		this._register(
 			this.settingRenderers.onDidChangeSetting(e =>
-				this.onDidChangeSetting(e.key, e.value, e.type, e.manualReset, e.scope)
+				this.onDidChangeSetting(e.key, e.value, e.type, e.manualReset)
 			)
 		);
 		this._register(this.settingRenderers.onDidDismissExtensionSetting(e => this.onDidDismissExtensionSetting(e)));
@@ -1458,25 +1457,34 @@ export class SettingsEditor2 extends EditorPane {
 		key: string,
 		value: unknown,
 		type: SettingValueType | SettingValueType[],
-		manualReset: boolean,
-		scope: ConfigurationScope | undefined
+		manualReset: boolean
 	): void {
-		const parsedQuery = parseQuery(this.searchWidget.getValue());
-		const languageFilter = parsedQuery.languageFilter;
-		if (manualReset || (this.pendingSettingUpdate && this.pendingSettingUpdate.key !== key)) {
-			this.updateChangedSetting(key, value, manualReset, languageFilter, scope);
+		const { languageFilter } = parseQuery(this.searchWidget.getValue());
+		const target = this.settingsTargetsWidget.settingsTarget ?? ConfigurationTarget.USER_LOCAL;
+		const pending = this.pendingSettingUpdate;
+		// Only debounce successive edits to the same field in the same scope.
+		if (pending && (pending.key !== key || pending.languageFilter !== languageFilter || pending.target !== target)) {
+			this.flushPendingSettingUpdate();
 		}
+		this.pendingSettingUpdate = {
+			key, languageFilter, target,
+			apply: () => this.updateChangedSetting(key, value, manualReset, languageFilter, target)
+		};
 
-		this.pendingSettingUpdate = { key, value, languageFilter };
-		if (SettingsEditor2.shouldSettingUpdateFast(type)) {
-			this.settingFastUpdateDelayer.trigger(() =>
-				this.updateChangedSetting(key, value, manualReset, languageFilter, scope)
-			);
+		if (manualReset || type === SettingValueType.Boolean) {
+			this.flushPendingSettingUpdate();
 		} else {
-			this.settingSlowUpdateDelayer.trigger(() =>
-				this.updateChangedSetting(key, value, manualReset, languageFilter, scope)
-			);
+			this.settingUpdateScheduler.schedule(SettingsEditor2.shouldSettingUpdateFast(type)
+				? SettingsEditor2.SETTING_UPDATE_FAST_DEBOUNCE
+				: SettingsEditor2.SETTING_UPDATE_SLOW_DEBOUNCE);
 		}
+	}
+
+	private flushPendingSettingUpdate(): void {
+		this.settingUpdateScheduler.cancel();
+		const pending = this.pendingSettingUpdate;
+		this.pendingSettingUpdate = undefined;
+		void pending?.apply();
 	}
 
 	private updateTreeScrollSync(): void {
@@ -1488,15 +1496,12 @@ export class SettingsEditor2 extends EditorPane {
 		value: unknown,
 		manualReset: boolean,
 		languageFilter: string | undefined,
-		_scope: ConfigurationScope | undefined
+		settingsTarget: SettingsTarget
 	): Promise<void> {
 		// ConfigurationService displays the error if this fails.
 		// Force a render afterwards because onDidConfigurationUpdate doesn't fire if the update doesn't result in an effective setting value change.
-		const settingsTarget = this.settingsTargetsWidget.settingsTarget;
 		const resource = URI.isUri(settingsTarget) ? settingsTarget : undefined;
-		const configurationTarget =
-			<ConfigurationTarget | null>(resource ? ConfigurationTarget.WORKSPACE_FOLDER : settingsTarget) ??
-			ConfigurationTarget.USER_LOCAL;
+		const configurationTarget = URI.isUri(settingsTarget) ? ConfigurationTarget.WORKSPACE_FOLDER : settingsTarget;
 		const overrides: IConfigurationUpdateOverrides = {
 			resource,
 			overrideIdentifiers: languageFilter ? [languageFilter] : undefined
@@ -1524,7 +1529,6 @@ export class SettingsEditor2 extends EditorPane {
 					this.refreshTOCTree();
 				}
 				this.renderTree(key, isManualReset);
-				this.pendingSettingUpdate = null;
 
 				const reportModifiedProps = {
 					key,
@@ -1533,7 +1537,7 @@ export class SettingsEditor2 extends EditorPane {
 					rawResults: this.searchResultModel?.getRawResults() ?? null,
 					showConfiguredOnly: !!this.viewState.tagFilters && this.viewState.tagFilters.has(MODIFIED_SETTING_TAG),
 					isReset: typeof value === 'undefined',
-					settingsTarget: this.settingsTargetsWidget.settingsTarget as SettingsTarget
+					settingsTarget
 				};
 				return this.reportModifiedSetting(reportModifiedProps);
 			});

@@ -228,6 +228,25 @@ export class BrowserMain extends Disposable {
 			// SideX: open OS-dropped paths forwarded from main.ts (Tauri drag-drop).
 			// Files open as editors; a dropped directory opens as the workspace folder.
 			const fileService = accessor.get(IFileService);
+			const userData = fileService.getProvider(Schemas.vscodeUserData);
+			if (userData instanceof TauriUserDataProvider) {
+				const current = accessor.get(IUserDataProfilesService).defaultProfile.settingsResource;
+				void userData.settingsLocation.then(async location => {
+					if (location?.previousPath) {
+						const previous = URI.file(location.previousPath);
+						const canCompare = await fileService.exists(current);
+						notificationService.prompt(Severity.Warning,
+							localize('settings.otherCopy', 'SideX uses {0} for user settings. The previous file was kept at {1}.', location.path, previous.fsPath),
+							[canCompare ? {
+								label: localize('settings.compareCopies', 'Compare Settings'),
+								run: () => editorService.openEditor({ original: { resource: previous }, modified: { resource: current } })
+							} : {
+								label: localize('settings.openPrevious', 'Open Previous Settings'),
+								run: () => editorService.openEditor({ resource: previous })
+							}]);
+					}
+				});
+			}
 			const hostService = accessor.get(IHostService);
 			mainWindow.addEventListener('sidex-open-paths', ((e: CustomEvent) => {
 				const paths = e.detail?.paths;

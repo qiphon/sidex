@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { profileSetting } from './formatSettings.js';
 import { LocalFormatLog } from './formatLocalLog.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
 import { Action2, registerAction2 } from '../../../../platform/actions/common/actions.js';
@@ -38,7 +39,7 @@ import {
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { IExtensionService, toExtension } from '../../../services/extensions/common/extensions.js';
 import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
-import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+import { ConfigurationTarget, IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { ITextModel } from '../../../../editor/common/model.js';
 import {
 	INotificationService,
@@ -57,6 +58,22 @@ import { generateUuid } from '../../../../base/common/uuid.js';
 import { jsonFormatterId, oxcExtensionId, oxfmtId } from './oxfmt.contribution.js';
 
 type FormattingEditProvider = DocumentFormattingEditProvider | DocumentRangeFormattingEditProvider;
+
+function formatterId(config: IConfigurationService, model: ITextModel): string | null {
+	const overrides = { resource: model.uri, overrideIdentifier: model.getLanguageId() };
+	// A workspace or language default must not redirect a profile document
+	// away from its user-selected formatter.
+	return model.uri.scheme === Schemas.vscodeUserData
+		? profileSetting<string>(config, DefaultFormatter.configName, overrides) ?? null
+		: config.getValue<string>(DefaultFormatter.configName, overrides);
+}
+
+function setFormatter(config: IConfigurationService, model: ITextModel, id: string): Promise<void> {
+	const overrides = { resource: model.uri, overrideIdentifier: model.getLanguageId() };
+	return model.uri.scheme === Schemas.vscodeUserData
+		? config.updateValue(DefaultFormatter.configName, id, overrides, ConfigurationTarget.USER_LOCAL)
+		: config.updateValue(DefaultFormatter.configName, id, overrides);
+}
 
 function resolveFormatter<T extends FormattingEditProvider>(providers: T[], id: string | null, model: ITextModel): T | undefined {
 	if (!id && model.uri.scheme === Schemas.vscodeUserData) {
@@ -217,10 +234,7 @@ export class DefaultFormatter extends Disposable implements IWorkbenchContributi
 		formatter: T[],
 		document: ITextModel
 	): Promise<T | string> {
-		const defaultFormatterId = this._configService.getValue<string>(DefaultFormatter.configName, {
-			resource: document.uri,
-			overrideIdentifier: document.getLanguageId()
-		});
+		const defaultFormatterId = formatterId(this._configService, document);
 
 		const defaultFormatter = resolveFormatter(formatter, defaultFormatterId, document);
 		if (defaultFormatter) {
@@ -331,10 +345,7 @@ export class DefaultFormatter extends Disposable implements IWorkbenchContributi
 		if (!pick || !formatter[pick.index].extensionId) {
 			return undefined;
 		}
-		this._configService.updateValue(DefaultFormatter.configName, formatter[pick.index].extensionId!.value, {
-			resource: document.uri,
-			overrideIdentifier: document.getLanguageId()
-		});
+		await setFormatter(this._configService, document, formatter[pick.index].extensionId!.value);
 		return formatter[pick.index];
 	}
 
@@ -427,8 +438,7 @@ async function showFormatterPick(
 	const configService = accessor.get(IConfigurationService);
 	const languageService = accessor.get(ILanguageService);
 
-	const overrides = { resource: model.uri, overrideIdentifier: model.getLanguageId() };
-	const defaultFormatter = resolveFormatter(formatters, configService.getValue<string>(DefaultFormatter.configName, overrides), model);
+	const defaultFormatter = resolveFormatter(formatters, formatterId(configService, model), model);
 
 	let defaultFormatterPick: IIndexedPick | undefined;
 
@@ -470,7 +480,7 @@ async function showFormatterPick(
 			)
 		});
 		if (pick && formatters[pick.index].extensionId) {
-			configService.updateValue(DefaultFormatter.configName, formatters[pick.index].extensionId!.value, overrides);
+			await setFormatter(configService, model, formatters[pick.index].extensionId!.value);
 		}
 		return undefined;
 	} else {

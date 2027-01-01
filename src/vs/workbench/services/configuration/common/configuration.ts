@@ -102,6 +102,9 @@ export interface IWorkbenchConfigurationService extends IConfigurationService {
 	 */
 	readonly onDidChangeRestrictedSettings: Event<RestrictedSettings>;
 
+	/** True from the start of an update until the persisted settings have been reloaded. */
+	isUpdatingValue(key: string): boolean;
+
 	/**
 	 * A promise that resolves when the remote configuration is loaded in a remote window.
 	 * The promise is resolved immediately if the window is not remote.

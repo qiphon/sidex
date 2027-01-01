@@ -142,6 +142,9 @@ export async function formatDocumentRangesWithSelectedProvider(
 	const model = isCodeEditor(editorOrModel) ? editorOrModel.getModel() : editorOrModel;
 	const provider = documentRangeFormattingEditProviderRegistry.ordered(model);
 	const selected = await FormattingConflicts.select(provider, model, mode, FormattingKind.Selection);
+	if (token.isCancellationRequested) {
+		return;
+	}
 	if (selected) {
 		progress.report(selected);
 		await instaService.invokeFunction(
@@ -297,6 +300,9 @@ export async function formatDocumentWithSelectedProvider(
 		model
 	);
 	const selected = await FormattingConflicts.select(provider, model, mode, FormattingKind.File);
+	if (token.isCancellationRequested) {
+		return;
+	}
 	if (selected) {
 		progress.report(selected);
 		await instaService.invokeFunction(formatDocumentWithProvider, selected, editorOrModel, mode, token, userGesture);

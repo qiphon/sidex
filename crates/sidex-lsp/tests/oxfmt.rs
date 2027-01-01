@@ -108,6 +108,49 @@ impl Drop for ExternalConfig {
 }
 
 #[tokio::test]
+async fn profile_settings_jsonc_uses_external_config_and_respects_ignores() {
+    let fixture = ExternalConfig::new("profile");
+    let root = fixture.root.join("Application Support/SideX/UserData/User");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&fixture.config, r#"{"tabWidth":4}"#).unwrap();
+    let cli = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules/oxfmt/dist/cli.js");
+    let bun = std::env::var("SIDEX_TEST_BUN_BINARY").unwrap_or_else(|_| "bun".into());
+    // SideX opens settings.json as JSONC even when the filename ends in .json.
+    let dirty = r#"{
+// 保留注释
+ "editor.formatOnSave":false,"[typescript]":{"editor.defaultFormatter":"oxc.oxc-vscode",},
+}"#;
+    for name in ["settings.json", "settings.jsonc"] {
+        let file = root.join(name);
+        fs::write(&file, "{}").unwrap();
+        let run = || {
+            format_document(
+                &bun,
+                &cli,
+                &root,
+                &file,
+                dirty,
+                fixture.config.to_str(),
+                true,
+            )
+        };
+        let report = run().await.unwrap();
+        assert_eq!(report.config_path.as_ref(), Some(&fixture.config));
+        assert!(report
+            .formatted
+            .contains("    // 保留注释\n    \"editor.formatOnSave\": false,"));
+        assert!(report
+            .formatted
+            .contains(r#""editor.defaultFormatter": "oxc.oxc-vscode""#));
+        let ignore = root.join(".prettierignore");
+        fs::write(&ignore, name).unwrap();
+        assert_eq!(run().await.unwrap().formatted, dirty);
+        fs::remove_file(ignore).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{}");
+    }
+}
+
+#[tokio::test]
 async fn explicit_external_config_is_reloaded_and_accepts_file_uris() {
     let fixture = ExternalConfig::new("uri");
     let path = fixture.config.to_str().unwrap();

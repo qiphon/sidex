@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { format as formatJson } from '../../../../base/common/jsonFormatter.js';
-import { combinedDisposable, Disposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { dirname } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
@@ -20,6 +20,7 @@ import { IWorkspaceContextService } from '../../../../platform/workspace/common/
 import { IWorkspaceTrustManagementService } from '../../../../platform/workspace/common/workspaceTrust.js';
 import { registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
+import { profileSetting } from './formatSettings.js';
 
 export const oxfmtId = 'sidex.oxfmt';
 export const oxcExtensionId = 'oxc.oxc-vscode';
@@ -77,10 +78,11 @@ class OxfmtContribution extends Disposable {
 			return;
 		}
 		void extensions.whenInstalledExtensionsRegistered().then(registerSettings);
-		const provider = this._register(new MutableDisposable());
+		const sourceProvider = this._register(new MutableDisposable());
+		const profileProvider = this._register(new MutableDisposable());
 		const jsonProvider = this._register(new MutableDisposable());
 		const update = () => {
-			if (config.getValue('json.format.enable') === false) {
+			if (profileSetting<boolean>(config, 'json.format.enable') === false) {
 				jsonProvider.clear();
 			} else if (!jsonProvider.value) {
 				jsonProvider.value = features.documentRangeFormattingEditProvider.register(profileJson, {
@@ -96,15 +98,21 @@ class OxfmtContribution extends Disposable {
 					}
 				});
 			}
-			// Project configuration can contain executable JavaScript or TypeScript.
-			if (!trust.isWorkspaceTrusted() || config.getValue('oxc.enable.oxfmt') === false || config.getValue('oxc.enable') === false) {
-				provider.clear();
+			// Both providers respect workspace trust. Their enable switches and
+			// configuration paths belong to different settings scopes.
+			const trusted = trust.isWorkspaceTrusted();
+			const sourceEnabled = trusted && config.getValue('oxc.enable.oxfmt') !== false && config.getValue('oxc.enable') !== false;
+			const profileEnabled = trusted && profileSetting<boolean>(config, 'oxc.enable.oxfmt') !== false
+				&& profileSetting<boolean>(config, 'oxc.enable') !== false;
+			if (!sourceEnabled) {
+				sourceProvider.clear();
+			}
+			if (!profileEnabled) {
+				profileProvider.clear();
+			}
+			if ((!sourceEnabled || sourceProvider.value) && (!profileEnabled || profileProvider.value)) {
 				return;
 			}
-			if (provider.value) {
-				return;
-			}
-			const selector = languages.map(language => ({ language, scheme: Schemas.file }));
 			const formatter: DocumentFormattingEditProvider = {
 				extensionId: new ExtensionIdentifier(oxfmtId),
 				displayName: 'Oxfmt (SideX)',
@@ -113,10 +121,13 @@ class OxfmtContribution extends Disposable {
 					const resource = model.uri;
 					const text = model.getValue();
 					const overrides = { resource, overrideIdentifier: model.getLanguageId() };
+					const profile = resource.scheme === Schemas.vscodeUserData;
+					const provider = profile ? profileProvider : sourceProvider;
 					const registration = provider.value;
 					let settingsChanged = false;
 					const listener = config.onDidChangeConfiguration(event => {
-						if (event.affectsConfiguration('oxc.fmt', overrides) || event.affectsConfiguration('editor.defaultFormatter', overrides)) {
+						const scope = profile ? undefined : overrides;
+						if (event.affectsConfiguration('oxc.fmt', scope) || event.affectsConfiguration('editor.defaultFormatter', scope)) {
 							settingsChanged = true;
 						}
 					});
@@ -130,10 +141,9 @@ class OxfmtContribution extends Disposable {
 						return false;
 					};
 					try {
-						const profile = resource.scheme === Schemas.vscodeUserData;
 						// Never load workspace-supplied formatter scripts for user settings.
 						const setting = <T>(key: string) => profile
-							? config.inspect<T>(key, overrides).userValue
+							? profileSetting<T>(config, key, overrides)
 							: config.getValue<T>(key, overrides);
 						const configPath = setting<string | null>('oxc.fmt.configPath')?.trim() || null;
 						const disableNestedConfig = setting<boolean>('oxc.fmt.disableNestedConfig') ?? false;
@@ -182,10 +192,13 @@ class OxfmtContribution extends Disposable {
 					return null;
 				}
 			};
-			provider.value = combinedDisposable(
-				features.documentFormattingEditProvider.register(selector, formatter),
-				features.documentFormattingEditProvider.register(profileJson, formatter)
-			);
+			if (sourceEnabled && !sourceProvider.value) {
+				const selector = languages.map(language => ({ language, scheme: Schemas.file }));
+				sourceProvider.value = features.documentFormattingEditProvider.register(selector, formatter);
+			}
+			if (profileEnabled && !profileProvider.value) {
+				profileProvider.value = features.documentFormattingEditProvider.register(profileJson, formatter);
+			}
 		};
 		this._register(trust.onDidChangeTrust(update));
 		this._register(config.onDidChangeConfiguration(e => {

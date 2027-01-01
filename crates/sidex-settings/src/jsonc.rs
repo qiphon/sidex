@@ -48,6 +48,10 @@ pub fn parse_jsonc_with_comments(input: &str) -> Result<(Value, Vec<JsoncComment
 pub fn strip_comments(input: &str) -> String {
     let b = input.as_bytes();
     let (len, mut out, mut i) = (b.len(), String::with_capacity(b.len()), 0);
+    if input.starts_with('\u{feff}') {
+        out.push_str("   ");
+        i = 3;
+    }
     while i < len {
         match b[i] {
             b'"' => {
@@ -56,6 +60,7 @@ pub fn strip_comments(input: &str) -> String {
                 i = skip_string(input, i, &mut out);
             }
             b'/' if i + 1 < len && b[i + 1] == b'/' => {
+                out.push_str("  ");
                 i += 2;
                 while i < len && b[i] != b'\n' {
                     out.push(' ');
@@ -63,6 +68,7 @@ pub fn strip_comments(input: &str) -> String {
                 }
             }
             b'/' if i + 1 < len && b[i + 1] == b'*' => {
+                out.push_str("  ");
                 i += 2;
                 let mut depth: u32 = 1;
                 while i < len && depth > 0 {
@@ -99,38 +105,77 @@ pub fn modify_jsonc(input: &str, path: &[&str], value: &Value) -> Result<String>
     if path.is_empty() {
         return Ok(format_jsonc(value, 2));
     }
-    let mut root = parse_jsonc(input)?;
-    let mut target = &mut root;
+    // Mask comments and trailing commas without moving any byte offsets. Use
+    // serde's token boundaries, including for escaped keys and nested values.
+    let clean = remove_trailing_commas(&strip_comments(input));
+    let root = serde_json::from_str::<Value>(&clean).context("failed to parse JSONC")?;
+    if path.iter().try_fold(&root, |obj, key| obj.get(*key)) == Some(value) {
+        return Ok(input.to_owned());
+    }
+    let skip = |pos| clean.len() - clean[pos..].trim_start().len();
+    let mut open = skip(0);
     for (i, key) in path.iter().enumerate() {
-        if i == path.len() - 1 {
-            match target {
-                Value::Object(m) => {
-                    m.insert((*key).to_string(), value.clone());
-                }
-                _ => anyhow::bail!("path element '{key}' is not an object"),
+        anyhow::ensure!(
+            clean[open..].starts_with('{'),
+            "expected an object for '{key}'"
+        );
+        let mut pos = skip(open + 1);
+        let empty = clean[pos..].starts_with('}');
+        let mut found = None;
+        while !clean[pos..].starts_with('}') {
+            let mut names = serde_json::Deserializer::from_str(&clean[pos..]).into_iter::<String>();
+            let name = names.next().context("missing settings key")??;
+            pos = skip(pos + names.byte_offset());
+            anyhow::ensure!(clean[pos..].starts_with(':'), "expected ':' after key");
+            let start = skip(pos + 1);
+            let mut values = serde_json::Deserializer::from_str(&clean[start..])
+                .into_iter::<serde::de::IgnoredAny>();
+            values.next().context("missing settings value")??;
+            let end = start + values.byte_offset();
+            if name == *key {
+                // JSON parsers use the last occurrence for duplicate keys.
+                found = Some(start..end);
             }
+            pos = skip(end);
+            if clean[pos..].starts_with(',') {
+                pos = skip(pos + 1);
+            }
+        }
+
+        if let Some(span) = found {
+            if i + 1 == path.len() {
+                let mut result = input.to_owned();
+                result.replace_range(span, &serde_json::to_string(value)?);
+                return Ok(result);
+            }
+            open = span.start;
         } else {
-            target = match target {
-                Value::Object(m) => m
-                    .entry((*key).to_string())
-                    .or_insert_with(|| Value::Object(serde_json::Map::new())),
-                _ => anyhow::bail!("path element '{key}' is not an object"),
-            };
+            // Insert before the first existing member. This also handles an
+            // existing trailing comma or a comment after the last member.
+            let mut new = value.clone();
+            for nested in path[i + 1..].iter().rev() {
+                new = serde_json::json!({ (*nested): new });
+            }
+            let body = &input[open + 1..pos];
+            let mut entry = String::new();
+            if body.contains('\n') {
+                entry.push_str(if body.contains("\r\n") { "\r\n" } else { "\n" });
+                let line = body.lines().skip(1).find(|line| !line.trim().is_empty());
+                let indent = line.map_or("  ", |s| &s[..s.len() - s.trim_start().len()]);
+                entry.push_str(indent);
+            }
+            entry.push_str(&serde_json::to_string(key)?);
+            entry.push_str(": ");
+            entry.push_str(&serde_json::to_string(&new)?);
+            if !empty {
+                entry.push(',');
+            }
+            let mut result = input.to_owned();
+            result.insert_str(open + 1, &entry);
+            return Ok(result);
         }
     }
-    let needle = format!("\"{}\"", path.last().unwrap());
-    if let Some(kp) = find_key_in_src(input, &needle) {
-        let colon = input[kp + needle.len()..].find(':').unwrap() + kp + needle.len();
-        let (vs, ve) = value_span(input, colon + 1);
-        let ser = serde_json::to_string(value).unwrap();
-        let mut r = String::with_capacity(input.len() + ser.len());
-        r.push_str(&input[..vs]);
-        r.push_str(&ser);
-        r.push_str(&input[ve..]);
-        Ok(r)
-    } else {
-        Ok(format_jsonc(&root, 2))
-    }
+    anyhow::bail!("invalid settings path")
 }
 
 // --- helpers ---
@@ -183,105 +228,6 @@ fn fmt_val(v: &Value, ind: &str, d: usize) -> String {
         }
         _ => serde_json::to_string(v).unwrap(),
     }
-}
-
-fn find_key_in_src(input: &str, needle: &str) -> Option<usize> {
-    let (b, nb) = (input.as_bytes(), needle.as_bytes());
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'"' => {
-                let s = i;
-                i += 1;
-                while i < b.len() {
-                    if b[i] == b'\\' && i + 1 < b.len() {
-                        i += 2;
-                    } else if b[i] == b'"' {
-                        i += 1;
-                        if &b[s..i] == nb {
-                            return Some(s);
-                        }
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'/' if i + 1 < b.len() && b[i + 1] == b'/' => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    i += 1;
-                }
-                if i + 1 < b.len() {
-                    i += 2;
-                }
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    None
-}
-
-fn value_span(input: &str, after: usize) -> (usize, usize) {
-    let bytes = input.as_bytes();
-    let mut pos = after;
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    let start = pos;
-    match bytes.get(pos) {
-        Some(b'"') => {
-            pos += 1;
-            while pos < bytes.len() {
-                if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
-                    pos += 2;
-                } else if bytes[pos] == b'"' {
-                    return (start, pos + 1);
-                } else {
-                    pos += 1;
-                }
-            }
-        }
-        Some(&ch @ (b'{' | b'[')) => {
-            let close = if ch == b'{' { b'}' } else { b']' };
-            let mut depth = 1;
-            pos += 1;
-            while pos < bytes.len() && depth > 0 {
-                if bytes[pos] == ch {
-                    depth += 1;
-                } else if bytes[pos] == close {
-                    depth -= 1;
-                } else if bytes[pos] == b'"' {
-                    pos += 1;
-                    while pos < bytes.len() {
-                        if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
-                            pos += 2;
-                        } else if bytes[pos] == b'"' {
-                            break;
-                        } else {
-                            pos += 1;
-                        }
-                    }
-                }
-                pos += 1;
-            }
-            return (start, pos);
-        }
-        _ => {
-            while pos < bytes.len() && !matches!(bytes[pos], b',' | b'}' | b']' | b'\n') {
-                pos += 1;
-            }
-            return (start, input[start..pos].trim_end().len() + start);
-        }
-    }
-    (start, input.len())
 }
 
 fn extract_comments(input: &str) -> Vec<JsoncComment> {
@@ -371,6 +317,7 @@ fn remove_trailing_commas(input: &str) -> String {
                 j += 1;
             }
             if j < len && matches!(b[j], b']' | b'}') {
+                out.push(' ');
                 i += 1;
             } else {
                 out.push(',');

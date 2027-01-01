@@ -21,7 +21,6 @@ impl SettingsStore {
     }
 
     pub fn load_user(&self, path: &std::path::Path) -> Result<(), String> {
-        self.set_user_path(path);
         self.inner
             .write()
             .map_err(|e| e.to_string())?
@@ -36,37 +35,37 @@ impl SettingsStore {
         }
     }
 
-    /// Serialize the current user layer to the user settings file.
-    fn persist_user_layer(&self) -> Result<(), String> {
-        let path = match self.user_path.read().map_err(|e| e.to_string())?.clone() {
-            Some(p) => p,
-            None => return Ok(()), // path unknown (tests/headless) — skip silently
-        };
-        let layer = {
-            let settings = self.inner.read().map_err(|e| e.to_string())?;
-            settings.user_layer().clone()
-        };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    pub(crate) fn user_path(&self) -> Result<PathBuf, String> {
+        self.user_path
+            .read()
+            .map_err(|e| e.to_string())?
+            .clone()
+            .ok_or_else(|| "user settings path is unavailable".to_owned())
+    }
+
+    // Only the path registered at startup is a writable user settings file.
+    // Loading another file with settings_load must not redirect later writes.
+    fn refresh_user(&self) -> Result<(), String> {
+        let path = self.user_path()?;
+        self.inner
+            .write()
+            .map_err(|e| e.to_string())?
+            .refresh_user(&path)
+            .map_err(|e| e.to_string())
+    }
+
+    fn update_user(&self, key: &str, value: Value) -> Result<(), String> {
+        let path = self.user_path.read().map_err(|e| e.to_string())?;
+        // Serialize the entire read/patch/write, including the cache update.
+        let mut settings = self.inner.write().map_err(|e| e.to_string())?;
+        if let Some(path) = path.as_deref() {
+            settings
+                .update_user_file(path, key, &value)
+                .map_err(|e| e.to_string())
+        } else {
+            settings.set(key, value);
+            Ok(())
         }
-        let json = serde_json::to_string_pretty(&layer).map_err(|e| e.to_string())?;
-        // Write atomically: unique temp file + rename, so a crash mid-write
-        // can't corrupt settings.json and two concurrent persists can't
-        // interleave on a shared tmp path.
-        let tmp = path.with_extension(format!(
-            "json.tmp.{}.{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            e.to_string()
-        })?;
-        Ok(())
     }
 
     pub fn load_workspace(&self, path: &std::path::Path) -> Result<(), String> {
@@ -119,6 +118,13 @@ pub fn settings_get(
     }
 }
 
+/// Refresh the registered user layer after an editor save, without writing it again.
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command]
+pub fn settings_refresh_user(state: State<'_, Arc<SettingsStore>>) -> Result<(), String> {
+    state.refresh_user()
+}
+
 /// Update a setting.
 ///
 /// `scope` must be `"user"` or `"workspace"`.
@@ -130,27 +136,20 @@ pub fn settings_update(
     value: Value,
     scope: String,
 ) -> Result<(), String> {
-    {
-        let mut settings = state.inner.write().map_err(|e| e.to_string())?;
-
-        match scope.as_str() {
-            "user" => settings.set(&key, value),
-            "workspace" => settings.set_workspace(&key, value),
-            _ => {
-                return Err(format!(
-                    "invalid scope '{scope}': expected \"user\" or \"workspace\""
-                ))
-            }
+    match scope.as_str() {
+        "user" => state.update_user(&key, value),
+        "workspace" => {
+            state
+                .inner
+                .write()
+                .map_err(|e| e.to_string())?
+                .set_workspace(&key, value);
+            Ok(())
         }
+        _ => Err(format!(
+            "invalid scope '{scope}': expected \"user\" or \"workspace\""
+        )),
     }
-
-    // Persist user-scope changes so they survive app restarts.
-    if scope == "user" {
-        if let Err(e) = state.persist_user_layer() {
-            log::warn!("failed to persist user settings: {e}");
-        }
-    }
-    Ok(())
 }
 
 /// Load settings from a JSONC file into the specified layer.
