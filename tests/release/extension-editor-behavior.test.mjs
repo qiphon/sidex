@@ -1,3 +1,4 @@
+import { apiCase } from '../vscode-api/case.mjs';
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { transform } from 'esbuild';
@@ -215,7 +216,7 @@ test('workbench selects the returned code editor, applies selection and reports 
   expect((await host._onShowTextDocument('file:///a.ts')).error).toBeTruthy();
 });
 
-test('only the active window publishes changes to focus and user activity', () => worker(async () => {
+apiCase(['window.state','WindowState.focused','WindowState.active','window.onDidChangeWindowState'], 'only the active window publishes changes to focus and user activity', () => worker(async () => {
   const states = [];
   const sub = vs.window.onDidChangeWindowState(state => states.push(state));
   const update = (windowId, focused, active) => send('tabGroupsChanged', {

@@ -170,3 +170,27 @@ test('the audit rejects uncovered provider callbacks as well as class and namesp
   const count = cases.filter(c => c.owner === 'interface' && c.kind === 'method').length;
   expect(data.summary.interfaceMethods).toEqual({ total: count, tested: count });
 });
+
+test('the audit requires event and property evidence and keeps each old gap open until its regression passes', async () => {
+  const { annotate } = await import('../vscode-api/limitations.mjs');
+  const { reference } = await import('../vscode-api/inventory.mjs');
+  const cases = catalog(await Bun.file(reference).text());
+  for (const item of cases) item.evidence = ['fixture'];
+  const data = { cases, summary: {} };
+  for (const id of ['WebviewPanel.onDidChangeViewState','CompletionItem.tags']) {
+    const row = cases.find(row => row.id === id);
+    row.evidence = [];
+    expect(() => annotate(data)).toThrow(id);
+    row.evidence = ['fixture'];
+  }
+  annotate(data);
+  expect(data.summary.partial).toBe(22);
+  expect(data.summary.resolved).toBe(0);
+  expect(data.summary.events).toEqual({total:113,tested:113});
+  expect(data.summary.properties).toEqual({total:1212,tested:1212});
+  cases.find(c=>c.id==='FileSystem.delete').evidence.push('trash routes a literal path to the platform service, honors nonrecursive requests and never falls back to unlink');
+  annotate(data);
+  expect(data.summary.partial).toBe(21);
+  expect(data.summary.resolved).toBe(1);
+  expect(data.summary.policy).toBe(6);
+});

@@ -6,7 +6,7 @@ import './media/floatingChat.css';
 import * as DOM from '../../../../base/browser/dom.js';
 import { mainWindow } from '../../../../base/browser/window.js';
 import { onUnexpectedError } from '../../../../base/common/errors.js';
-import { Disposable, toDisposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, type IDisposable, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { localize } from '../../../../nls.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
@@ -14,6 +14,8 @@ import { IWorkbenchContribution } from '../../../common/contributions.js';
 import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
 import { ILifecycleService } from '../../../services/lifecycle/common/lifecycle.js';
 import { ISidexCodeComments, SIDEX_FLOATING_CHAT_ID, SidexCodeComments } from './inline/codeComments.js';
+import { ICommandService } from '../../../../platform/commands/common/commands.js';
+import { mountParticipantChat, type ParticipantSession } from './participantChat.js';
 import { ISidexChatService } from './sidexChatService.js';
 
 interface Position {
@@ -68,6 +70,7 @@ export class FloatingChat extends Disposable implements IWorkbenchContribution {
 
 	private readonly bubble: HTMLButtonElement;
 	private readonly badge: HTMLElement;
+	private readonly participant = this._register(new MutableDisposable());
 	private readonly panel: HTMLElement;
 	private readonly editor: HTMLElement;
 	private readonly title: HTMLElement;
@@ -120,6 +123,10 @@ export class FloatingChat extends Disposable implements IWorkbenchContribution {
 		};
 		updateProject();
 		this._register(workspace.onDidChangeWorkspaceFolders(updateProject));
+		const extensions = button(header, 'sidex-chat-extensions', localize('sidexParticipant', 'Ask an extension participant'), 'extensions');
+		this._register(DOM.addDisposableListener(extensions, 'click', () => {
+			void this.instantiation.invokeFunction(a => a.get(ICommandService).executeCommand('sidex.chat.askParticipant')).catch(onUnexpectedError);
+		}));
 		this.maximizeButton = button(header, 'sidex-chat-maximize', '', 'screen-full');
 		const minimize = button(header, 'sidex-chat-minimize', localize('sidexCollapse', 'Collapse chat (Esc)'), 'chrome-minimize');
 		this.panel.appendChild(layout.getContainer(mainWindow, Parts.SIDEX_PART)!);
@@ -280,6 +287,21 @@ export class FloatingChat extends Disposable implements IWorkbenchContribution {
 		this.bubble.setAttribute('aria-label', this.bubble.title);
 	}
 
+	showParticipant(session: ParticipantSession): IDisposable {
+		if (this.panel.hidden) { this.toggle(); }
+		this.participant.clear();
+		const leave = () => {
+			if (this.participant.value !== panel) { return; }
+			this.participant.clear();
+			this.panel.classList.remove('sc-show-participant');
+			if (!this.panel.hidden) { this.layout.focusPart(Parts.SIDEX_PART); }
+		};
+		this.panel.classList.add('sc-show-participant');
+		const panel = mountParticipantChat(this.panel, session, leave);
+		this.participant.value = panel;
+		return toDisposable(leave);
+	}
+
 	toggle(): void {
 		if (this.panel.hidden) {
 			this.setBubbleHidden(false);
@@ -288,6 +310,10 @@ export class FloatingChat extends Disposable implements IWorkbenchContribution {
 		}
 		this.layout.setPartHidden(!this.panel.hidden, Parts.SIDEX_PART);
 		if (!this.panel.hidden) {
+			if (this.participant.value) {
+				this.panel.querySelector<HTMLTextAreaElement>('.sc-participant textarea')?.focus();
+				return;
+			}
 			const prompt = this.panel.querySelector<HTMLElement>('.sc-team-approval, ' + prompts);
 			const background = this.team?.pending && this.panel.querySelector<HTMLButtonElement>('.sc-team-background:not([hidden])');
 			if (prompt) {

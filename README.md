@@ -116,11 +116,24 @@ Linux 和 Android 系统上的递归监听需要遍历目录，每个窗口最�
 | 宿主 | 读取实际导出、构造实例、核对枚举值、订阅与释放事件，或检查语言提供器注册和释放，具体见每行标记。 |
 | 专项行为 | 本次测试运行通过了对应的具名断言。报告中的建议验证步骤还需要逐项验证，尤其是完整桌面交互与真实扩展组合。 |
 
-新增行为测试时在 `tests/release/*.test.mjs` 中从 `../vscode-api/case.mjs` 导入 `apiCase`，为每条断言登记精确的声明编号。生成报告时会检查编号是否有效，并要求 156 个命名空间函数、98 个公开类方法和 297 个接口方法都有对应的行为断言。数量包含重载。更新参考版本时同步替换 [独立声明与上游许可](tests/vscode-api/reference/) 并更新 [源码提交号](tests/vscode-api/inventory.mjs)，然后复查 [已知限制](tests/vscode-api/limitations.mjs)。仅快速对照运行时结构可执行 `bun scripts/check-vscode-api.mjs /path/to/vscode.d.ts`。
+在报告中选择“已通过回归”，可复查[上一版的 22 项限制](tests/vscode-api/limitations.mjs)。只有本次运行通过对应场景的测试，报告才会标记该项通过。缺少回归证据或下列任一具体成员缺少行为断言时，`bun run test:vscode-api` 会失败。六项遥测相关操作单列为隐私策略，SideX 始终关闭遥测。
 
-可用命令面板的 `Chat: Ask Extension Participant` 选择聊天扩展和模型，或用 `Open Active File with Extension Editor` 打开扩展编辑器。模型请求仍需授权。自定义文档支持保存、另存为、还原和撤销重做。有工作区存储时，修改后静置一秒会请求扩展备份。已知限制包括第三方 Notebook 渲染器、重启后自动恢复自定义文档和部分跨文件系统操作。SideX 保持遥测关闭。
+| 核对范围（含重载） | 已登记行为断言 |
+| --- | --- |
+| 命名空间函数、公开类方法、接口方法 | 156、98、297 |
+| 事件、属性 | 113、1,212 |
+| 构造签名、枚举常量 | 115、236 |
 
-扩展读取的配置按窗口、工作区文件夹和语言选择。扩展的 `workspaceState` 和 `globalState` 按扩展与配置档案分开保存，前者还区分工作区。Bun 宿主的 `ExtensionContext.secrets` 仅保存在内存中，重启后需要重新提供对应凭据。可从命令面板运行 `Timeline: Show Extension History` 查看扩展提供的历史记录，或运行 `MCP: Inspect Extension Servers` 查看扩展声明，选择后再解析服务器定义。查看定义不会启动服务。
+可按以下场景复查实际行为。
+
+- **Notebook** 按窗口隔离文档、运行和中断。声明的输出渲染器在隔离框架中运行，按编辑器收发消息。可加载扩展目录内的相对模块和使用字符串字面量的动态导入。暂不支持包名、运行时拼接的模块路径和跨渲染器继承。运行 `bun test tests/desktop/notebook-renderer.test.mjs` 可用 Chromium 验证渲染、通信及失败回退。
+- **自定义编辑器** 可通过 `Open Active File with Extension Editor` 打开。支持保存、另存为、还原和撤销重做。有工作区存储时，修改后静置一秒会请求扩展备份。恢复布局时按原扩展、资源和备份重新打开文档。
+- **文件与工作区** 支持混合本地和远程根目录。跨文件系统复制和移动先暂存数据，失败时尝试恢复。跨提供器操作拒绝符号链接，无法保证跨文件系统原子性。平台回收站不可用时，回收请求会失败，避免永久删除。
+- **聊天、树与评审** 通过 `Chat: Ask Extension Participant` 选择扩展和模型，在浮动聊天中查看 Markdown、文件树和链接。模型请求仍需授权。树视图按需读取拖放文件内容。通过 `Comments: Show Extension Review Threads` 查看评论及扩展提供的操作。
+- **配置与凭据** 配置按窗口、工作区文件夹和语言选择。`globalState` 按扩展与配置档案隔离，`workspaceState` 还区分工作区。桌面版的 `ExtensionContext.secrets` 通过私有管道访问系统钥匙串，按扩展和配置档案隔离。钥匙串操作失败时返回错误，已关闭窗口的请求会被拒绝。独立测试宿主可使用临时内存存储，不读取个人凭据。
+- **历史与服务** 可从命令面板运行 `Timeline: Show Extension History` 查看扩展提供的历史记录，或运行 `MCP: Inspect Extension Servers` 查看扩展声明，选择后再解析服务器定义。查看定义不会启动服务。
+
+新增行为测试时，在 `tests/release/*.test.mjs` 中从 `../vscode-api/case.mjs` 导入 `apiCase`，登记精确的声明编号。更新参考版本时同步替换[独立声明与上游许可](tests/vscode-api/reference/)并更新[源码提交号](tests/vscode-api/inventory.mjs)，然后复查回归场景。仅快速对照运行时结构可执行 `bun scripts/check-vscode-api.mjs /path/to/vscode.d.ts`。
 
 #### Oxc 配置和本地日志
 

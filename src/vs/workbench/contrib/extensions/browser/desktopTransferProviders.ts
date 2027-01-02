@@ -4,7 +4,7 @@
 
 import { decodeBase64, encodeBase64, VSBuffer } from '../../../../base/common/buffer.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
-import { createStringDataTransferItem, type IReadonlyVSDataTransfer, VSDataTransfer } from '../../../../base/common/dataTransfer.js';
+import { createStringDataTransferItem, type IDataTransferFile, type IReadonlyVSDataTransfer, VSDataTransfer } from '../../../../base/common/dataTransfer.js';
 import { createSingleCallFunction } from '../../../../base/common/functional.js';
 import { HierarchicalKind } from '../../../../base/common/hierarchicalKind.js';
 import { DisposableStore, type IDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
@@ -44,6 +44,12 @@ type WireEdit = {
 };
 
 const files = new Map<string, () => Promise<VSBuffer>>();
+
+export function registerTransferFile(file: IDataTransferFile) {
+	const id = generateUuid();
+	files.set(id, createSingleCallFunction(async () => VSBuffer.wrap(await file.data())));
+	return { id, dispose: () => files.delete(id) };
+}
 
 // Only allow reads of handles issued for a live transfer. A path from an
 // extension is never used to read a local file.
@@ -127,8 +133,7 @@ export function registerTransferProvider(
 			const items = await Promise.all(Array.from(transfer, async ([mime, item]) => {
 				const file = item.asFile();
 				if (!file) { return { mime, id: item.id, text: await item.asString() }; }
-				const id = generateUuid();
-				files.set(id, createSingleCallFunction(async () => VSBuffer.wrap(await file.data())));
+				const { id } = registerTransferFile(file);
 				handles.add(id);
 				return { mime, file: { id, name: file.name, uri: file.uri?.toString() } };
 			}));

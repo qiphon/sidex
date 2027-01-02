@@ -32,7 +32,10 @@ test('Python settings reach the correct workspace before activation and refresh 
     },
     onDidChangeConfiguration(listener) { change = listener; },
   };
-  bridge.editorService = { onDidActiveEditorChange() {} };
+  bridge.editorService = { visibleEditors: [], onDidVisibleEditorsChange() {}, onDidActiveEditorChange() {} };
+  bridge.instantiationService = { invokeFunction: () => ({
+    profilesReady: Promise.resolve(), availableProfiles: [], getDefaultProfile() {}, onDidChangeAvailableProfiles() {}
+  }) };
   bridge._connected = true;
   bridge._nextId = () => 1;
   bridge._register = () => {};
@@ -122,17 +125,21 @@ test('worker receives the current trust and profile before workspace activation'
   bridge.themeService = { getColorTheme: () => ({ type: 'light' }), onDidColorThemeChange(fn) { themeChange = fn; } };
   bridge.workspaceTrustManagementService = { isWorkspaceTrusted: () => trusted, onDidChangeTrust(fn) { change = fn; } };
   bridge.userDataProfileService = { currentProfile: { id: 'custom', isDefault: false } };
+  bridge._appLanguage = 'zh-cn';
   bridge._tabGroups = { windowId: 'test' };
   bridge.workspaceContextService = { getWorkspace: () => ({ id: 'demo', folders: [] }), onDidChangeWorkspaceFolders() {} };
   bridge.configurationService = { onDidChangeConfiguration() {} };
-  bridge.editorService = { onDidActiveEditorChange() {} };
+  bridge.editorService = { visibleEditors: [], onDidVisibleEditorsChange() {}, onDidActiveEditorChange() {} };
+  bridge.instantiationService = { invokeFunction: () => ({
+    profilesReady: Promise.resolve(), availableProfiles: [], getDefaultProfile() {}, onDidChangeAvailableProfiles() {}
+  }) };
   bridge._register = bridge._sendExtensionSettings = () => {};
   bridge._connected = true;
   bridge._nextId = () => 1;
   bridge._send = msg => sent.push(msg);
   bridge._syncActiveEditor();
   bridge._sendWorkspaceFolders();
-  assert.deepEqual(sent.at(-1).params, { workspaceId: 'demo', profileId: 'custom', windowId: 'test',
+  assert.deepEqual(sent.at(-1).params, { workspaceId: 'demo', profileId: 'custom', windowId: 'test', appLanguage: 'zh-cn',
     workspaceFolders: [], isDefaultProfile: false, isTrusted: false });
   trusted = true;
   change(trusted);

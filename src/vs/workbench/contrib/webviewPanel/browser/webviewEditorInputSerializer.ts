@@ -32,6 +32,7 @@ export interface SerializedWebview {
 	readonly state: any;
 	readonly iconPath: SerializedIconPath | undefined;
 	readonly group?: number;
+	readonly extensionCustomEditor?: WebviewInput['extensionCustomEditor'];
 }
 
 export interface DeserializedWebview {
@@ -45,6 +46,7 @@ export interface DeserializedWebview {
 	readonly state: any;
 	readonly iconPath: WebviewIconPath | undefined;
 	readonly group?: number;
+	readonly extensionCustomEditor?: WebviewInput['extensionCustomEditor'];
 }
 
 export class WebviewEditorInputSerializer implements IEditorSerializer {
@@ -71,7 +73,7 @@ export class WebviewEditorInputSerializer implements IEditorSerializer {
 
 	public deserialize(_instantiationService: IInstantiationService, serializedEditorInput: string): WebviewInput {
 		const data = this.fromJson(JSON.parse(serializedEditorInput));
-		return this._webviewWorkbenchService.openRevivedWebview({
+		const input = this._webviewWorkbenchService.openRevivedWebview({
 			webviewInitInfo: {
 				providedViewType: data.providedId,
 				origin: data.origin,
@@ -86,6 +88,8 @@ export class WebviewEditorInputSerializer implements IEditorSerializer {
 			state: data.state,
 			group: data.group
 		});
+		input.extensionCustomEditor = data.extensionCustomEditor;
+		return input;
 	}
 
 	protected fromJson(data: SerializedWebview): DeserializedWebview {
@@ -114,6 +118,7 @@ export class WebviewEditorInputSerializer implements IEditorSerializer {
 					? input.iconPath
 					: { light: input.iconPath.light, dark: input.iconPath.dark }
 				: undefined,
+			extensionCustomEditor: input.extensionCustomEditor,
 			group: input.group
 		};
 	}

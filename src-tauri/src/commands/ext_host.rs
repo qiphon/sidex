@@ -4,13 +4,13 @@ use crate::commands::extension_platform::{
 };
 use serde::{Deserialize, Serialize};
 use sidex_extensions::registry::{ProfileExtension, ProfileHost, ProfileHosts};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -29,6 +29,7 @@ fn normalize_for_node(path: PathBuf) -> PathBuf {
 
 struct ExtHostSession {
     child: Child,
+    reply_pipe: Option<Arc<Mutex<std::process::ChildStdin>>>,
     port: u16,
     session_id: String,
     started_at: Instant,
@@ -138,6 +139,7 @@ impl ExtensionPlatformSupervisor {
         let port = started.port;
         guard.session = Some(ExtHostSession {
             child: started.child,
+            reply_pipe: started.reply_pipe,
             port: started.port,
             session_id: started.session_id,
             started_at: Instant::now(),
@@ -263,6 +265,7 @@ struct StartedSession {
     extension_count: usize,
     session_id: String,
     child: Child,
+    reply_pipe: Option<Arc<Mutex<std::process::ChildStdin>>>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -312,6 +315,7 @@ fn spawn_host_process(
         .env("SIDEX_EXTENSION_SEARCH_PATHS", &search_paths_json)
         .env("SIDEX_INIT_DATA_FILE", &init_data_file)
         .env("SIDEX_SESSION_ID", &session_id)
+        .env("SIDEX_SECRET_PIPE", "1")
         .env("NODE_ENV", "production")
         .env("DO_NOT_TRACK", "1")
         .env("OTEL_SDK_DISABLED", "true")
@@ -363,6 +367,12 @@ fn spawn_host_process(
         }
     };
 
+    // Keep keyring traffic on the anonymous parent pipes. The websocket and
+    // the worker log stream never see secret requests or their replies.
+    let reply_pipe = Arc::new(Mutex::new(child.stdin.take().ok_or("missing supervisor stdin")?));
+    let replies = Arc::downgrade(&reply_pipe);
+    let vault = app.try_state::<Arc<super::secrets::SecretsStore>>()
+        .map(|state| Arc::clone(state.inner()));
     let (port_tx, port_rx) = std::sync::mpsc::sync_channel(1);
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
@@ -375,6 +385,17 @@ fn spawn_host_process(
             Err(error) => Err(format!("failed to read extension host port: {error}")),
         };
         let _ = port_tx.send(result);
+        for line in reader.lines().map_while(Result::ok) {
+            let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            let Some(id) = request["id"].as_str() else { continue };
+            let response = vault.as_ref().map_or_else(
+                || serde_json::json!({ "id": id, "ok": false }),
+                |store| store.inner.extension_request(&request),
+            );
+            let Some(pipe) = replies.upgrade() else { break };
+            let Ok(mut input) = pipe.lock() else { break };
+            if writeln!(input, "{response}").is_err() { break; }
+        }
     });
     let port = match port_rx.recv_timeout(Duration::from_secs(15)) {
         Ok(result) => result,
@@ -398,6 +419,7 @@ fn spawn_host_process(
         extension_count,
         session_id,
         child,
+        reply_pipe: Some(reply_pipe),
     })
 }
 
@@ -427,7 +449,7 @@ fn build_manifest_summaries(manifests: &[ExtensionManifest]) -> Vec<ExtensionMan
 fn kill_session(session: &mut ExtHostSession) {
     // Closing the supervisor's stdin requests graceful shutdown on every OS;
     // Windows signals are forceful and cannot promise plugin deactivation.
-    drop(session.child.stdin.take());
+    drop(session.reply_pipe.take());
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         match session.child.try_wait() {

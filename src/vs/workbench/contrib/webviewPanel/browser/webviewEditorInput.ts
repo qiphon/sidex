@@ -49,6 +49,8 @@ export class WebviewInput extends EditorInput {
 		);
 	}
 
+	// Persisted outside the extension-controlled webview state.
+	public extensionCustomEditor?: { readonly uri: string; readonly owner?: string };
 	private _customDocument?: CustomDocumentDelegate;
 
 	public setCustomDocument(delegate: CustomDocumentDelegate): void {

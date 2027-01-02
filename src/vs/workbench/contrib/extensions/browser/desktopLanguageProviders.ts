@@ -2,6 +2,7 @@
  * SideX desktop extension language providers.
  *--------------------------------------------------------------------------------------------*/
 
+import { Emitter, Event } from '../../../../base/common/event.js';
 import { raceCancellation } from '../../../../base/common/async.js';
 import type { CancellationToken } from '../../../../base/common/cancellation.js';
 import { WorkspaceSymbolProviderRegistry, type IWorkspaceSymbol } from '../../search/common/search.js';
@@ -18,6 +19,14 @@ import type { ITextModel } from '../../../../editor/common/model.js';
 import type { ILanguageFeaturesService } from '../../../../editor/common/services/languageFeatures.js';
 import { CallHierarchyProviderRegistry, type CallHierarchyItem } from '../../callHierarchy/common/callHierarchy.js';
 import { TypeHierarchyProviderRegistry } from '../../typeHierarchy/common/typeHierarchy.js';
+
+// Aggregate providers refresh together. Individually registered semantic
+// token and inline value providers only receive their own invalidations.
+export class LanguageProviderChanges extends Emitter<{ kind: string; providerId?: number }> {
+	forProvider<T = void>(kind: string, providerId?: number, value?: T): Event<T> {
+		return Event.map(Event.filter(this.event, e => e.kind === kind && (providerId === undefined || e.providerId === providerId)), () => value!);
+	}
+}
 
 type ProviderKind = 'color' | 'inlineCompletion' | 'callHierarchy' | 'typeHierarchy' | 'linkedEditing' | 'workspaceSymbol' | 'inlineValues'
 	| 'signatureHelp' | 'semanticTokens' | 'semanticTokensRange' | 'onTypeFormatting' | 'evaluatableExpression' | 'multiDocumentHighlight' | 'documentPaste' | 'documentDrop';
@@ -54,7 +63,7 @@ function documentParams(model: ITextModel, position?: IPosition) {
 	};
 }
 
-export function registerDesktopLanguageProvider(kind: ProviderKind, provider: Provider, features: ILanguageFeaturesService, request: Request): IDisposable {
+export function registerDesktopLanguageProvider(kind: ProviderKind, provider: Provider, features: ILanguageFeaturesService, request: Request, changes?: LanguageProviderChanges): IDisposable {
 	const selector = (provider.selector ?? '*') as LanguageSelector;
 	const notify = (params: Record<string, unknown>) => {
 		// Disposal can race with a worker restart or the closing of the window.
@@ -170,12 +179,14 @@ export function registerDesktopLanguageProvider(kind: ProviderKind, provider: Pr
 		const full = (result: Full) => ({ data: new Uint32Array(result.data), resultId: result.resultId });
 		return kind === 'semanticTokensRange' ? features.documentRangeSemanticTokensProvider.register(selector, {
 			getLegend,
+			onDidChange: changes?.forProvider(kind, provider.providerId),
 			async provideDocumentRangeSemanticTokens(model, range, token) {
 				const result = await provide<Full>(model, undefined, token, { range: toRange(range) });
 				return result && full(result);
 			}
 		}) : features.documentSemanticTokensProvider.register(selector, {
 			getLegend,
+			onDidChange: changes?.forProvider(kind, provider.providerId),
 			async provideDocumentSemanticTokens(model, lastResultId, token) {
 				const result = await provide<Full | Delta>(model, undefined, token, { lastResultId });
 				if (!result) { return undefined; }
@@ -197,6 +208,7 @@ export function registerDesktopLanguageProvider(kind: ProviderKind, provider: Pr
 	}
 	if (kind === 'inlineValues') {
 		return features.inlineValuesProvider.register(selector, {
+			onDidChangeInlineValues: changes?.forProvider(kind, provider.providerId),
 			async provideInlineValues(model, range, context, token) {
 				type Value = Omit<InlineValue, 'range'> & { range: WireRange };
 				const values = await provide<Value[]>(model, undefined, token, {

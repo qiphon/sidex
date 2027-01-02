@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 
 function fixture() {
   const host = new EventEmitter();
+  host._extensions = new Map();
   const events = [];
   host.on('event', msg => events.push(JSON.parse(JSON.stringify(msg))));
   class Emitter {
@@ -22,6 +23,7 @@ function fixture() {
   const api = {
     scm: {},
     comments: {},
+    CommentThreadCollapsibleState: { Collapsed: 0, Expanded: 1 },
     notebooks: {},
     authentication: {},
     lm: {},
@@ -57,6 +59,7 @@ test('third party SCM and review thread updates reach the workbench; disposal cl
   expect(scm.groups[0].items[0].uri).toBe('file:///demo/test.ts');
   await rpc.handle({ op: 'input', key: scm.key, value: 'ready' });
   expect(sc.inputBox.value).toBe('ready');
+  expect(thread.collapsibleState).toBe(api.CommentThreadCollapsibleState.Collapsed);
   expect(JSON.stringify(rpc.snapshot())).toContain('review this');
   thread.dispose();
   controller.dispose();

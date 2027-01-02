@@ -220,6 +220,12 @@ class ExtensionHostManager {
     });
 
     child.on('message', (msg) => {
+      if (msg?.type === 'sidex:secret') {
+        if (this._sharedEntry === entry && process.env.SIDEX_SECRET_PIPE === '1') {
+          process.stdout.write(JSON.stringify(msg.request) + '\n');
+        }
+        return;
+      }
       if (msg?.type === 'VSCODE_EXTHOST_IPC_READY') sendHeartbeat();
       for (const listener of entry.listeners) {
         try {
@@ -439,8 +445,11 @@ class ClientConnection {
       // Async providers also return replies through host-event. Typed events
       // can have their own IDs (e.g. status bar items) unrelated to requests.
       if (msg?.type === 'sidex:host-event' && msg.event?.type) {
-        if ((msg.event.type === 'terminalEnvironment' || msg.event.type === 'extensionClipboard') &&
+        if ((msg.event.type === 'terminalEnvironment' || msg.event.type === 'extensionClipboard' || msg.event.type === 'notebookRenderer') &&
             msg.event.windowId !== this._windowId) return;
+        // Terminal launch data can include environment overrides and a shell
+        // integration nonce. Keep it and subsequent PTY traffic in the owner.
+        if (msg.event.terminalId && msg.event.windowId && msg.event.windowId !== this._windowId) return;
         // Panel contents and dirty state belong to the creating window, even
         // when an extension updates the panel from another window's callback.
         if (msg.event.panelId && msg.event.windowId && msg.event.windowId !== this._windowId) return;
@@ -528,11 +537,14 @@ class ClientConnection {
         extensionPaths: getExtensionSearchPaths(),
         windowId: this._windowId,
         workspaceId: params?.workspaceId,
+        appLanguage: params?.appLanguage,
         profileId: params?.profileId,
         isDefaultProfile: params?.isDefaultProfile,
         isTrusted: params?.isTrusted === true,
         environmentVariableCollections: Array.isArray(params?.environmentVariableCollections) ? params.environmentVariableCollections : [],
         workspaceFolders: Array.isArray(params?.workspaceFolders) ? params.workspaceFolders : [],
+        workspaceRoots: Array.isArray(params?.workspaceRoots)
+          ? params.workspaceRoots.map(({ uri, name }) => ({ uri, name })) : undefined,
         workspaceFolderNames: Array.isArray(params?.workspaceFolderNames)
           ? params.workspaceFolderNames.map(name => typeof name === 'string' ? name : undefined) : undefined,
         workspaceName: typeof params?.workspaceName === 'string' ? params.workspaceName : undefined,
@@ -570,6 +582,7 @@ class ClientConnection {
   }
 
   _forwardToExtHost(id, msg) {
+    if (msg.type === 'sidex:secret-result') return;
     // Request numbers start at 1 in every window. Allocate them per worker
     // and translate back only in the socket that initiated the call.
     if (id !== undefined) {
@@ -747,6 +760,14 @@ async function main() {
 
   process.on('SIGTERM', shutdown);
   process.on('SIGINT', shutdown);
+  if (process.env.SIDEX_SECRET_PIPE === '1') {
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      try {
+        const child = hostManager._sharedEntry?.child;
+        if (child?.connected) child.send({ type: 'sidex:secret-result', result: JSON.parse(line) }, () => {});
+      } catch { /* Never log secret data. The worker times out if disconnected. */ }
+    });
+  }
   process.stdin.resume();
   process.stdin.on('end', shutdown);
 }

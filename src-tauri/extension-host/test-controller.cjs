@@ -1,5 +1,8 @@
 'use strict';
 
+// Debug launches pass a reference to a live run, never the run's callbacks.
+const runReferences = new WeakMap();
+
 function range(r) {
   return r
     ? {
@@ -318,6 +321,7 @@ function install(api, { register, emit, next, currentWindow, request }) {
           emit('testOutput', { ...common, output, location: location(loc), testId: item && itemPath(item) });
         }
       };
+      runReferences.set(run, { windowId, runId, taskId });
       retained.set(taskId, {
         ...common,
         async details(coverageId, testId, token) {
@@ -333,6 +337,7 @@ function install(api, { register, emit, next, currentWindow, request }) {
         },
         dispose() {
           if (!retained.delete(taskId)) return;
+          runReferences.delete(run);
           reports.clear();
           removed.fire();
           removed.dispose();
@@ -484,4 +489,8 @@ function install(api, { register, emit, next, currentWindow, request }) {
     state.end?.();
   }
 }
-module.exports = { install };
+function debugReference(run, windowId) {
+  const value = runReferences.get(run);
+  if (value && value.windowId === windowId) return { runId: value.runId, taskId: value.taskId };
+}
+module.exports = { install, debugReference };

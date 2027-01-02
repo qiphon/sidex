@@ -127,3 +127,73 @@
 .sidex-chat-resize-ne { top: 0; right: 0; cursor: nesw-resize; }
 .sidex-chat-resize-se { bottom: 0; right: 0; cursor: nwse-resize; }
 .sidex-chat-resize-nw, .sidex-chat-resize-sw, .sidex-chat-resize-ne, .sidex-chat-resize-se { width: 12px; height: 12px; }
+
+/* Extension conversation shares this window's existing chat surface. */
+.monaco-workbench .sidex-chat-floating.sc-show-participant > .part.sidex,
+.sidex-chat-floating.sc-show-participant .sidex-chat-title { display: none; }
+.sc-participant {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	min-height: 0;
+	font-size: var(--vscode-font-size, 13px);
+	line-height: 1.5;
+	overflow-wrap: anywhere;
+}
+.sc-participant-head, .sc-participant form, .sc-participant-actions {
+	display: flex;
+	gap: 8px;
+	align-items: center;
+}
+.sc-participant-head, .sc-participant form { padding: 10px 14px; }
+.sc-participant-head {
+	border-bottom: 1px solid var(--vscode-widget-border, var(--vscode-panel-border));
+	flex-wrap: wrap;
+}
+.sc-participant-head span, .sc-participant-hint, .sc-participant-status { color: var(--vscode-descriptionForeground); }
+.sc-participant-head button { margin-left: auto; }
+.sc-participant button {
+	cursor: pointer;
+	padding: 4px 9px;
+	border-radius: 4px;
+	border: 1px solid var(--vscode-contrastBorder, transparent);
+	font: inherit;
+	color: var(--vscode-button-secondaryForeground);
+	background: var(--vscode-button-secondaryBackground);
+}
+.sc-participant button:hover { background: var(--vscode-button-secondaryHoverBackground); }
+.sc-participant button:disabled { cursor: default; opacity: .6; }
+.sc-participant-log { padding: 0 14px 12px; min-height: 0; overflow: auto; flex: 1; }
+.sc-participant-question {
+	padding: 10px;
+	border-radius: 6px;
+	background: var(--vscode-textBlockQuote-background);
+	white-space: pre-wrap;
+}
+.sc-participant-log ul { padding-left: 1em; }
+.sc-participant-log details summary { cursor: pointer; }
+.sc-participant-log pre { overflow-x: auto; padding: 8px; background: var(--vscode-textCodeBlock-background); }
+.sc-participant .sc-participant-link, .sc-participant .sc-participant-link:hover {
+	color: var(--vscode-textLink-foreground);
+	background: transparent;
+	padding: 2px;
+	text-align: left;
+}
+.sc-participant .sc-participant-link:hover { text-decoration: underline; }
+.sc-participant-error { color: var(--vscode-errorForeground); }
+.sc-participant-actions { margin-top: 9px; flex-wrap: wrap; }
+.sc-participant-status { padding: 0 14px; }
+.sc-participant form textarea {
+	font: inherit;
+	flex: 1;
+	min-width: 0;
+	padding: 8px;
+	resize: vertical;
+	max-height: 150px;
+	border: 1px solid var(--vscode-input-border, var(--vscode-widget-border));
+	border-radius: 5px;
+	background: var(--vscode-input-background);
+	color: var(--vscode-input-foreground);
+}
+.sc-participant form button { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+.sc-participant form button:hover { background: var(--vscode-button-hoverBackground); }

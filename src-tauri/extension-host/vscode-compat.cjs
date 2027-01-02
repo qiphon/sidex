@@ -400,6 +400,40 @@ function asFileSystemError(error) {
   return new FileSystemError(error?.message ?? String(error), code);
 }
 
+// A trash request must never degrade to unlink/rm. Keep paths out of source
+// code and pass them to the platform's recycle service as data.
+async function moveToTrash(file, directory) {
+  const path = require('node:path');
+  if (!path.isAbsolute(file) || path.resolve(file) === path.parse(file).root) throw FileSystemError.NoPermissions(file);
+  let cmd, env;
+  if (process.platform === 'darwin') {
+    cmd = ['/usr/bin/osascript', '-l', 'JavaScript', '-e', [
+      'ObjC.import("Foundation");',
+      'function run(argv) {',
+      '  const url = $.NSURL.fileURLWithPath(argv[0]);',
+      '  if (!$.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError(url, null, null)) throw Error("Trash unavailable");',
+      '}'
+    ].join('\n'), file];
+  } else if (process.platform === 'win32') {
+    const method = directory ? 'DeleteDirectory' : 'DeleteFile';
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+    cmd = [path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      '-NoProfile', '-NonInteractive', '-Command',
+      "$ErrorActionPreference='Stop'; Add-Type -AssemblyName Microsoft.VisualBasic; " +
+      '[Microsoft.VisualBasic.FileIO.FileSystem]::' + method +
+      "($env:SIDEX_TRASH_ITEM, 'OnlyErrorDialogs', 'SendToRecycleBin', 'ThrowException')"];
+    env = { ...process.env, SIDEX_TRASH_ITEM: file };
+  } else {
+    cmd = ['/usr/bin/gio', 'trash', '--', file];
+  }
+  try {
+    const task = Bun.spawn({ cmd, env, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+    if (await task.exited === 0) return;
+  } catch { /* Missing platform tools are not permission to delete. */ }
+  throw FileSystemError.Unavailable('Unable to move item to trash');
+}
+
+
 function createLocalFileSystem() {
   const fs = require('node:fs/promises');
   const path = require('node:path');
@@ -450,15 +484,19 @@ function createLocalFileSystem() {
     },
     async createDirectory(uri) { await fs.mkdir(uri.fsPath, { recursive: true }); },
     readFile: uri => fs.readFile(uri.fsPath),
-    async writeFile(uri, bytes) {
+    async writeFile(uri, bytes, options) {
       await fs.mkdir(path.dirname(uri.fsPath), { recursive: true });
-      await fs.writeFile(uri.fsPath, bytes);
+      await fs.writeFile(uri.fsPath, bytes, { flag: options?.overwrite === false ? 'wx' : 'w' });
     },
     async delete(uri, options) {
-      // No native trash bridge yet. Never silently turn a trash request into a permanent delete.
-      if (options?.useTrash) throw FileSystemError.Unavailable('Trash is unavailable');
       const file = uri.fsPath;
       const info = await fs.lstat(file);
+      if (options?.useTrash) {
+        if (info.isDirectory() && !options.recursive && (await fs.readdir(file)).length) {
+          throw FileSystemError.NoPermissions('Directory is not empty');
+        }
+        return moveToTrash(file, info.isDirectory());
+      }
       if (!info.isDirectory()) await fs.unlink(file);
       else if (options?.recursive) await fs.rm(file, { recursive: true });
       else await fs.rmdir(file);
@@ -472,9 +510,20 @@ function createLocalFileSystem() {
 function installNotebooks(api, host) {
   const { workspace, window, EventEmitter, NotebookRange, Uri } = api;
   const serializers = new Map();
-  const documents = new Map();
-  const editors = new Map();
-  const pending = new Map();
+  // A worker can serve multiple workbenches editing independent buffers of the same URI.
+  const windows = new Map();
+  function scope() {
+    const id = host._contextStorage.windowId;
+    if (!windows.has(id)) windows.set(id, { id, documents: new Map(), editors: new Map(), pending: new Map() });
+    return windows.get(id);
+  }
+  host._forgetNotebookWindow = id => {
+    const state = windows.get(id);
+    if (!state) return;
+    state.closed = true;
+    for (const key of state.documents.keys()) closeNotebook(key, state);
+    windows.delete(id);
+  };
   let nextId = 0;
   function event(target, name) {
     const emitter = new EventEmitter();
@@ -490,9 +539,9 @@ function installNotebooks(api, host) {
   const focused = event(window, 'onDidChangeActiveNotebookEditor');
   const selection = event(window, 'onDidChangeNotebookEditorSelection');
   const ranges = event(window, 'onDidChangeNotebookEditorVisibleRanges');
-  Object.defineProperty(workspace, 'notebookDocuments', { enumerable: true, get: () => [...documents.values()].map(entry => entry.doc) });
-  Object.defineProperty(window, 'visibleNotebookEditors', { enumerable: true, get: () => [...editors.values()] });
-  window.activeNotebookEditor = undefined;
+  Object.defineProperty(workspace, 'notebookDocuments', { enumerable: true, get: () => [...scope().documents.values()].map(entry => entry.doc) });
+  Object.defineProperty(window, 'visibleNotebookEditors', { enumerable: true, get: () => [...scope().editors.values()] });
+  Object.defineProperty(window, 'activeNotebookEditor', { enumerable: true, get: () => scope().active });
 
   workspace.registerNotebookSerializer = (type, serializer, options) => {
     if (serializers.has(type)) throw new Error('Duplicate notebook serializer: ' + type);
@@ -502,9 +551,12 @@ function installNotebooks(api, host) {
       dispose() {
         if (serializers.get(type) !== entry) return;
         serializers.delete(type);
-        for (const [key, { doc }] of documents) {
-          if (doc.notebookType !== type) continue;
-          closeNotebook(key);
+        for (const state of windows.values()) {
+          host._contextStorage.run(state.id, () => {
+            for (const [key, { doc }] of state.documents) {
+              if (doc.notebookType === type) closeNotebook(key, state);
+            }
+          });
         }
       }
     };
@@ -523,6 +575,7 @@ function installNotebooks(api, host) {
   }
 
   async function load(uri, type, data) {
+    const state = scope();
     const key = uri.toString();
     const token = new api.CancellationTokenSource();
     let original;
@@ -533,6 +586,7 @@ function installNotebooks(api, host) {
       data = await entry.serializer.deserializeNotebook(Uint8Array.from(original), token.token);
       if (serializers.get(type) !== entry) throw new Error('Notebook serializer was disposed');
     }
+    if (state.closed) throw new api.CancellationError();
     const cells = [];
     const doc = {
       uri,
@@ -595,7 +649,7 @@ function installNotebooks(api, host) {
     };
     function makeCell(item) {
       const id = new Uri('vscode-notebook-cell', uri.authority, uri.path, '', String(++nextId)).toString();
-      host._storeDocument(id, { text: item.value, languageId: item.languageId, version: 1 });
+      host._storeDocument(id, { notebookWindow: state.id ?? '', text: item.value, languageId: item.languageId, version: 1 });
       const document = host._makeDocumentProxy(id);
       document.notebook = doc;
       document.save = () => doc.save();
@@ -613,31 +667,34 @@ function installNotebooks(api, host) {
       };
     }
     cells.push(...data.cells.map(makeCell));
-    documents.set(key, { doc, cells, makeCell, token });
+    state.documents.set(key, { doc, cells, makeCell, token });
     opened(doc);
     return doc;
   }
 
-  function closeNotebook(key) {
+  function closeNotebook(key, state = scope()) {
+    const { documents, editors } = state;
     const { doc, cells, token } = documents.get(key);
     documents.delete(key);
     doc.isClosed = true;
     token.cancel();
     token.dispose();
     for (const cell of cells) closeCell(cell);
-    if (editors.delete(doc)) visible(window.visibleNotebookEditors);
-    if (window.activeNotebookEditor?.document === doc) {
-      window.activeNotebookEditor = undefined;
+    host._workbench?.closeNotebookEditor?.(editors.get(doc));
+    if (editors.delete(doc)) visible([...editors.values()]);
+    if (state.active?.document === doc) {
+      state.active = undefined;
       focused(undefined);
     }
     closed(doc);
   }
   host._closeWorkbenchNotebook = key => {
-    if (documents.get(key)?.desktop) closeNotebook(key);
+    if (scope().documents.get(key)?.desktop) closeNotebook(key);
   };
 
   // Reuse the standard notebook document, events and cell document proxies for desktop executions.
   host._openWorkbenchNotebook = async (raw, type, data) => {
+    const { documents } = scope();
     const uri = Uri.parse(raw);
     const entry = documents.get(uri.toString());
     if (entry?.doc.isDirty && !entry.desktop) throw new Error('Save notebook edits before executing');
@@ -648,8 +705,10 @@ function installNotebooks(api, host) {
     }
     if (entry) closeNotebook(uri.toString());
     const doc = await load(uri, type, data);
-    documents.get(uri.toString()).desktop = true;
-    await window.showNotebookDocument(doc);
+    const entryAfterLoad = documents.get(uri.toString());
+    if (entryAfterLoad?.doc !== doc) throw new api.CancellationError();
+    entryAfterLoad.desktop = true;
+    show(doc, {});
     return doc;
   };
   function cellChanged(cell, data, dirty = true) {
@@ -666,7 +725,7 @@ function installNotebooks(api, host) {
   host._notebookExecutionChanged = cell => cellChanged(cell, { executionSummary: cell.executionSummary }, false);
   workspace.onDidChangeTextDocument(({ document, contentChanges }) => {
     if (!document.notebook || !contentChanges.length) return;
-    const entry = documents.get(document.notebook.uri.toString());
+    const entry = scope().documents.get(document.notebook.uri.toString());
     const cell = entry?.cells.find(item => item.document === document);
     if (cell) cellChanged(cell, { document });
   });
@@ -674,6 +733,7 @@ function installNotebooks(api, host) {
   workspace.openNotebookDocument = async (arg, content) => {
     if (typeof arg === 'string')
       return load(Uri.parse('untitled:/Untitled-' + ++nextId), arg, content || new api.NotebookData([]));
+    const { documents, pending } = scope();
     const key = arg.toString();
     if (documents.has(key)) return documents.get(key).doc;
     if (pending.has(key)) return pending.get(key);
@@ -701,7 +761,18 @@ function installNotebooks(api, host) {
   };
 
   window.showNotebookDocument = async (doc, options = {}) => {
-    if (documents.get(doc.uri.toString())?.doc !== doc) throw new Error('Unknown notebook');
+    const uri = doc.uri.toString();
+    const state = scope();
+    if (state.documents.get(uri)?.doc !== doc) throw new Error('Unknown notebook');
+    if (host._workbenchCommands && doc.uri.scheme === 'file' && doc.uri.path.endsWith('.ipynb')) {
+      const opened = await host._requestWorkbench('showNotebookDocument', { uri, options, windowId: state.id }, 120000);
+      if (opened !== true || doc.isClosed) throw new Error('Notebook opening cancelled');
+    }
+    return show(doc, options);
+  };
+  function show(doc, options) {
+    const state = scope();
+    const { editors } = state;
     if (!editors.has(doc)) {
       let selections = [new NotebookRange(0, 0)];
       const editor = {
@@ -734,18 +805,20 @@ function installNotebooks(api, host) {
       visible(window.visibleNotebookEditors);
     }
     const editor = editors.get(doc);
+    if (options.viewColumn !== undefined) editor.viewColumn = options.viewColumn;
     if (options.selections) editor.selections = options.selections;
     if (!options.preserveFocus && window.activeNotebookEditor !== editor) {
-      window.activeNotebookEditor = editor;
+      state.active = editor;
       focused(editor);
     }
     return editor;
-  };
+  }
 
   const applyText = workspace.applyEdit;
-  workspace.applyEdit = async edit => {
+  workspace.applyEdit = async (edit, metadata) => {
+    const { documents } = scope();
     const entries = edit?._edits || [];
-    if (!entries.some(e => e.newCells)) return applyText(edit);
+    if (!entries.some(e => e.newCells)) return applyText(edit, metadata);
     if (!entries.every(e => e.newCells && documents.has(e.uri.toString()))) return false;
     const sizes = new Map();
     for (const e of entries) {
@@ -785,7 +858,7 @@ function installNotebooks(api, host) {
   };
   const saveText = workspace.save;
   workspace.save = async uri => {
-    const entry = documents.get(uri.toString());
+    const entry = scope().documents.get(uri.toString());
     return entry ? ((await entry.doc.save()) ? uri : undefined) : saveText(uri);
   };
 }
@@ -835,6 +908,28 @@ function installFileSystems({ workspace, FileSystemError, EventEmitter, FileChan
   workspace.createFileSystemWatcher = (pattern, ignoreCreateEvents = false, ignoreChangeEvents = false, ignoreDeleteEvents = false) => {
     const flags = { ignoreCreateEvents, ignoreChangeEvents, ignoreDeleteEvents };
     const base = pattern.baseUri;
+    if (typeof pattern === 'string' && host._contextStorage.workspaceInfo?.roots) {
+      const roots = workspace.workspaceFolders ?? [];
+      const args = [ignoreCreateEvents, ignoreChangeEvents, ignoreDeleteEvents];
+      const children = roots.filter(folder => folder.uri.scheme !== 'file').map(folder =>
+        workspace.createFileSystemWatcher({ baseUri: folder.uri, pattern }, ...args));
+      if (roots.some(folder => folder.uri.scheme === 'file')) children.push(watchFiles(pattern, ...args));
+      const create = new EventEmitter(), change = new EventEmitter(), remove = new EventEmitter();
+      for (const child of children) {
+        child.onDidCreate(uri => create.fire(uri));
+        child.onDidChange(uri => change.fire(uri));
+        child.onDidDelete(uri => remove.fire(uri));
+      }
+      return {
+        ...flags, onDidCreate: create.event, onDidChange: change.event, onDidDelete: remove.event,
+        dispose() {
+          for (const child of children.splice(0)) child.dispose();
+          create.dispose();
+          change.dispose();
+          remove.dispose();
+        }
+      };
+    }
     if (!base || base.scheme === 'file') {
       return Object.assign(watchFiles(pattern, ignoreCreateEvents, ignoreChangeEvents, ignoreDeleteEvents), flags);
     }
@@ -882,6 +977,102 @@ function installFileSystems({ workspace, FileSystemError, EventEmitter, FileChan
       }
     };
   };
+  async function transfer(source, destination, move, options) {
+    for (const scheme of new Set([source.scheme, destination.scheme])) {
+      if (scheme !== 'file' && !providers.has(scheme)) await activate(scheme);
+      if (writable(scheme) === undefined) throw FileSystemError.Unavailable(scheme);
+    }
+    if (!writable(destination.scheme) || (move && !writable(source.scheme))) throw FileSystemError.NoPermissions();
+    const path = require('node:path').posix;
+    const isRoot = uri => {
+      const normalized = path.normalize(uri.path).replace(/\/$/, '');
+      if (!normalized || normalized === '.' || normalized === '..' || /^\/?[a-z]:$/i.test(normalized)) return true;
+      if (uri.scheme !== 'file') return false;
+      const native = require('node:path');
+      const resolved = native.resolve(uri.fsPath);
+      return resolved === native.parse(resolved).root;
+    };
+    if (move && isRoot(source)) throw FileSystemError.NoPermissions(source);
+    if (isRoot(destination)) throw FileSystemError.NoPermissions(destination);
+    const drive = uri => uri.scheme === 'file' ? local : providers.get(uri.scheme).provider;
+    const from = drive(source), to = drive(destination);
+    if (!to.rename || !to.delete || (move && !from.delete)) throw FileSystemError.Unavailable('Provider lacks file operations');
+    const dest = destination.with({ path: path.normalize(destination.path).replace(/\/$/, '') });
+    if (source.scheme === dest.scheme && source.authority === dest.authority) {
+      const key = value => providers.get(source.scheme)?.options.isCaseSensitive ? value : value.toLowerCase();
+      const relative = path.relative(key(source.path), key(dest.path));
+      if (!relative) return;
+      if (!relative.startsWith('../') && relative !== '..') throw FileSystemError.NoPermissions(dest);
+    }
+    async function infoIfPresent(uri, provider = to) {
+      try { return await provider.stat(uri); }
+      catch (error) {
+        if (asFileSystemError(error).code !== 'FileNotFound') throw error;
+      }
+    }
+    const sourceInfo = await from.stat(source);
+    if (!options?.overwrite && await infoIfPresent(dest)) throw FileSystemError.FileExists(dest);
+    const parent = dirname(dest);
+    if (to === local) await local.createDirectory(parent);
+    else await mkdirp(to, parent);
+    const child = (dir, name) => dir.with({ path: path.join(dir.path, name) });
+    async function clone(src, target, info, restore = false) {
+      const reader = restore ? to : from;
+      const writer = restore ? from : to;
+      const existing = restore && await infoIfPresent(target, writer);
+      if (existing && existing.type !== info.type) throw FileSystemError.FileExists(target);
+      // Never dereference a provider's symlinks outside the tree or
+      // materialize child paths containing traversal segments.
+      if (info.type & 64) throw FileSystemError.Unavailable('Cannot transfer symbolic links');
+      if (info.type & 2) {
+        if (!existing) await writer.createDirectory(target);
+        for (const [name] of await reader.readDirectory(src)) {
+          if (typeof name !== 'string' || !name || name === '.' || name === '..' || /[/\\\0]/.test(name) ||
+              (process.platform === 'win32' && target.scheme === 'file' && name.includes(':'))) {
+            throw FileSystemError.NoPermissions(src);
+          }
+          const item = child(src, name);
+          await clone(item, child(target, name), await reader.stat(item), restore);
+        }
+      } else if (!existing) {
+        const content = await reader.readFile(src);
+        await writer.writeFile(target, Uint8Array.from(content), { create: true, overwrite: false });
+      }
+    }
+
+    // Stage in the destination provider so publishing and restoring need
+    // only a provider-local rename. The original survives a failed copy.
+    const temp = child(parent, '.sidex-' + crypto.randomUUID());
+    const backup = child(parent, '.sidex-' + crypto.randomUUID());
+    const rename = (a, b) => to.rename(a, b, { overwrite: false });
+    const remove = (provider, uri) => provider.delete(uri, { recursive: true });
+    let saved = false, published = false;
+    try {
+      await clone(source, temp, sourceInfo);
+      if (options?.overwrite && await infoIfPresent(dest)) {
+        await rename(dest, backup);
+        saved = true;
+      }
+      await rename(temp, dest);
+      published = true;
+      if (move) await remove(from, source);
+    } catch (error) {
+      try {
+        if (published) await rename(dest, temp);
+        if (saved) await rename(backup, dest);
+        // Source deletion may have partially succeeded. Restore only the
+        // missing children and retain the recovery copy if restoration fails.
+        if (published) await clone(temp, source, sourceInfo, true);
+        if (await infoIfPresent(temp)) await remove(to, temp);
+      } catch (rollback) {
+        throw FileSystemError.Unavailable('Transfer rollback failed at ' + temp.toString() + ': ' + rollback.message);
+      }
+      throw error;
+    }
+    if (saved) await remove(to, backup);
+  }
+
+
   workspace.fs = { isWritableFileSystem: writable };
   for (const method of [
     'readDirectory',
@@ -895,11 +1086,12 @@ function installFileSystems({ workspace, FileSystemError, EventEmitter, FileChan
   ]) {
     async function run(uri, args) {
       if ((method === 'rename' || method === 'copy') && args[0].scheme !== uri.scheme) {
-        throw FileSystemError.Unavailable('Cross-provider operation: ' + method);
+        return transfer(uri, args[0], method === 'rename', args[1]);
       }
       if (uri.scheme === 'file') return local[method](uri, ...args);
       if (!providers.has(uri.scheme)) await activate(uri.scheme);
       const provider = providers.get(uri.scheme)?.provider;
+      if (method === 'copy' && provider && !provider.copy) return transfer(uri, args[0], false, args[1]);
       if (!provider?.[method]) throw FileSystemError.Unavailable(uri.scheme + ': ' + method);
       if (!writable(uri.scheme) && !['readDirectory', 'readFile', 'stat'].includes(method))
         throw FileSystemError.NoPermissions(uri.scheme);
@@ -908,6 +1100,9 @@ function installFileSystems({ workspace, FileSystemError, EventEmitter, FileChan
         if (provider.stat && provider.createDirectory) await mkdirp(provider, dirname(uri));
         args[1] = { create: true, overwrite: true };
       }
+      // FileSystemProvider.delete has no trash contract. A provider that
+      // ignores an extra useTrash flag would irreversibly erase the resource.
+      if (method === 'delete' && args[0]?.useTrash) throw FileSystemError.Unavailable('Trash unavailable for ' + uri.scheme);
       if (method === 'delete') args[0] = { recursive: false, ...args[0] };
       if (method === 'rename' || method === 'copy') args[1] = { overwrite: false, ...args[1] };
       const result = await provider[method](uri, ...args);

@@ -294,11 +294,20 @@ impl SecretStorage {
     }
 
     pub fn set(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        self.write_secret(key, value, false)
+    }
+
+    fn write_secret(
+        &self,
+        key: &str,
+        value: &str,
+        require_keyring: bool,
+    ) -> Result<(), StorageError> {
         let mut access = self.access.lock();
         let fallback = if self.use_keyring {
             match with_keyring(|| keyring_entry(key)?.set_password(value)) {
                 Ok(()) => None,
-                Err(err) if cfg!(target_os = "macos") => return Err(err.into()),
+                Err(err) if require_keyring || cfg!(target_os = "macos") => return Err(err.into()),
                 Err(_) => Some(value.as_bytes()),
             }
         } else {
@@ -324,12 +333,61 @@ impl SecretStorage {
         Ok(())
     }
 
+    /// Private supervisor RPC. Namespaces are constructed here, never supplied
+    /// by a plugin. Neither failures nor successful mutations echo credentials.
+    pub fn extension_request(&self, request: &serde_json::Value) -> serde_json::Value {
+        use serde_json::{json, Value};
+        let run = || -> Result<Value, StorageError> {
+            let extension = request["extension"].as_str().ok_or(StorageError::Missing)?;
+            let prefix = format!("extension:{}:", json!([request["profile"], extension]));
+            if request["operation"] == "keys" {
+                let names: Vec<String> = self
+                    .keys()?
+                    .iter()
+                    .filter_map(|slot| slot.strip_prefix(&prefix).map(str::to_owned))
+                    .collect();
+                return Ok(json!(names));
+            }
+            let key = request["key"].as_str().ok_or(StorageError::Missing)?;
+            let slot = format!("{prefix}{key}");
+            match request["operation"].as_str() {
+                Some("get") => Ok(json!(self.get(&slot)?)),
+                Some("set") => {
+                    let value = request["value"].as_str().ok_or(StorageError::Missing)?;
+                    self.write_secret(&slot, value, true)?;
+                    Ok(Value::Null)
+                }
+                Some("delete") => {
+                    let exists = self.has(&slot)?;
+                    if exists {
+                        self.delete_with(&slot, true, || {
+                            keyring_entry(&slot)?.delete_credential()
+                        })?;
+                    }
+                    Ok(json!(exists))
+                }
+                _ => Err(StorageError::Missing),
+            }
+        };
+        let result = run();
+        json!({"id":request["id"], "ok":result.is_ok(), "value":result.ok()})
+    }
+
     pub fn delete(&self, key: &str) -> Result<(), StorageError> {
+        self.delete_with(key, false, || keyring_entry(key)?.delete_credential())
+    }
+
+    fn delete_with(
+        &self,
+        key: &str,
+        require_keyring: bool,
+        remove: impl FnOnce() -> keyring::Result<()>,
+    ) -> Result<(), StorageError> {
         let mut access = self.access.lock();
         if self.use_keyring && self.has(key)? && self.get_plain(key)?.is_none() {
-            match with_keyring(|| keyring_entry(key)?.delete_credential()) {
+            match with_keyring(remove) {
                 Ok(()) | Err(keyring::Error::NoEntry) => {}
-                Err(err) if cfg!(target_os = "macos") => return Err(err.into()),
+                Err(err) if require_keyring || cfg!(target_os = "macos") => return Err(err.into()),
                 Err(_) => {}
             }
         }
@@ -487,6 +545,23 @@ mod access_tests {
             .execute("INSERT INTO secret_index VALUES (?1, NULL, 1)", [API])
             .unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn failed_extension_deletion_preserves_the_keychain_index() {
+        let (_dir, store) = indexed();
+        assert!(store
+            .delete_with(API, true, || {
+                Err(keyring::Error::NoStorageAccess(Box::new(
+                    std::io::Error::other("locked"),
+                )))
+            })
+            .is_err());
+        assert!(store.has(API).unwrap());
+        store
+            .delete_with(API, true, || Err(keyring::Error::NoEntry))
+            .unwrap();
+        assert!(!store.has(API).unwrap());
     }
 
     #[test]
@@ -832,5 +907,44 @@ mod access_tests {
                 .as_deref(),
             Some("existing fallback")
         );
+    }
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extension_operations_survive_reopen_and_cannot_access_other_namespaces() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("state");
+        let store = SecretStorage::open_without_keyring(db.clone()).unwrap();
+        store.set_plain("provider", "private").unwrap();
+        let mut request = json!({"id":"1", "operation":"set", "profile":null, "extension":"test.foo", "key":"provider", "value":"line\n秘密"});
+        assert_eq!(store.extension_request(&request)["ok"], true);
+        assert_eq!(store.get("provider").unwrap().as_deref(), Some("private"));
+        drop(store);
+        let store = SecretStorage::open_without_keyring(db).unwrap();
+        request["operation"] = json!("get");
+        assert_eq!(store.extension_request(&request)["value"], "line\n秘密");
+        request["profile"] = json!("second");
+        assert_eq!(store.extension_request(&request)["value"], json!(null));
+        request["profile"] = json!(null);
+        request["operation"] = json!("keys");
+        request["extension"] = json!("test.fo");
+        assert_eq!(store.extension_request(&request)["value"], json!([]));
+        request["extension"] = json!("test.foo");
+        assert_eq!(
+            store.extension_request(&request)["value"],
+            json!(["provider"])
+        );
+        request["operation"] = json!("delete");
+        assert_eq!(store.extension_request(&request)["ok"], true);
+        request["operation"] = json!("get");
+        assert_eq!(store.extension_request(&request)["value"], json!(null));
+        request["operation"] = json!("set");
+        request["extension"] = json!(null);
+        assert_eq!(store.extension_request(&request)["ok"], false);
     }
 }

@@ -41,3 +41,4 @@
 .sidex-notebook .cell-status .right { margin-left: auto; }
 .sidex-notebook .cell-status button { margin: 0; padding: 2px 6px; color: var(--vscode-editor-foreground); background: transparent; }
 .sidex-notebook .cell-status button:hover { background: var(--vscode-toolbar-hoverBackground); }
+.sidex-notebook .notebook-output { width: 100%; border: 0; }

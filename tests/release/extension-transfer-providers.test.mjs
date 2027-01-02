@@ -25,6 +25,9 @@ function isolated(run) {
 }
 
 apiCase([
+  'DocumentDropEditProviderMetadata.providedDropEditKinds', 'DocumentDropEditProviderMetadata.dropMimeTypes',
+  'DocumentPasteProviderMetadata.providedPasteEditKinds', 'DocumentPasteProviderMetadata.copyMimeTypes',
+  'DocumentPasteProviderMetadata.pasteMimeTypes',
   'DocumentPasteEditProvider.prepareDocumentPaste', 'DocumentPasteEditProvider.provideDocumentPasteEdits',
   'DocumentPasteEditProvider.resolveDocumentPasteEdit', 'DocumentPasteEditContext.only',
   'DocumentPasteEditContext.triggerKind', 'DocumentPasteTriggerKind.PasteAs', 'DocumentPasteEdit.kind',
@@ -125,6 +128,11 @@ apiCase([
     registerDesktopLanguageProvider(kind, entry, features, request));
   const [paste] = features.documentPasteEditProvider.ordered(model);
   const [drop] = features.documentDropEditProvider.ordered(model);
+  assert.deepEqual(drop.dropMimeTypes, ['image/*']);
+  assert.deepEqual(paste.copyMimeTypes, [mime]);
+  assert.deepEqual(paste.pasteMimeTypes, [mime]);
+  assert.equal(drop.providedDropEditKinds[0].value, kind.value);
+  assert.equal(paste.providedPasteEditKinds[0].value, kind.value);
   const ranges = [{ startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 5 }];
   const clipboard = new VSDataTransfer();
   clipboard.append('text/plain', createStringDataTransferItem('copy'));

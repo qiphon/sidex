@@ -1,47 +1,68 @@
-// Audited end-to-end limitations. Remove an entry only when its specific
-// scenario passes through the desktop bridge, beyond the basic API tests.
-const findings = [
-  ['policy', ['TelemetryLogger.logUsage', 'TelemetryLogger.logError', 'TelemetryLogger.logError#2',
-    'TelemetrySender.sendEventData', 'TelemetrySender.sendErrorData', 'TelemetrySender.flush'],
-    'SideX 始终关闭遥测。验证记录和释放时都没有调用发送器，保留此隐私策略。'],
-  ['partial', ['workspace.openNotebookDocument', 'NotebookDocument.isClosed', 'NotebookController.createNotebookCellExecution'],
-    '多个窗口打开同一 URI 时，宿主按 URI 缓存 Notebook。两个窗口的未保存内容不同，可能影响原文档的存活状态和执行队列。'],
-  ['partial', ['notebooks.createRendererMessaging', 'NotebookRendererMessaging.onDidReceiveMessage', 'NotebookRendererMessaging.postMessage'],
-    '已检查渲染器归属和消息权限。内置 Notebook 查看器尚未加载第三方渲染器，没有接收者时发送返回 false。待验证双向消息和指定编辑器路由。'],
-  ['partial', ['window.registerCustomEditorProvider', 'CustomEditorProvider.backupCustomDocument'],
-    '可从命令面板打开扩展编辑器，已验证撤销、重做、保存、另存为和还原。有工作区存储时，修改后静置一秒会请求备份。尚未验证重启后自动重开和恢复。'],
-  ['partial', ['FileSystem.copy', 'FileSystem.rename'],
-    '仍需验证跨文件系统提供器的复制、移动和失败回滚。'],
-  ['partial', ['FileSystem.delete'],
-    '本地文件尚未接入系统回收站。请求 useTrash 时返回不可用，禁止降级为永久删除。'],
-  ['partial', ['workspace.updateWorkspaceFolders'],
-    '只支持编辑本地文件夹列表。已验证混合远程根目录拒绝修改。'],
-  ['partial', ['SecretStorage.get', 'SecretStorage.store', 'SecretStorage.delete', 'SecretStorage.keys'],
-    '当前 Bun 扩展宿主只在内存中保管扩展的 SecretStorage。重启后的安全持久化需要单独验证。'],
-  ['partial', ['chat.createChatParticipant', 'ChatResponseStream.markdown', 'ChatResponseStream.filetree', 'ChatResponseStream.anchor'],
-    '通过命令面板选择扩展和模型，分段响应以文本汇总展示。与主聊天面板的富文本显示、链接跳转和内联文件树仍有差距。'],
-  ['partial', ['TreeDragAndDropController.handleDrag', 'TreeDragAndDropController.handleDrop'],
-    '已接入树视图文本和 text/uri-list 拖放。拖入本地文件时读取文件对象内容仍待支持。']
+// Retain the original gaps as independent regression checks. Baseline method
+// coverage alone cannot close one of these findings. Each API must be named
+// by the scenario that ran successfully in this invocation.
+const regressions = [
+  [['workspace.openNotebookDocument', 'NotebookDocument.isClosed'], 'Notebook documents, selectors',
+    '同一 URI 在不同窗口分别维护未保存的单元格、文档和关闭状态。'],
+  [['NotebookController.createNotebookCellExecution'], 'Simultaneous notebook executions',
+    '两个窗口同时运行同一 Notebook，可以分别中断执行和释放控制器。'],
+  [['notebooks.createRendererMessaging', 'NotebookRendererMessaging.onDidReceiveMessage', 'NotebookRendererMessaging.postMessage'],
+    'Only declared notebook renderer entrypoints',
+    '只加载已声明的渲染器，双向消息按窗口和编辑器路由。关闭视图会解除绑定。'],
+  [['window.registerCustomEditorProvider', 'CustomEditorProvider.backupCustomDocument'], 'reopening a saved editor layout',
+    '恢复编辑器布局时按所有者和资源绑定原面板。两个独立宿主验证了工作区备份的写入和恢复。'],
+  [['FileSystem.copy', 'FileSystem.rename'], 'cross-provider staging rolls back',
+    '跨文件系统复制或移动时先暂存内容，覆盖和删除失败后尝试恢复原数据。'],
+  [['FileSystem.delete'], 'trash routes a literal path',
+    '本地回收站操作使用平台服务，失败时拒绝永久删除。Linux 实测，macOS 和 Windows 验证调用参数。'],
+  [['workspace.updateWorkspaceFolders'], 'mixed workspace snapshots',
+    '本地和远程工作区根目录保留 URI、顺序和名称。过时的修改请求会被拒绝。'],
+  [['SecretStorage.get', 'SecretStorage.store', 'SecretStorage.delete', 'SecretStorage.keys'], 'native secret requests',
+    '桌面宿主通过私有管道访问原生钥匙串，按扩展和配置档案隔离。自动测试使用替代存储，不读取个人钥匙串。'],
+  [['chat.createChatParticipant', 'ChatResponseStream.markdown', 'ChatResponseStream.filetree', 'ChatResponseStream.anchor'],
+    'Participant rich parts',
+    '浮动聊天按顺序展示 Markdown、文件树和可跳转链接，并处理按钮、后续操作与过滤提示。'],
+  [['TreeDragAndDropController.handleDrag', 'TreeDragAndDropController.handleDrop'], 'Tree drag and drop preserves',
+    '多文件拖放保留同类型的各个文件，按需读取字节，传递完成后释放临时句柄。']
 ];
+const telemetry = ['TelemetryLogger.logUsage', 'TelemetryLogger.logError', 'TelemetryLogger.logError#2',
+  'TelemetrySender.sendEventData', 'TelemetrySender.sendErrorData', 'TelemetrySender.flush'];
 
 export function annotate(result) {
   const cases = new Map(result.cases.map(row => [row.id, row]));
-  for (const [kind, ids, detail] of findings) {
+  const get = id => {
+    if (!cases.has(id)) throw Error('Unknown finding ' + id);
+    return cases.get(id);
+  };
+  for (const id of telemetry) {
+    get(id).limitation = { kind:'policy', detail:'SideX 始终关闭遥测。记录和释放时都不会调用发送器。' };
+  }
+  for (const [ids, scenario, detail] of regressions) {
     for (const id of ids) {
-      const row = cases.get(id);
-      if (!row) throw Error('Unknown finding ' + id);
-      row.limitation = { kind, detail };
+      const row = get(id);
+      row.limitation = row.evidence.some(test => test.startsWith(scenario))
+        ? { kind:'resolved', detail }
+        : { kind:'partial', detail:'本次缺少针对以下场景的回归证据。' + detail };
     }
   }
-  const total = rows => ({ total: rows.length, tested: rows.filter(row => row.evidence.length).length });
-  const functions = result.cases.filter(row => row.kind === 'function');
-  const methods = result.cases.filter(row => row.owner === 'class' && row.kind === 'method');
-  const callbacks = result.cases.filter(row => row.owner === 'interface' && row.kind === 'method');
-  result.summary.functions = total(functions);
-  result.summary.classMethods = total(methods);
-  result.summary.interfaceMethods = total(callbacks);
-  result.summary.partial = result.cases.filter(row => row.limitation?.kind === 'partial').length;
-  result.summary.policy = result.cases.filter(row => row.limitation?.kind === 'policy').length;
-  const missing = [...functions, ...methods, ...callbacks].filter(row => !row.evidence.length);
+  const groups = {
+    functions: row => row.kind === 'function',
+    classMethods: row => row.kind === 'method' && row.owner === 'class',
+    interfaceMethods: row => row.kind === 'method' && row.owner === 'interface',
+    events: row => row.kind === 'event',
+    properties: row => row.kind === 'property',
+    constructors: row => row.kind === 'constructor',
+    constants: row => row.kind === 'constant'
+  };
+  const missing = [];
+  for (const [name, matches] of Object.entries(groups)) {
+    const rows = result.cases.filter(matches);
+    const uncovered = rows.filter(row => !row.evidence.length);
+    result.summary[name] = { total:rows.length, tested:rows.length - uncovered.length };
+    missing.push(...uncovered);
+  }
+  for (const kind of ['partial','resolved','policy']) {
+    result.summary[kind] = result.cases.filter(row => row.limitation?.kind === kind).length;
+  }
   if (missing.length) throw Error('Missing behavior assertions for ' + missing.map(row => row.id).join(', '));
 }

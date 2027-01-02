@@ -36,6 +36,7 @@ try {
   await writeReport(dir, data);
   console.log(JSON.stringify(data.summary, null, 2));
   console.log('API test report', join(dir, 'index.html'));
+  if (data.summary.partial) throw Error('Missing regression evidence for ' + data.summary.partial + ' previous gaps');
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

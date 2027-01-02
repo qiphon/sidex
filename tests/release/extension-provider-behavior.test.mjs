@@ -285,3 +285,144 @@ apiCase(['CodeLensProvider.provideCodeLenses', 'CodeLensProvider.resolveCodeLens
   assert.equal((await lensProvider.resolveCodeLens(model, item, CancellationToken.None)).command, undefined);
   assert.equal(count, 2);
 }));
+
+apiCase(['CodeActionKind.Empty','CodeActionKind.Refactor','CodeActionKind.RefactorExtract','CodeActionKind.RefactorInline',
+  'CodeActionKind.RefactorMove','CodeActionKind.RefactorRewrite','CodeActionKind.SourceOrganizeImports',
+  'CodeAction.edit','CodeAction.diagnostics','CodeActionProviderMetadata.documentation'],
+'Code action kinds, edit payload, diagnostics and provider documentation reach the workbench',()=>worker(async({assert,vs,uri,range,copy,send,lang})=>{
+  const kinds=vs.CodeActionKind;
+  assert.equal(kinds.Empty.value,'');
+  assert(kinds.Empty.contains(kinds.Empty));
+  assert(kinds.Empty.intersects(kinds.Empty));
+  assert.equal(kinds.SourceOrganizeImports.value,'source.organizeImports');
+  for(const suffix of ['Extract','Inline','Move','Rewrite']) {
+    const child=kinds['Refactor'+suffix];
+    assert(kinds.Refactor.contains(child));
+    assert.equal(child.value,'refactor.'+suffix.toLowerCase());
+    assert(!child.contains(kinds.Refactor));
+  }
+  const fix = new vs.CodeAction('Extract',kinds.RefactorExtract);
+  fix.edit=new vs.WorkspaceEdit();
+  fix.edit.replace(uri,range,'fixed');
+  fix.diagnostics=[new vs.Diagnostic(range,'fix',vs.DiagnosticSeverity.Warning)];
+  const command={title:'Docs',command:'fixture.help',arguments:['extract']};
+  lang.registerCodeActionsProvider('python',{provideCodeActions:()=>[fix]},{
+    providedCodeActionKinds:[kinds.RefactorExtract],documentation:[{kind:kinds.RefactorExtract,command}]
+  });
+  const [result]=await send('provideCodeActions',{range});
+  assert.deepEqual(result.edit.edits,[{uri:uri.toString(),range:copy(range),newText:'fixed'}]);
+  assert.equal(result.diagnostics[0].message,'fix');
+  assert.equal(result.diagnostics[0].severity,vs.DiagnosticSeverity.Warning);
+  const source = await Bun.file('src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts').text();
+  const start = source.indexOf('private _registerProviderKind(');
+  const method = source.slice(start,source.indexOf('\n\t}',start)+3);
+  const bridge = new Function(new Bun.Transpiler({loader:'ts'}).transformSync('class Bridge { '+method+' }')+'return new Bridge;')();
+  let registered;
+  bridge.languageFeatures={codeActionProvider:{register(_selector,value){ registered=value; }}};
+  bridge._registerProviderKind({codeAction:(await send('getProviderCapabilities')).codeAction},[]);
+  assert.deepEqual(registered.documentation,[{kind:'refactor.extract',command:{id:'fixture.help',title:'Docs',arguments:['extract']}}]);
+}));
+
+apiCase(['CodeLens.range','CodeLens.command','CodeLens.isResolved','DocumentLink.tooltip','InlayHint.position','InlayHint.label',
+  'InlayHint.tooltip','InlayHint.kind','InlayHint.textEdits','InlayHint.paddingLeft','InlayHint.paddingRight'],
+'Lazy lens resolution follows command changes, link tooltips and complete hint values cross IPC',()=>worker(async({assert,vs,uri,range,copy,send,lang})=>{
+  const lens=new vs.CodeLens(range);
+  assert.equal(lens.isResolved,false);
+  lens.command={title:'Run',command:'run'};
+  assert.equal(lens.isResolved,true);
+  lang.registerCodeLensProvider('python',{provideCodeLenses:()=>[lens]});
+  const [item]=await send('provideCodeLenses');
+  assert.deepEqual(item.range,copy(range));
+  assert.deepEqual(item.command,lens.command);
+  lens.command=undefined;
+  assert.equal(lens.isResolved,false);
+  const link=new vs.DocumentLink(range,uri);
+  link.tooltip='Go';
+  lang.registerDocumentLinkProvider('python',{provideDocumentLinks:()=>[link]});
+  assert.equal((await send('provideDocumentLinks'))[0].tooltip,'Go');
+  const hint=new vs.InlayHint(range.end,'arg',vs.InlayHintKind.Parameter);
+  Object.assign(hint,{tooltip:'Parameter',textEdits:[vs.TextEdit.replace(range,'x')],paddingLeft:true,paddingRight:false});
+  lang.registerInlayHintsProvider('python',{provideInlayHints:()=>[hint]});
+  const [out]=await send('provideInlayHints',{range});
+  assert.deepEqual(out.position,copy(range.end));
+  assert.deepEqual([out.label,out.tooltip,out.kind,out.paddingLeft,out.paddingRight],['arg','Parameter',vs.InlayHintKind.Parameter,true,false]);
+  assert.deepEqual(out.textEdits,[{range:copy(range),newText:'x'}]);
+}));
+
+apiCase(['ParameterInformation.documentation','SignatureInformation.label','SignatureInformation.documentation',
+  'SignatureInformation.parameters','SignatureInformation.activeParameter','SignatureHelp.signatures',
+  'SignatureHelp.activeSignature','SignatureHelp.activeParameter'],
+'Signature help preserves active parameter per overload as well as global active parameter',()=>worker(async({assert,vs,send,lang})=>{
+  const help = new vs.SignatureHelp();
+  help.signatures.push(new vs.SignatureInformation('f()'));
+  const selected=new vs.SignatureInformation('f(x, y)','two arguments');
+  selected.parameters.push(new vs.ParameterInformation('x','one'),new vs.ParameterInformation([5,6],'two'));
+  selected.activeParameter=1;
+  help.signatures.push(selected);
+  help.activeSignature=1;
+  help.activeParameter=0;
+  lang.registerSignatureHelpProvider('python',{provideSignatureHelp:()=>help},'(');
+  const result=await send('provideSignatureHelp');
+  assert.equal(result.activeSignature,1);
+  assert.equal(result.activeParameter,0);
+  assert.equal(result.signatures.length,2);
+  assert.deepEqual(result.signatures[1],{label:'f(x, y)',documentation:'two arguments',
+    parameters:[{label:'x',documentation:'one'},{label:[5,6],documentation:'two'}],activeParameter:1});
+}));
+
+apiCase(['EvaluatableExpression.range','InlineValueText.range','InlineValueText.text','InlineValueVariableLookup.range',
+  'InlineValueVariableLookup.variableName','InlineValueVariableLookup.caseSensitiveLookup','InlineValueEvaluatableExpression.range',
+  'InlineValueEvaluatableExpression.expression','InlineValueContext.frameId','InlineCompletionItem.filterText'],
+'Debug evaluation and inline completions preserve frame, text, expression and filter semantics',()=>worker(async({assert,vs,range,copy,send,lang})=>{
+  const inline=new vs.InlineCompletionItem('function()',range);
+  inline.filterText='func';
+  lang.registerInlineCompletionItemProvider('python',{provideInlineCompletionItems:()=>[inline]});
+  lang.registerEvaluatableExpressionProvider('python',{provideEvaluatableExpression:()=>new vs.EvaluatableExpression(range,'x')});
+  lang.registerInlineValuesProvider('python',{provideInlineValues(_doc,_where,ctx){
+    assert.equal(ctx.frameId,42);
+    return [new vs.InlineValueText(range,'x = 10'),new vs.InlineValueVariableLookup(range,'answer',false),
+      new vs.InlineValueEvaluatableExpression(range,'x + 1')];
+  }});
+  const caps=await send('getProviderCapabilities');
+  const ask=kind=>send('desktopLanguageFeature',{kind,providerId:caps[kind][0].providerId,action:'provide',
+    requestId:kind,range,stoppedLocation:range,frameId:42});
+  assert.equal((await ask('inlineCompletion'))[0].filterText,'func');
+  assert.deepEqual((await ask('evaluatableExpression')).range,copy(range));
+  assert.deepEqual(await ask('inlineValues'),copy([{type:'text',range,text:'x = 10'},
+    {type:'variable',range,variableName:'answer',caseSensitiveLookup:false},{type:'expression',range,expression:'x + 1'}]));
+}));
+
+apiCase(['CallHierarchyItem.kind','CallHierarchyItem.tags','CallHierarchyItem.detail','CallHierarchyItem.range','CallHierarchyItem.selectionRange',
+  'TypeHierarchyItem.kind','TypeHierarchyItem.tags','TypeHierarchyItem.detail','TypeHierarchyItem.uri','TypeHierarchyItem.range',
+  'TypeHierarchyItem.selectionRange','SymbolInformation.kind','SymbolInformation.tags','DocumentSymbol.tags'],
+'Symbol tags, kind and distinct selection survive workspace, hierarchy and outline provider conversion',()=>worker(async({assert,vs,uri,range,copy,send,lang})=>{
+  const kind=vs.SymbolKind.Class;
+  const tags=[vs.SymbolTag.Deprecated];
+  const selection=new vs.Range(0,0,0,1);
+  for(const stem of ['Call','Type']) {
+    const instance=new vs[stem+'HierarchyItem'](kind,'Foo','test',uri,range,selection);
+    instance.tags=tags;
+    lang['register'+stem+'HierarchyProvider']('python',{['prepare'+stem+'Hierarchy']:()=>instance});
+  }
+  const symbol=new vs.SymbolInformation('Foo',kind,range,uri);
+  symbol.tags=tags;
+  lang.registerWorkspaceSymbolProvider({provideWorkspaceSymbols:()=>[symbol]});
+  const outline=new vs.DocumentSymbol('Foo','test',kind,range,selection);
+  outline.tags=tags;
+  lang.registerDocumentSymbolProvider('python',{provideDocumentSymbols:()=>[outline]});
+  const caps=await send('getProviderCapabilities');
+  const ask=name=>send('desktopLanguageFeature',{kind:name,providerId:caps[name][0].providerId,action:'provide',requestId:name});
+  for(const feature of ['callHierarchy','typeHierarchy']) {
+    const [row]=await ask(feature);
+    assert.deepEqual([row.kind,row.tags,row.detail,row.uri,row.range,row.selectionRange],[kind,tags,'test',uri.toString(),copy(range),copy(selection)]);
+  }
+  const [workspace]=await ask('workspaceSymbol');
+  assert.deepEqual([workspace.kind,workspace.tags],[kind,tags]);
+  const [dto]=await send('provideDocumentSymbols');
+  assert.deepEqual(dto.tags,tags);
+  const source = await Bun.file('src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts').text();
+  const start = source.indexOf('private _convertDocumentSymbol(');
+  const method = source.slice(start,source.indexOf('\n\t}',start)+3);
+  const bridge = new Function('toVscRange',new Bun.Transpiler({loader:'ts'}).transformSync('class Bridge { '+method+' }')+'return new Bridge;')(r=>r);
+  assert.deepEqual(bridge._convertDocumentSymbol(dto).tags,tags);
+}));

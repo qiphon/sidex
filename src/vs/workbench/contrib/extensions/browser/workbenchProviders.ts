@@ -3,7 +3,11 @@ import { Disposable, DisposableStore, IDisposable, MutableDisposable, toDisposab
 import { observableValue } from '../../../../base/common/observable.js';
 import { ResourceTree } from '../../../../base/common/resourceTree.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
-import { IProgressService, ProgressLocation } from '../../../../platform/progress/common/progress.js';
+import { IOpenerService } from '../../../../platform/opener/common/opener.js';
+import { getWorkbenchContribution } from '../../../common/contributions.js';
+import { SIDEX_FLOATING_CHAT_ID } from '../../sidexChat/browser/inline/codeComments.js';
+import type { FloatingChat } from '../../sidexChat/browser/floatingChat.js';
+import type { ParticipantReply } from '../../sidexChat/browser/participantChat.js';
 import { URI } from '../../../../base/common/uri.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { MarkdownString } from '../../../../base/common/htmlContent.js';
@@ -20,24 +24,41 @@ import { IConfigurationService } from '../../../../platform/configuration/common
 import { localize2 } from '../../../../nls.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { AuthenticationSession, AuthenticationSessionsChangeEvent, IAuthenticationService } from '../../../services/authentication/common/authentication.js';
+import type { ThemeIcon } from '../../../../base/common/themables.js';
+import { ContextKeyExpr, IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
+import type { Command } from '../../../../editor/common/languages.js';
 import { IQuickDiffService } from '../../scm/common/quickDiff.js';
 import { ISCMProvider, ISCMResource, ISCMResourceGroup, ISCMService } from '../../scm/common/scm.js';
 import type { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
 import { IWebviewWorkbenchService } from '../../webviewPanel/browser/webviewWorkbenchService.js';
 import { ISidexChatService } from '../../sidexChat/browser/sidexChatService.js';
 import { cellStatus } from '../../notebook/common/cellStatus.js';
+import { notebookRenderers } from '../../notebook/browser/notebookRenderers.js';
 import { serverHttpUrl } from '../../sidexChat/browser/localServer.js';
 
 interface Changes {
 	kind: 'scm'; key: string; id: string; label: string; root?: string; count?: number; accept?: string; quickDiff?: boolean;
 	input: { placeholder: string; value: string; visible: boolean; enabled: boolean };
-	groups: { id: string; label: string; hideWhenEmpty: boolean; items: {
+	commitTemplate?: string;
+	status?: { title: string; tooltip?: string }[];
+	groups: { id: string; label: string; hideWhenEmpty: boolean; context?: string; items: {
+		icon?: string | ThemeIcon; iconDark?: string | ThemeIcon; title?: string;
 		uri: string; context?: string; tooltip?: string; strikeThrough?: boolean; faded?: boolean; hasCommand: boolean;
 	}[] }[];
 }
 interface Review {
-	kind: 'comments'; key: string; label: string; canComment?: boolean;
-	threads: { uri: string; range?: { start: { line: number } }; comments: { text: string; author: string }[] }[];
+	kind: 'comments'; key: string; id: string; label: string; canComment?: boolean; canReact?: boolean;
+	options?: { prompt?: string; placeHolder?: string };
+	actions?: { index: number; title: string; when?: string }[];
+	threads: {
+		uri: string; range?: { start: { line: number }; end: { line: number } }; handle: number; revision: number;
+		label?: string; contextValue?: string; state?: number; collapsibleState: number;
+		canReply: boolean | { name: string; iconPath?: string };
+		comments: {
+			text: string; author: string; label?: string; timestamp?: number; mode?: number; authorIcon?: string; contextValue?: string;
+			reactions?: { label: string; count: number; authorHasReacted: boolean; iconPath: string }[];
+		}[];
+	}[];
 }
 interface ModelRequest {
 	kind: 'modelRequest' | 'authRequest' | 'toolRequest'; name?: string; detail?: string; provider?: string; scopes?: string[]; account?: { id: string; label: string }; id: number; caller?: string; model?: string; messages?: { role: string; content: string }[];
@@ -57,7 +78,7 @@ export type ProviderEvent = Changes | Review | ModelRequest | DiscoveryProvider 
 	{ kind: 'chatProgress'; session: string; message: string } |
 	{ kind: 'cellStatus'; key: string; notebookType: string } |
 	{ kind: 'auth'; key: string; id: string; label: string; multiple: boolean } |
-	{ kind: 'remove' | 'sessionsChanged' | 'kernel'; key: string } | { kind: 'modelCancel'; id: number };
+	{ kind: 'sessionsChanged'; key: string; handle: number } | { kind: 'remove' | 'kernel'; key: string } | { kind: 'modelCancel'; id: number };
 
 type Request = (params: Record<string, unknown>) => Promise<unknown>;
 
@@ -66,18 +87,20 @@ export class WorkbenchProviders extends Disposable {
 	private readonly repositories = new Map<string, (data: Changes) => void>();
 	private readonly reviews = new Map<string, Review>();
 	private readonly sessions = new Map<string, Emitter<AuthenticationSessionsChangeEvent>>();
+	private readonly participantPanel = this._register(new MutableDisposable());
 	private readonly chatProgress = new Map<string, (message: string) => void>();
 	private readonly models = new Map<number, AbortController>();
 	private readonly marks = this._register(new DisposableStore());
 
 	constructor(
 		private readonly request: Request,
-		private readonly bindPanel: (panelId: string, input: WebviewInput) => void,
+		private readonly bindPanel: (panelId: string, input: WebviewInput) => () => void,
 		@IInstantiationService private readonly instantiation: IInstantiationService,
 		@IModelService private readonly modelService: IModelService,
 		@IEditorService private readonly editorService: IEditorService
 	) {
 		super();
+		this._register(notebookRenderers.connect(request));
 		this._register(CommandsRegistry.registerCommand('_sidex.kernel', (_, args) => {
 			const { op, key, uri, cells, index, metadata } = args as Record<string, unknown>;
 			if (op === 'kernels') { return request({ op, uri }); }
@@ -151,21 +174,31 @@ export class WorkbenchProviders extends Disposable {
 				this.records.get(event.key)?.dispose();
 				this.records.delete(event.key);
 				break;
+			case 'customEditor':
 			case 'serializer': {
 				if (this.records.has(event.key)) { break; }
 				const service = this.instantiation.invokeFunction(a => a.get(IWebviewWorkbenchService));
 				this.records.set(event.key, service.registerResolver({
-					canResolve: panel => panel.viewType === event.id,
+					canResolve: panel => panel.viewType === event.id && (event.kind === 'customEditor'
+						? !!panel.extensionCustomEditor && panel.extensionCustomEditor.owner === event.owner
+						: !panel.extensionCustomEditor),
 					resolveWebview: async (panel, token) => {
 						if (token.isCancellationRequested) { return; }
 						const panelId = 'revived.' + generateUuid();
+						if (event.kind === 'customEditor' && panel.extensionCustomEditor) {
+							const syncState = this.bindPanel(panelId, panel);
+							await this.request({ op: 'openCustomEditor', key: event.key, panelId, uri: panel.extensionCustomEditor.uri });
+							syncState();
+							return;
+						}
 						let state: unknown;
 						if (panel.webview.state) {
 							try { state = JSON.parse(panel.webview.state); } catch { /* Ignore invalid persisted state. */ }
 						}
-						this.bindPanel(panelId, panel);
+						const syncState = this.bindPanel(panelId, panel);
 						await this.request({ op: 'deserialize', key: event.key, panelId, state, title: panel.getName(),
 							options: { enableScripts: panel.webview.contentOptions.allowScripts } });
+						syncState();
 					}
 				}));
 				break;
@@ -186,9 +219,14 @@ export class WorkbenchProviders extends Disposable {
 			case 'auth':
 				if (!this.records.has(event.key)) { this.registerAuth(event); }
 				break;
-			case 'sessionsChanged':
-				this.sessions.get(event.key)?.fire({ added: undefined, removed: undefined, changed: undefined });
+			case 'sessionsChanged': {
+				const target = this.sessions.get(event.key);
+				if (!target) { break; }
+				void this.request({ key: event.key, op: 'sessionChanges', handle: event.handle }).then(delta => {
+					if (this.sessions.get(event.key) === target && delta) { target.fire(delta as AuthenticationSessionsChangeEvent); }
+				}, () => { /* The provider disconnected. */ });
 				break;
+			}
 			case 'comments':
 				this.reviews.set(event.key, event);
 				this.records.set(event.key, toDisposable(() => { this.reviews.delete(event.key); this.updateComments(); }));
@@ -206,48 +244,58 @@ export class WorkbenchProviders extends Disposable {
 	}
 
 	private async askParticipant(): Promise<void> {
-		const { quick, chat, dialog, progress } = this.instantiation.invokeFunction(a => ({
-			quick: a.get(IQuickInputService), chat: a.get(ISidexChatService), dialog: a.get(IDialogService), progress: a.get(IProgressService)
+		const { quick, chat, dialog, opener } = this.instantiation.invokeFunction(a => ({
+			quick: a.get(IQuickInputService), chat: a.get(ISidexChatService), dialog: a.get(IDialogService), opener: a.get(IOpenerService)
 		}));
-		const participants = await this.request({ op: 'chatParticipants' }) as { key: string; id: string; owner?: string }[];
+		const participants = await this.request({ op: 'chatParticipants' }) as { key: string; id: string; owner?: string; icon?: string }[];
 		if (!participants.length) { await dialog.info('未找到已启用的扩展聊天参与者。'); return; }
-		const participant = await quick.pick(participants.map(p => ({ label: p.id, description: p.owner, key: p.key })), { placeHolder: '选择接收问题的扩展' });
+		const participant = await quick.pick(participants.map(p => ({
+			label: p.id, description: p.owner, key: p.key, iconClass: p.icon && /^[\w-]+$/.test(p.icon) ? 'codicon codicon-' + p.icon : undefined
+		})), { placeHolder: '选择接收问题的扩展' });
 		if (!participant) { return; }
 		if (!chat.availableModels.length) { await dialog.info('请先在 SideX 设置中启用可用的模型。'); return; }
 		const model = await quick.pick(chat.availableModels.map(m => ({ label: m.name, description: m.provider, id: m.id })), { placeHolder: '选择提供给扩展的模型' });
 		if (!model) { return; }
-		const session = generateUuid();
-		const send = (op: string, values?: Record<string, unknown>) => this.request({ key: participant.key, session, op, ...values });
-		const close = () => send('chatClose').catch(() => undefined);
-		const input = () => quick.input({ prompt: '问题将发送给扩展 ' + (participant.description || participant.label), placeHolder: '输入问题或 /命令 问题' });
-		let prompt = await input();
-		type Reply = { text: string; actions: { title: string; handle: number }[]; followups: { prompt: string; label?: string; command?: string }[] };
-		try {
-			while (prompt?.trim()) {
-				const match = /^\/(\S+)\s+([\s\S]+)/.exec(prompt);
-				const question = { prompt: match?.[2] ?? prompt, command: match?.[1], model: model.id };
-				let cancelled = false;
-				const result = await progress.withProgress({ location: ProgressLocation.Notification, title: participant.label, cancellable: true }, async reporter => {
-					this.chatProgress.set(session, message => reporter.report({ message }));
-					try { return await send('chatAsk', question) as Reply; }
-					catch (error) { if (!cancelled) { throw error; } return undefined; }
-					finally { this.chatProgress.delete(session); }
-				}, () => { cancelled = true; void close(); });
-				if (cancelled || !result) { return; }
-				const { confirmed } = await dialog.confirm({
-					type: 'info', message: participant.label, detail: result.text || '扩展没有返回文本。', primaryButton: '继续或反馈', cancelButton: '关闭'
-				});
-				if (!confirmed) { return; }
-				const choices = [
-					{ label: '继续提问', run: input },
-					...result.followups.map(f => ({ label: f.label || f.prompt, description: f.prompt, run: async () => (f.command ? '/' + f.command + ' ' : '') + f.prompt })),
-					...result.actions.map(action => ({ label: '执行扩展命令 · ' + action.title, run: async () => { await send('chatAction', { handle: action.handle }); return undefined; } })),
-					...[true, false].map(helpful => ({ label: helpful ? '有帮助' : '没有帮助', run: async () => { await send('chatFeedback', { helpful }); return undefined; } }))
-				];
-				const choice = await quick.pick(choices, { placeHolder: '选择后续操作' });
-				prompt = await choice?.run();
-			}
-		} finally { await close(); }
+		let session = generateUuid();
+		let selected = participant;
+		const used = new Set<string>();
+		const send = (op: string, values?: Record<string, unknown>) => this.request({ key: selected.key, session, op, ...values });
+		const close = () => {
+			this.chatProgress.delete(session);
+			for (const key of used) { void this.request({ key, session, op: 'chatClose' }).catch(() => {}); }
+			used.clear();
+			session = generateUuid();
+		};
+		const floating = getWorkbenchContribution(SIDEX_FLOATING_CHAT_ID) as FloatingChat;
+		this.participantPanel.value = floating.showParticipant({
+			get name() { return selected.label; },
+			model: model.label, owner: participant.description,
+			ask: async (text, progress, followup) => {
+				if (followup?.participant && followup.participant !== selected.label) {
+					const peer = participants.find(p => p.id === followup.participant && p.owner && p.owner === participant.description);
+					if (!peer) { throw new Error('无法向其他扩展转发后续消息。'); }
+					selected = { ...participant, label: peer.id, key: peer.key };
+				}
+				if (!chat.availableModels.some(m => m.id === model.id)) { throw new Error('模型已停用或不可用。'); }
+				const turn = session;
+				used.add(selected.key);
+				const match = /^\/(\S+)\s+([\s\S]+)/.exec(text);
+				const prompt = match?.[2] ?? text;
+				const resource = this.editorService.activeEditor?.resource;
+				const activeFile = /(?:^|\s)#file(?=$|\s)/.test(prompt) && resource?.scheme === 'file' ? resource.toString() : undefined;
+				this.chatProgress.set(turn, progress);
+				try { return await send('chatAsk', { model: model.id, prompt, command: followup?.command ?? match?.[1], activeFile }) as ParticipantReply; }
+				finally { this.chatProgress.delete(turn); }
+			},
+			open: async (uri, selection) => {
+				if (uri.scheme === 'file') { return this.editorService.openEditor({ resource: uri, options: { selection } }); }
+				return opener.open(uri, { allowCommands: false, openExternal: true, fromUserGesture: true });
+			},
+			action: handle => send('chatAction', { handle }),
+			feedback: helpful => send('chatFeedback', { helpful }),
+			cancel: close,
+			close
+		});
 	}
 
 	private async modelRequest(event: ModelRequest) {
@@ -269,7 +317,7 @@ export class WorkbenchProviders extends Disposable {
 				const { confirmed } = await dialog.confirm({
 					message: '允许扩展访问账户凭据？',
 					detail: (event.caller || '未识别的扩展') + ' 请求访问 ' + event.provider + ' 的会话。权限范围 ' +
-						(event.scopes?.join(', ') || '默认') + (event.account ? '。账户 ' + event.account.label + ' (' + event.account.id + ')' : '') + '。仅向可信扩展提供访问令牌。',
+						(event.scopes?.join(', ') || '默认') + (event.account ? '。账户 ' + event.account.label + ' (' + event.account.id + ')' : '') + '。仅向可信扩展提供访问令牌。' + (event.detail ? '\n' + event.detail : ''),
 					primaryButton: '仅允许这一次'
 				});
 				reply.value = confirmed;
@@ -319,8 +367,11 @@ export class WorkbenchProviders extends Disposable {
 
 	private threads() {
 		return [...this.reviews.values()].flatMap(review => review.threads.map(thread => ({
-			uri: URI.parse(thread.uri), line: (thread.range?.start.line ?? 0) + 1,
-			body: thread.comments.map(c => (c.author || review.label) + '  ' + c.text).join('\n')
+			uri: URI.parse(thread.uri), line: (thread.range?.end.line ?? 0) + 1, review, thread,
+			body: thread.comments.map(c => [
+				c.author || review.label, c.label, c.timestamp !== undefined ? new Date(c.timestamp).toLocaleString() : '',
+				c.text, c.reactions?.map(r => r.label + ' ' + r.count).join(' ')
+			].filter(Boolean).join('  ')).join('\n')
 		})));
 	}
 
@@ -339,9 +390,54 @@ export class WorkbenchProviders extends Disposable {
 		}
 	}
 
+	private async commentActions(review: Review, thread: Review['threads'][number]) {
+		const { quick, keys } = this.instantiation.invokeFunction(a => ({
+			quick: a.get(IQuickInputService), keys: a.get(IContextKeyService)
+		}));
+		const params = { key: review.key, thread: thread.handle, revision: thread.revision };
+		const choices: { label: string; description?: string; run(): Promise<void> }[] = [];
+		if (thread.canReply && review.actions?.length) {
+			const scope = keys.createOverlay([
+				['commentController', review.id], ['commentThread', thread.contextValue],
+				['commentThreadIsEmpty', !thread.comments.length], ['commentIsEmpty', false]
+			]);
+			for (const action of review.actions) {
+				if (action.when) {
+					const rule = ContextKeyExpr.deserialize(action.when);
+					if (!rule || !scope.contextMatchesRules(rule)) { continue; }
+				}
+				choices.push({
+					label: action.title,
+					description: typeof thread.canReply === 'object' ? thread.canReply.name : review.label,
+					run: async () => {
+						const text = await quick.input({ prompt: review.options?.prompt, placeHolder: review.options?.placeHolder });
+						if (text?.trim()) { await this.request({ ...params, op: 'commentReply', action: action.index, text }); }
+					}
+				});
+			}
+		}
+		if (review.canReact) {
+			thread.comments.forEach((comment, i) => comment.reactions?.forEach((reaction, j) => choices.push({
+				label: (reaction.authorHasReacted ? '$(check) ' : '') + reaction.label + ' ' + reaction.count,
+				description: comment.author + ' · ' + comment.text,
+				run: async () => { await this.request({ ...params, op: 'commentReaction', comment: i, reaction: j }); }
+			})));
+		}
+		if (choices.length) {
+			const selected = await quick.pick(choices, { placeHolder: thread.label || review.options?.prompt || review.label });
+			await selected?.run();
+		}
+	}
+
+
 	private async showComments() {
 		const resource = this.editorService.activeEditor?.resource;
-		const entries = this.threads().map(t => ({ label: t.body, description: t.uri.path + ' · ' + t.line, uri: t.uri, line: t.line }));
+		const entries: { label: string; description: string; uri: URI; line: number; run?(): Promise<void> }[] = this.threads().map(t => ({
+			label: t.thread.label || t.body || t.review.label,
+			description: (t.thread.state === 1 ? '$(check) ' : '') + t.uri.path + ' · ' + t.line,
+			detail: t.thread.collapsibleState === 1 ? t.body : undefined,
+			uri: t.uri, line: t.line, run: () => this.commentActions(t.review, t.thread)
+		}));
 		if (resource && this.modelService.getModel(resource)) {
 			const ranges = await Promise.allSettled([...this.reviews.values()].filter(r => r.canComment).map(async review => {
 				const result = await this.request({ key: review.key, op: 'commentRanges', uri: resource.toString() }) as {
@@ -358,6 +454,7 @@ export class WorkbenchProviders extends Disposable {
 		const choice = await this.instantiation.invokeFunction(a => a.get(IQuickInputService)).pick(entries, { placeHolder: '选择评论或可评论范围以定位代码' });
 		if (choice) {
 			await this.editorService.openEditor({ resource: choice.uri, options: { selection: { startLineNumber: choice.line, startColumn: 1 } } });
+			await choice.run?.();
 		}
 	}
 
@@ -419,13 +516,17 @@ export class WorkbenchProviders extends Disposable {
 		const resources = store.add(new Emitter<void>());
 		const count = observableValue<number | undefined>(this, data.count);
 		const commit = '_sidex.scm.accept.' + key;
+		const status = '_sidex.scm.status.' + key;
+		const open = '_sidex.scm.open.' + key;
+		const commitTemplate = observableValue(this, data.commitTemplate ?? '');
+		const statusBarCommands = observableValue<readonly Command[] | undefined>(this, undefined);
 		const groups: ISCMResourceGroup[] = [];
 		const provider: ISCMProvider = {
 			id: 'extension:' + key, providerId: data.id, rootUri, label: data.label, name: data.label, groups,
 			inputBoxTextModel: input, onDidChangeResourceGroups: changed.event, onDidChangeResources: resources.event,
-			contextValue: observableValue(this, data.id), count, commitTemplate: observableValue(this, ''),
+			contextValue: observableValue(this, data.id), count, commitTemplate,
 			artifactProvider: observableValue(this, undefined), historyProvider: observableValue(this, undefined),
-			actionButton: observableValue(this, undefined), statusBarCommands: observableValue(this, undefined),
+			actionButton: observableValue(this, undefined), statusBarCommands,
 			get acceptInputCommand() { return data.accept ? { id: commit, title: data.accept } : undefined; },
 			getOriginalResource: async uri => {
 				if (!data.quickDiff) { return null; }
@@ -436,6 +537,8 @@ export class WorkbenchProviders extends Disposable {
 		};
 		const repository = scm.registerSCMProvider(provider);
 		store.add(CommandsRegistry.registerCommand(commit, () => this.request({ op: 'accept', key })));
+		store.add(CommandsRegistry.registerCommand(status, (_, index) => this.request({ op: 'status', key, index })));
+		store.add(CommandsRegistry.registerCommand(open, (_, group, uri) => this.request({ op: 'open', key, group, uri })));
 		let applying = false;
 		store.add(repository.input.onDidChange(() => {
 			if (!applying) { void this.request({ op: 'input', key, value: repository.input.value }).catch(() => undefined); }
@@ -457,19 +560,27 @@ export class WorkbenchProviders extends Disposable {
 				repository.input.visible = data.input.visible;
 				repository.input.enabled = data.input.enabled;
 			} finally { applying = false; }
+			commitTemplate.set(next.commitTemplate ?? '', undefined);
+			statusBarCommands.set(next.status?.map((command, index) => ({ ...command, id: status, arguments: [index] })), undefined);
 			groups.length = 0;
 			for (const g of data.groups) {
 				const entries: ISCMResource[] = [];
 				const group: ISCMResourceGroup = {
 					id: g.id, label: g.label, hideWhenEmpty: g.hideWhenEmpty, provider, resources: entries,
 					get resourceTree() { return tree; },
-					onDidChange: Event.None, onDidChangeResources: Event.None, multiDiffEditorEnableViewChanges: false, contextValue: undefined
+					onDidChange: Event.None, onDidChangeResources: Event.None, multiDiffEditorEnableViewChanges: false, contextValue: g.context
 				};
 				const tree = new ResourceTree<ISCMResource, ISCMResourceGroup>(group, rootUri ?? URI.file('/'), identity.extUri);
 				for (const item of g.items) {
 					const sourceUri = URI.parse(item.uri);
 					const entry: ISCMResource = {
-						sourceUri, resourceGroup: group, decorations: item, command: undefined, contextValue: item.context,
+						sourceUri, resourceGroup: group, contextValue: item.context,
+						decorations: {
+							tooltip: item.tooltip, strikeThrough: item.strikeThrough, faded: item.faded,
+							icon: typeof item.icon === 'string' ? URI.parse(item.icon) : item.icon,
+							iconDark: typeof item.iconDark === 'string' ? URI.parse(item.iconDark) : item.iconDark
+						},
+						command: item.hasCommand ? { id: open, title: item.title ?? '', arguments: [g.id, item.uri] } : undefined,
 						multiDiffEditorOriginalUri: undefined, multiDiffEditorModifiedUri: undefined,
 						open: async preserveFocus => {
 							if (item.hasCommand) { await this.request({ op: 'open', key, group: g.id, uri: item.uri }); }

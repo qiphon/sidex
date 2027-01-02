@@ -118,7 +118,18 @@ function createContextStorage(host) {
   return {
     storage,
     flush: () => Promise.allSettled([...pending]),
-    get profileId() { return context()?.isDefaultProfile === false ? context().profileId : undefined; },
+    get profileId() {
+      // Async callbacks can outlive their window. Never route them to the
+      // default vault or a standalone host's unnamed window after disposal.
+      const id = windowId() ?? '';
+      const scope = windows.get(id);
+      if (id && !scope) throw new Error('Extension window is not initialized');
+      if (scope?.isDefaultProfile !== false) return undefined;
+      if (typeof scope.profileId !== 'string' || !scope.profileId.trim()) {
+        throw new Error('Extension profile is not initialized');
+      }
+      return scope.profileId;
+    },
     get isTrusted() { return context()?.isTrusted === true; },
     get windowId() { return windowId() || undefined; },
     get workspaceChecks() { return context()?.workspaceChecks; },
@@ -133,12 +144,13 @@ function createContextStorage(host) {
         workspaceChecks: previous?.workspaceChecks ?? new Map(),
         folders: params.workspaceFolders ?? previous?.folders ?? [],
         workspaceInfo: params.workspaceFolders ? {
+          roots: params.workspaceRoots,
           names: params.workspaceFolderNames,
           name: params.workspaceName,
           file: params.workspaceFile,
           editable: params.workspaceFoldersEditable !== false
         } : previous?.workspaceInfo,
-        workspaceId: params.workspaceFolders?.length ? params.workspaceId : undefined,
+        workspaceId: params.workspaceFolders?.length || params.workspaceRoots?.length ? params.workspaceId : undefined,
         isTrusted: params.isTrusted === true,
         isDefaultProfile: params.isDefaultProfile,
         profileId: params.profileId

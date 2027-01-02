@@ -21,7 +21,7 @@ section{padding:0 20px 16px}small{font-size:13px;color:#445a70}span{padding:3px 
 <p>参考 VS Code 稳定声明 <a href="https://github.com/microsoft/vscode/blob/${data.upstream}/src/vscode-dts/vscode.d.ts">${data.upstream.slice(0,8)}</a>。每个重载独立编号。仅核对结构或声明的项目仍需验证实际调用。</p>
 <div class="metrics"></div>
 <p id="scope"></p>
-<p>行为断言来自独立宿主或模拟工作台的专项测试。只验证了登记的场景。已知限制和隐私策略可单独筛选。</p>
+<p>行为断言来自独立宿主或模拟工作台的专项测试。可单独筛选原有 22 项限制对应的回归场景。独立断言覆盖具体成员，接口、类和命名空间等声明按结构另行核对。报告不包含提案 API 和所有平台的桌面实测。</p>
 <nav><input type="search" placeholder="搜索 API、参数、测试或文档" aria-label="搜索"><select aria-label="运行时检查" id="runtime"></select><select id="sdk" aria-label="声明差异"></select><select id="evidence" aria-label="行为测试"></select><select id="finding" aria-label="已知差距"></select></nav>
 <small id="count" aria-live="polite"></small><main></main><button type="button">加载更多</button>
 <footer><small>VS Code API declarations © Microsoft Corporation · MIT License</small></footer>
@@ -35,9 +35,9 @@ function add(root,tag,text,style=''){const el=document.createElement(tag);el.tex
 for(const [n,label] of [[s.total,'独立用例'],[s.unique,'不同 API 名'],[s.behavior,'有行为断言'],[s.total-s.sdk.match,'声明差异']]){
   const el=add($('.metrics'),'div','');add(el,'b',n);add(el,'small',label);
 }
-if(s.functions)$('#scope').textContent='命名空间函数 '+s.functions.tested+' / '+s.functions.total+'　公开类方法 '+s.classMethods.tested+' / '+s.classMethods.total+'　接口方法 '+s.interfaceMethods.tested+' / '+s.interfaceMethods.total+'　已知限制涉及 '+s.partial+' 项　隐私策略涉及 '+s.policy+' 项';
+if(s.functions)$('#scope').textContent='命名空间函数 '+s.functions.tested+' / '+s.functions.total+'　公开类方法 '+s.classMethods.tested+' / '+s.classMethods.total+'　接口方法 '+s.interfaceMethods.tested+' / '+s.interfaceMethods.total+'　事件 '+s.events.tested+' / '+s.events.total+'　属性 '+s.properties.tested+' / '+s.properties.total+'　已通过回归 '+s.resolved+' 项　已知限制涉及 '+s.partial+' 项　隐私策略涉及 '+s.policy+' 项';
 function options(selector,map,all){$(selector).add(new Option(all,''));for(const [k,v] of Object.entries(map))$(selector).add(new Option(v,k))}
-options('#finding',{partial:'已知限制',policy:'隐私策略'},'全部结果');
+options('#finding',{resolved:'已通过回归',partial:'已知限制',policy:'隐私策略'},'全部结果');
 options('#runtime',kinds,'全部运行时检查');options('#sdk',sdk,'全部声明');options('#evidence',{yes:'有断言记录',no:'待补行为断言'},'全部行为测试');
 let results=[],shown=0;
 function more(){
@@ -45,10 +45,11 @@ function more(){
   for(const c of results.slice(shown,shown+80)){
     const d=add(main,'details',''),h=add(d,'summary',''); add(h,'code',c.id);
     add(h,'span',sdk[c.sdk],c.sdk==='match'?'':'warn');add(h,'span',kinds[c.check.status],['error','review','missing'].includes(c.check.status)?'warn':'');
-    if(c.limitation)add(h,'span',c.limitation.kind==='policy'?'隐私策略':'已知限制','warn');
+    if(c.limitation?.kind==='resolved')add(h,'span','已通过回归','ok');
+    else if(c.limitation)add(h,'span',c.limitation.kind==='policy'?'隐私策略':'已知限制','warn');
     if(c.evidence.length)add(h,'span','行为断言 '+c.evidence.length,'ok');
     const body=add(d,'section','');add(body,'pre',c.signature);
-    if(c.limitation)add(body,'p',c.limitation.detail,'warn');
+    if(c.limitation)add(body,'p',c.limitation.detail,c.limitation.kind==='resolved'?'ok':'warn');
     if(c.documentation)add(body,'p',c.documentation);
     add(body,'h3','建议验证步骤');
     const steps=add(body,'ol','');for(const step of c.steps)add(steps,'li',step);

@@ -1,4 +1,5 @@
 import './notebook.css';
+import { notebookRenderers, type OutputSlot } from './notebookRenderers.js';
 import { cellStatus, type CellStatusItem } from '../common/cellStatus.js';
 import { RunOnceScheduler } from '../../../../base/common/async.js';
 import { Dimension } from '../../../../base/browser/dom.js';
@@ -108,6 +109,7 @@ function button(label: string, run: () => void) {
 class NotebookPane extends EditorPane {
 	private container!: HTMLElement;
 	private readonly listener = this._register(new MutableDisposable());
+	private readonly outputs = this._register(new MutableDisposable());
 	private selection = 0;
 	private kernel?: Kernel;
 	private running = false;
@@ -128,7 +130,7 @@ class NotebookPane extends EditorPane {
 		parent.appendChild(this.container);
 	}
 	layout(dim: Dimension) { this.container.style.height = dim.height + 'px'; }
-	override clearInput() { this.refreshStatus = this.refresh = undefined; this.listener.clear(); this.container.replaceChildren(); super.clearInput(); }
+	override clearInput() { this.refreshStatus = this.refresh = undefined; this.listener.clear(); this.outputs.clear(); this.container.replaceChildren(); super.clearInput(); }
 	override async setInput(input: NotebookInput, options: IEditorOptions | undefined, context: IEditorOpenContext, token: CancellationToken) {
 		await super.setInput(input, options, context, token);
 		const model = await input.model();
@@ -144,7 +146,7 @@ class NotebookPane extends EditorPane {
 				const notebook: Notebook = JSON.parse(model.getValue());
 				if (!Array.isArray(notebook.cells)) { throw new Error('Invalid cells'); }
 				this.render(notebook);
-			} catch { this.container.textContent = '无法读取 Notebook。请使用“重新打开方式 → 文本编辑器”检查 JSON。'; }
+			} catch { this.outputs.clear(); this.container.textContent = '无法读取 Notebook。请使用“重新打开方式 → 文本编辑器”检查 JSON。'; }
 		};
 		this.refresh = render;
 		this.listener.value = model.onDidChangeContent(render);
@@ -208,6 +210,7 @@ class NotebookPane extends EditorPane {
 			if (k && this.input === input) { choose.textContent = k.label; }
 		}).catch(e => this.notices.error(String(e))));
 		choose.disabled = this.running;
+		this.outputs.clear();
 		this.container.replaceChildren(choose);
 		if (this.running && this.kernel) {
 			this.container.append(button('中断执行', () => void this.commands.executeCommand('_sidex.kernel', {
@@ -215,6 +218,7 @@ class NotebookPane extends EditorPane {
 			}).catch(e => this.notices.error(String(e)))));
 		}
 		const bars: HTMLElement[] = [];
+		const outputs: OutputSlot[] = [];
 		notebook.cells.forEach((cell, index) => {
 			const row = document.createElement('section');
 			const code = cell.cell_type === 'code';
@@ -246,19 +250,25 @@ class NotebookPane extends EditorPane {
 			bars.push(bar);
 			row.append(source, bar);
 			for (const output of cell.outputs ?? []) {
+				const element = document.createElement('div');
 				const mime = ['image/png', 'image/jpeg'].find(m => output.data?.[m]);
 				if (mime) {
 					const img = document.createElement('img');
 					img.src = 'data:' + mime + ';base64,' + flatten(output.data?.[mime]);
-					row.append(img);
+					element.append(img);
 				} else {
 					const text = document.createElement('pre');
 					text.textContent = flatten(output.text ?? output.traceback ?? output.data?.['text/plain'] ?? JSON.stringify(output.data));
-					row.append(text);
+					element.append(text);
 				}
+				if (output.data) { outputs.push({ element, data: output.data, metadata: output.metadata }); }
+				row.append(element);
 			}
 			this.container.append(row);
 		});
+		if (outputs.length && !this.running) {
+			this.outputs.value = notebookRenderers.render({ uri: input.resource.toString(), cells: cellData(notebook), metadata: notebook.metadata }, outputs);
+		}
 		this.container.scrollTop = scroll;
 		let version = 0;
 		const refresh = async () => {

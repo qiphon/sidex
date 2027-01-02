@@ -108,4 +108,4 @@ async function provideTransferEdit(api, host, entry, doc, params, token) {
   return wire;
 }
 
-module.exports = { provideTransferEdit };
+module.exports = { provideTransferEdit, transferItem };

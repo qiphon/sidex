@@ -127,12 +127,23 @@ function install(api, host, { register, next }) {
   const started = new api.EventEmitter();
   const ended = new api.EventEmitter();
   const written = new api.EventEmitter();
-  let active;
-  const focus = terminal => {
-    if (active === terminal) return;
-    active = terminal;
+  const active = new Map();
+  const focus = (windowId, terminal) => {
+    if (active.get(windowId) === terminal) return;
+    if (terminal) active.set(windowId, terminal);
+    else active.delete(windowId);
     focused.fire(terminal);
   };
+
+  function listenForProperties(pty, subscriptions, emit, terminal) {
+    if (pty.onDidOverrideDimensions) subscriptions.push(pty.onDidOverrideDimensions(size => {
+      emit('terminalPtyProperty', { property: 'overrideDimensions', value: size && { cols: size.columns, rows: size.rows } });
+    }));
+    if (pty.onDidChangeName) subscriptions.push(pty.onDidChangeName(title => {
+      if (terminal) terminal.name = title;
+      emit('terminalPtyProperty', { property: 'title', value: title });
+    }));
+  }
 
   // Workbench process start and task resolution travel over separate RPCs.
   // Either can arrive first. Never run the default shell while waiting for a PTY.
@@ -157,6 +168,7 @@ function install(api, host, { register, next }) {
         if (failure) throw failure;
         subscriptions.push(pty.onDidWrite(data => emit('terminalPtyData', { data })));
         if (pty.onDidClose) subscriptions.push(pty.onDidClose(code => finish(code)));
+        listenForProperties(pty, subscriptions, emit);
         pty.open(size);
       } catch (error) {
         failure = error;
@@ -271,7 +283,7 @@ function install(api, host, { register, next }) {
       if (pty && !ptyClosed) { ptyClosed = true; pty.close(); }
       pid.resolve(undefined);
       terminal.exitStatus = {code, reason};
-      if (active === terminal) focus(undefined);
+      if (active.get(windowId) === terminal) focus(windowId, undefined);
       closed.fire(terminal);
     }
 
@@ -307,7 +319,7 @@ function install(api, host, { register, next }) {
       },
       show(preserveFocus) {
         checkOpen();
-        focus(terminal);
+        focus(windowId, terminal);
         emit('terminalShow', {preserveFocus});
       },
       hide() {
@@ -321,11 +333,21 @@ function install(api, host, { register, next }) {
       },
     };
 
+    function updateShell(shell) {
+      if (terminal.state.shell === shell) return;
+      terminal.state = { ...terminal.state, shell };
+      state.fire(terminal);
+    }
+
     function accept(msg) {
       switch (msg.action) {
         case 'created':
           if (msg.pid !== undefined || pty) pid.resolve(msg.pid);
           if (msg.name) terminal.name = msg.name;
+          if (msg.shell !== undefined) updateShell(msg.shell);
+          break;
+        case 'shell':
+          updateShell(msg.shell);
           break;
         case 'open':
           pty?.open({columns:msg.columns, rows:msg.rows});
@@ -338,12 +360,12 @@ function install(api, host, { register, next }) {
           break;
         case 'interaction':
           if (!terminal.state.isInteractedWith) {
-            terminal.state = {isInteractedWith:true};
+            terminal.state = { ...terminal.state, isInteractedWith: true };
             state.fire(terminal);
           }
           break;
         case 'active':
-          focus(terminal);
+          focus(windowId, terminal);
           break;
         case 'integration':
           enable(msg.cwd);
@@ -368,6 +390,7 @@ function install(api, host, { register, next }) {
     }
 
     if (pty) {
+      listenForProperties(pty, subscriptions, emit, terminal);
       subscriptions.push(pty.onDidWrite(data => emit('terminalPtyData', {data})));
       if (pty.onDidClose) subscriptions.push(pty.onDidClose(code => {
         ptyClosed = true;
@@ -381,17 +404,27 @@ function install(api, host, { register, next }) {
   }
 
   Object.defineProperties(api.window, {
-    activeTerminal: {get: () => active},
-    terminals: {get: () => Array.from(terminals.values(), entry => entry.terminal)}
+    activeTerminal: {get: () => active.get(host._contextStorage.windowId)},
+    terminals: {get: () => [...terminals.values()].filter(entry => entry.windowId === host._contextStorage.windowId).map(entry => entry.terminal)}
   });
   function launch(opts, windowId, awaitCreation = false) {
+    let location = opts.location;
+    if (location?.parentTerminal) {
+      const parent = [...terminals].find(([, entry]) => entry.terminal === location.parentTerminal && entry.windowId === windowId);
+      location = parent ? { parentTerminal: parent[0] } : undefined;
+    } else if (location?.viewColumn !== undefined) {
+      // Workbench editor groups are zero-based; Active and Beside stay negative.
+      const column = location.viewColumn;
+      location = { viewColumn: column > 0 ? column - 1 : column, preserveFocus: location.preserveFocus };
+    }
     const terminalId = 'sidex-term-' + next();
     const terminal = create(opts, terminalId, windowId);
     const payload = {
       terminalId, windowId, customPty: !!opts.pty, name: opts.name ?? '',
       shellPath: opts.shellPath, shellArgs: opts.shellArgs, cwd: opts.cwd?.fsPath ?? opts.cwd,
       env: opts.env, strictEnv: opts.strictEnv, hideFromUser: opts.hideFromUser,
-      isTransient: opts.isTransient, location: opts.location, message: opts.message,
+      isTransient: opts.isTransient, location, message: opts.message,
+      iconPath: opts.iconPath, color: opts.color?.id, shellIntegrationNonce: opts.shellIntegrationNonce,
     };
     if (!awaitCreation) {
       host.emit('event', { type: 'createTerminal', ...payload });
