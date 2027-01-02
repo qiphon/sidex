@@ -5,10 +5,17 @@
 function createLanguageProviders(api, host) {
   const sessions = new Map();
   const pending = new Map();
+  // Keep original extension objects (including private/cyclic fields) in the
+  // worker. A result list owns its handles until Monaco disposes the list.
+  const lazyLists = new Map();
+  function releaseList(id) {
+    if (!lazyLists.delete(id)) return;
+    for (const task of pending.values()) if (task.sessionId === id) task.source.cancel();
+  }
   let nextId = 0;
   const kinds = new Set(['inlineCompletion', 'callHierarchy', 'typeHierarchy',
     'linkedEditing', 'multiDocumentHighlight', 'semanticTokensRange', 'evaluatableExpression', 'inlineValues', 'documentDrop', 'documentPaste',
-    'onTypeFormatting', 'workspaceSymbol', 'semanticTokens', 'signatureHelp']);
+    'onTypeFormatting', 'workspaceSymbol', 'semanticTokens', 'signatureHelp', 'color']);
 
   function itemDto(session, item) {
     let id = session.ids.get(item);
@@ -78,6 +85,22 @@ function createLanguageProviders(api, host) {
   async function extraProvider(entry, doc, params, pos, token) {
     const { provider } = entry;
     switch (params.kind) {
+      case 'color': {
+        if (params.action === 'present') {
+          const { red, green, blue, alpha } = params.color;
+          const result = await provider.provideColorPresentations(new api.Color(red, green, blue, alpha), {
+            document: doc, range: toRange(params.range)
+          }, token);
+          const edit = ({ range, newText }) => ({ range, newText });
+          return result?.map(({ label, textEdit, additionalTextEdits }) => ({
+            label, textEdit: textEdit && edit(textEdit), additionalTextEdits: additionalTextEdits?.map(edit)
+          }));
+        }
+        const values = await provider.provideDocumentColors(doc, token);
+        return values?.map(({ range, color }) => ({ range, color: {
+          red: color.red, green: color.green, blue: color.blue, alpha: color.alpha,
+        } }));
+      }
       case 'signatureHelp': {
         const context = params.context;
         if (context.activeSignatureHelp) {
@@ -98,10 +121,17 @@ function createLanguageProviders(api, host) {
       }
       case 'semanticTokens':
       case 'semanticTokensRange': {
-        const result = params.kind === 'semanticTokens'
-          ? await provider.provideDocumentSemanticTokens(doc, token)
-          : await provider.provideDocumentRangeSemanticTokens(doc, toRange(params.range), token);
-        return result && { data: Array.from(result.data), resultId: result.resultId };
+        const result = params.kind === 'semanticTokensRange'
+          ? await provider.provideDocumentRangeSemanticTokens(doc, toRange(params.range), token)
+          : typeof params.lastResultId === 'string' && provider.provideDocumentSemanticTokensEdits
+            ? await provider.provideDocumentSemanticTokensEdits(doc, params.lastResultId, token)
+            : await provider.provideDocumentSemanticTokens(doc, token);
+        if (!result) return;
+        if (result.edits) return {
+          resultId: result.resultId,
+          edits: result.edits.map(({ start, deleteCount, data }) => ({ start, deleteCount, data: data && Array.from(data) })),
+        };
+        return { data: Array.from(result.data), resultId: result.resultId };
       }
       case 'linkedEditing': {
         const result = await provider.provideLinkedEditingRanges(doc, pos, token);
@@ -179,7 +209,17 @@ function createLanguageProviders(api, host) {
 
   return {
     allocate(kind) { return kinds.has(kind) ? ++nextId : undefined; },
+    serializeList(entry, items, method, serialize) {
+      if (!items.length || typeof entry.provider[method] !== 'function') return items.map(serialize);
+      // Bound abandoned lists as well (window reload, timed-out requests).
+      if (lazyLists.size >= 128) releaseList(lazyLists.keys().next().value);
+      const sessionId = ++nextId;
+      const results = items.map((item, index) => ({ ...serialize(item), resolveHandle: { sessionId, index } }));
+      lazyLists.set(sessionId, { entry, items, method, serialize, windowId: host._contextStorage.windowId });
+      return results;
+    },
     disposeProvider(entry) {
+      for (const [id, list] of lazyLists) if (list.entry === entry) releaseList(id);
       for (const [id, session] of sessions) if (session.entry === entry) sessions.delete(id);
       for (const task of pending.values()) if (task.entry === entry) task.source.cancel();
     },
@@ -192,14 +232,23 @@ function createLanguageProviders(api, host) {
       }
       if (action === 'release') {
         sessions.delete(params.sessionId);
+        if (lazyLists.get(params.sessionId)?.windowId === host._contextStorage.windowId) releaseList(params.sessionId);
         return;
       }
-      if (!kinds.has(kind)) return;
-      const entry = host._providers[kind].find(p => p.providerId === providerId);
+      const list = action === 'resolveItem' ? lazyLists.get(params.sessionId) : undefined;
+      if (list ? list.windowId !== host._contextStorage.windowId : !kinds.has(kind)) return;
+      const entry = list?.entry ?? host._providers[kind].find(p => p.providerId === providerId);
       if (!entry) return;
       const source = new api.CancellationTokenSource();
-      pending.set(requestId, { entry, source });
+      pending.set(requestId, { entry, source, sessionId: list && params.sessionId });
       try {
+        if (list) {
+          const item = Number.isSafeInteger(params.index) && list.items[params.index];
+          if (!item) return;
+          const result = await entry.provider[list.method](item, source.token);
+          if (source.token.isCancellationRequested || !lazyLists.has(params.sessionId)) return;
+          return list.serialize(result ?? item);
+        }
         if ((kind === 'callHierarchy' || kind === 'typeHierarchy') && action !== 'provide') {
           return await expand(entry, params, source.token);
         }

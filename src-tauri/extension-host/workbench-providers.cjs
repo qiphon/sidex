@@ -94,6 +94,7 @@ function install(api, host) {
         label,
         root: rootUri?.toString(),
         count: sc.count,
+        quickDiff: !!sc.quickDiffProvider?.provideOriginalResource,
         input: { ...inputBox },
         groups: [...groups].map(g => ({
           id: g.id,
@@ -114,6 +115,7 @@ function install(api, host) {
       () => changed.dispose()
     );
     watch(sc, 'count', reg.change);
+    watch(sc, 'quickDiffProvider', reg.change);
     watch(sc, 'acceptInputCommand', reg.change);
     for (const k of ['placeholder', 'enabled', 'visible']) watch(inputBox, k, reg.change);
     sc.dispose = reg.dispose;
@@ -122,11 +124,13 @@ function install(api, host) {
 
   api.comments.createCommentController = (id, label) => {
     const threads = new Set();
+    const controller = { id, label };
     const reg = track(
       'comments',
       id,
       () => ({
         label,
+        canComment: !!controller.commentingRangeProvider,
         threads: [...threads].map(t => ({
           uri: t.uri.toString(),
           range: t.range,
@@ -138,12 +142,11 @@ function install(api, host) {
           }))
         }))
       }),
-      threads,
+      controller,
       () => threads.clear()
     );
-    return {
-      id,
-      label,
+    watch(controller, 'commentingRangeProvider', reg.change);
+    return Object.assign(controller, {
       dispose: reg.dispose,
       createCommentThread(uri, range, comments) {
         const thread = {
@@ -162,7 +165,7 @@ function install(api, host) {
         reg.change();
         return thread;
       }
-    };
+    });
   };
 
   const auth = new Map();
@@ -194,29 +197,52 @@ function install(api, host) {
   }
   api.authentication.getAccounts = async id => {
     await activateAuth(id);
-    const list = (await auth.get(id)?.provider.getSessions(undefined)) || [];
+    const entry = auth.get(id);
+    if (!entry) return [];
+    const list = (await asOwner(host, entry.owner, () => entry.provider.getSessions(undefined, {}))) || [];
+    if (entry !== auth.get(id)) return [];
     return [...new Map(list.map(s => [s.account.id, s.account])).values()];
   };
   api.authentication.getSession = async (id, scopes, opts = {}) => {
+    // Capture the exact request before any activation/consent awaits. Never
+    // put a raw WWW-Authenticate header or a session token on the event bus.
+    const requested = Array.isArray(scopes) ? scopes : scopes?.fallbackScopes;
+    if (!Array.isArray(requested) || requested.some(s => typeof s !== 'string')) throw new TypeError('Expected authentication scopes');
+    scopes = [...requested];
+    opts = { ...opts };
+    const account = opts.account ? { id: opts.account.id, label: opts.account.label } : undefined;
+    if (account && (typeof account.id !== 'string' || typeof account.label !== 'string')) throw new TypeError('Invalid account');
+    const options = account ? { account } : {};
+    if (opts.forceNewSession && opts.createIfNone) throw new Error('forceNewSession and createIfNone cannot be combined');
+    if (opts.silent && (opts.createIfNone || opts.forceNewSession)) throw new Error('silent cannot be combined with interactive session options');
     await activateAuth(id);
     const entry = auth.get(id);
     if (!entry) return;
     const { provider } = entry;
     const caller = owner();
     if (!caller || entry.owner !== caller) {
-      if (opts.silent || !(await modelRequest({ kind: 'authRequest', caller, provider: id, scopes }))) return;
+      if (opts.silent || await modelRequest({ kind: 'authRequest', caller, provider: id, scopes, account }) !== true) return;
       if (auth.get(id) !== entry) return;
     }
-    const list = await provider.getSessions(scopes, opts);
-    const found = list.find(s => !opts.account || opts.account.id === s.account.id);
+    const list = await asOwner(host, entry.owner, () => provider.getSessions(scopes, options));
+    if (auth.get(id) !== entry) return;
+    const found = list.find(s => !account || account.id === s.account.id);
     if (found && !opts.forceNewSession) return found;
-    if (opts.createIfNone || opts.forceNewSession) return provider.createSession(scopes, opts);
+    if (opts.createIfNone || opts.forceNewSession) {
+      const session = await asOwner(host, entry.owner, () => provider.createSession(scopes, options));
+      if (auth.get(id) !== entry) throw new Error('Authentication provider was removed');
+      if (account && session.account.id !== account.id) throw new Error('Unexpected authentication account');
+      return session;
+    }
   };
 
+  installEditors(api, host, track);
+  const participants = installParticipants(api, host, track, send);
   const discover = installDiscovery(api, host, track, providers);
   const kernels = installKernels(api, host, track);
   function modelRequest(payload, token) {
     const windowId = host._contextStorage?.windowId ?? host._activeWindowId;
+    if (!windowId && host._workbenchCommands) return Promise.reject(new Error('No active extension window'));
     if (token?.isCancellationRequested) return Promise.reject(new Error('Cancelled'));
     return new Promise((resolve, reject) => {
       const id = ++next;
@@ -232,7 +258,7 @@ function install(api, host) {
         send({ kind: 'modelCancel', id, windowId });
         finish(null, 'Cancelled');
       });
-      pending.set(id, finish);
+      pending.set(id, { windowId, finish });
       send({ kind: 'modelRequest', id, windowId, ...payload });
     });
   }
@@ -288,6 +314,18 @@ function install(api, host) {
     );
   };
   return {
+    forgetWindow(windowId) {
+      participants.forgetWindow(windowId);
+      for (const request of pending.values()) {
+        if (request.windowId === windowId) request.finish(null, 'Window closed');
+      }
+    },
+    accessInformation(extensionId) {
+      return {
+        onDidChange: modelsChanged.event,
+        canSendRequest: model => extensionModels.hasAccess(extensionId, model)
+      };
+    },
     snapshot: () => [...providers.values()].map(p => p.snapshot()),
     disposeOwner(id) {
       extensionModels.disposeOwner(id);
@@ -295,21 +333,34 @@ function install(api, host) {
     },
     async handle(p) {
       if (p.op === 'modelResponse') {
-        pending.get(p.id)?.(p.value, p.error);
+        const request = pending.get(p.id);
+        const windowId = host._contextStorage?.windowId ?? host._activeWindowId;
+        if (request && request.windowId === windowId) request.finish(p.value, p.error);
         return;
       }
+      if (p.op === 'customEditors') {
+        await activateContributions(host, 'onCustomEditor:');
+        return [...providers.values()].filter(p => p.kind === 'customEditor').map(p => p.snapshot());
+      }
+      if (p.op === 'chatParticipants') {
+        await activateContributions(host, 'onChatParticipant:');
+        return [...providers.values()].filter(p => p.kind === 'participant').map(p => p.snapshot());
+      }
       if (p.op === 'discover') return discover(p.kind);
-      if (p.op === 'kernels') return kernels.list(providers);
+      if (p.op === 'kernels') return kernels.list(providers, p.uri);
       if (p.op === 'cellStatus') return kernels.status(p, providers);
       if (p.op === 'cellStatusOpen') return kernels.openStatus(p, providers);
       if (p.op === 'cellStatusClose') return kernels.closeStatus(p.uri);
       const entry = providers.get(p.key);
       if (!entry) throw new Error('Provider disconnected');
       const expected = {
+        chatAsk: 'participant', chatFeedback: 'participant', chatAction: 'participant', chatClose: 'participant',
+        customAction: 'customEditor', openCustomEditor: 'customEditor', deserialize: 'serializer',
         timeline: 'timeline',
         timelineOpen: 'timeline',
         mcp: 'mcp',
         mcpResolve: 'mcp',
+        original: 'scm', commentRanges: 'comments',
         input: 'scm',
         accept: 'scm',
         open: 'scm',
@@ -322,12 +373,30 @@ function install(api, host) {
       };
       if (expected[p.op] !== entry.kind) throw new Error('Invalid provider operation');
       const obj = entry.object;
+      if (entry.kind === 'participant') return asOwner(host, entry.owner, () => obj.request(p));
       switch (p.op) {
+        case 'customAction':
+        case 'openCustomEditor':
+        case 'deserialize':
         case 'timeline':
         case 'timelineOpen':
         case 'mcp':
         case 'mcpResolve':
           return asOwner(host, entry.owner, () => obj[p.op](p));
+        case 'original':
+        case 'commentRanges': {
+          const source = new api.CancellationTokenSource();
+          const uri = api.Uri.parse(p.uri);
+          try {
+            if (p.op === 'original') {
+              const original = await asOwner(host, entry.owner, () => obj.sc.quickDiffProvider?.provideOriginalResource?.(uri, source.token));
+              return original?.toString();
+            }
+            const doc = await api.workspace.openTextDocument(uri);
+            const value = await asOwner(host, entry.owner, () => obj.commentingRangeProvider?.provideCommentingRanges(doc, source.token));
+            return { ranges: Array.isArray(value) ? value : value?.ranges ?? [], enableFileComments: !!value?.enableFileComments };
+          } finally { source.dispose(); }
+        }
         case 'input':
           obj.setInput(p.value);
           return;
@@ -362,9 +431,323 @@ function install(api, host) {
 
 module.exports = { install };
 
+// Keep live edit callbacks, provider backups and document contents in the
+// worker. The desktop receives dirty state and command availability only.
+function editableDocument(api, host, provider, document, panel, registration, storage, slot, restored, reopen) {
+  const undo = [], redo = [];
+  const owner = host._activationContext.getStore()?.id;
+  const windowId = panel._windowId;
+  const lifetime = new api.CancellationTokenSource();
+  let revision = {}, saved = restored ? undefined : revision;
+  let timer, backup, updating = false, disposed = false;
+  let tail = Promise.resolve();
+  const queue = operation => {
+    const result = tail.then(() => {
+      if (disposed) throw new api.CancellationError();
+      return asOwner(host, owner, operation);
+    });
+    tail = result.catch(() => {});
+    return result;
+  };
+  function publish() {
+    if (disposed) return;
+    host.emit('event', { type: 'customDocument', key: registration.key, windowId, panelId: panel._panelId,
+      uri: document.uri.toString(), dirty: saved !== revision, canUndo: undo.length > 0, canRedo: redo.length > 0 });
+  }
+  async function replaceBackup(next) {
+    const old = backup;
+    await storage.workspaceState.update(slot, next?.id);
+    backup = next;
+    if (old && old.id !== next?.id) old.delete();
+  }
+  function changed() {
+    publish();
+    clearTimeout(timer);
+    if (disposed || !storage || !provider.backupCustomDocument) return;
+    if (saved === revision) {
+      void queue(() => replaceBackup(undefined)).catch(() => {});
+      return;
+    }
+    const expected = revision;
+    timer = setTimeout(() => {
+      void queue(async () => {
+        if (revision !== expected || saved === revision) return;
+        const dir = storage.folder('workspace');
+        if (!dir) return;
+        const destination = api.Uri.file(require('node:path').join(dir, 'backup-' + crypto.randomUUID()));
+        const next = await provider.backupCustomDocument(document, { destination }, lifetime.token);
+        if (expected !== revision || disposed || saved === revision) next.delete();
+        else await replaceBackup(next);
+      }).catch(() => { if (!disposed) host.emit('event', { type: 'showMessage', severity: 'warn', message: 'Custom document backup failed' }); });
+    }, 1000);
+  }
+  const listener = provider.onDidChangeCustomDocument(event => {
+    if (event.document !== document || disposed || updating) return;
+    const before = revision;
+    revision = {};
+    redo.length = 0;
+    if (event.undo && event.redo) undo.push({ event, before, after: revision });
+    else undo.length = 0;
+    changed();
+  });
+  publish();
+  return {
+    windowId,
+    dispose() {
+      disposed = true;
+      clearTimeout(timer);
+      listener.dispose();
+      lifetime.cancel();
+      lifetime.dispose();
+    },
+    run({ action, destination }) {
+      return queue(async () => {
+        if (action === 'undo' || action === 'redo') {
+          const back = action === 'undo';
+          const from = back ? undo : redo;
+          const item = from.at(-1);
+          if (!item) return false;
+          updating = true;
+          try { await item.event[action](); } finally { updating = false; }
+          from.pop();
+          (back ? redo : undo).push(item);
+          revision = back ? item.before : item.after;
+          changed();
+          return true;
+        }
+        const token = lifetime.token;
+        const start = revision;
+        const move = action === 'saveAs' && destination !== document.uri.toString();
+        if (action === 'revert') {
+          await provider.revertCustomDocument(document, token);
+          undo.length = redo.length = 0;
+          revision = saved = {};
+        } else if (move) {
+          const target = api.Uri.parse(destination, true);
+          await provider.saveCustomDocumentAs(document, target, token);
+          if (disposed || revision !== start) return false;
+          await reopen(target.toString());
+        } else if (action === 'save' || action === 'saveAs') {
+          await provider.saveCustomDocument(document, token);
+        } else throw new Error('Invalid custom document action');
+        if (disposed) return false;
+        if (action !== 'revert') saved = start;
+        if (revision === saved) {
+          clearTimeout(timer);
+          if (storage) await replaceBackup(undefined);
+        }
+        publish();
+        if (move && revision === saved) panel.dispose();
+        return true;
+      });
+    }
+  };
+}
+
+function installEditors(api, host, track) {
+  if (!api.window) return;
+  const editors = new Map();
+  host._customEditorProviders = editors;
+  const serializers = new Map();
+  const register = (kind, id, provider, options) => {
+    const map = kind === 'serializer' ? serializers : editors;
+    if (map.has(id)) throw new Error('Duplicate ' + kind + ': ' + id);
+    const owner = host._activationContext.getStore()?.id;
+    const pending = new Set();
+    const documents = new Map();
+    const ops = {
+      async customAction(p) {
+        const session = documents.get(p.panelId);
+        if (!session || session.windowId !== (host._contextStorage.windowId ?? host._activeWindowId)) throw new Error('Custom document unavailable');
+        return session.run(p);
+      },
+      async deserialize({ panelId, title, state, options }) {
+        if (!panelId?.startsWith('revived.') || host._webviewPanels?.has(panelId)) throw new Error('Invalid panel handle');
+        const panel = host._createWebviewPanel(id, title, 1, options, panelId);
+        try { await provider.deserializeWebviewPanel(panel, state); }
+        catch (error) { panel.dispose(); throw error; }
+      },
+      async openCustomEditor({ uri }) {
+        const resource = api.Uri.parse(uri);
+        const source = new api.CancellationTokenSource();
+        pending.add(source);
+        let document, panel;
+        const release = () => {
+          if (panel) {
+            documents.get(panel._panelId)?.dispose();
+            documents.delete(panel._panelId);
+          }
+          const current = document;
+          document = undefined;
+          current?.dispose();
+        };
+        try {
+          const isText = typeof provider.resolveCustomTextEditor === 'function';
+          const text = isText ? await api.workspace.openTextDocument(resource) : undefined;
+          const editable = !isText && typeof provider.onDidChangeCustomDocument === 'function';
+          const storage = editable && owner ? host._contextStorage.storage(owner) : undefined;
+          const slot = JSON.stringify(['sidex.customBackup', id, uri]);
+          const backupId = storage?.workspaceState.get(slot);
+          if (!isText) document = await provider.openCustomDocument(resource, { backupId }, source.token);
+          if (source.token.isCancellationRequested) throw new api.CancellationError();
+          panel = api.window.createWebviewPanel(id, resource.path.split('/').pop() || id, 1, options?.webviewOptions);
+          panel.onDidDispose(() => {
+            if (pending.has(source)) source.cancel();
+            release();
+          });
+          if (editable) {
+            documents.set(panel._panelId, editableDocument(api, host, provider, document, panel, registration,
+              storage, slot, backupId, uri => ops.openCustomEditor({ uri })));
+          }
+          if (isText) await provider.resolveCustomTextEditor(text, panel, source.token);
+          else await provider.resolveCustomEditor(document, panel, source.token);
+        } catch (error) {
+          panel?.dispose();
+          release();
+          throw error;
+        } finally {
+          pending.delete(source);
+          source.dispose();
+        }
+      }
+    };
+    const registration = track(kind, id, () => ({ owner }), ops, () => {
+      map.delete(id);
+      for (const source of pending) source.cancel();
+      for (const doc of documents.values()) doc.dispose();
+      documents.clear();
+    });
+    map.set(id, provider);
+    return { dispose: registration.dispose };
+  };
+  api.window.registerWebviewPanelSerializer = (id, serializer) => register('serializer', id, serializer);
+  api.window.registerCustomEditorProvider = (id, provider, options) => register('customEditor', id, provider, options);
+}
+
+// Only user-visible text and opaque button handles cross the window boundary.
+// Model access still goes through the same per-request confirmation as api.lm.
+function installParticipants(api, host, track, send) {
+  const participants = new Map();
+  let handle = 0;
+  api.chat ??= {};
+  api.chat.createChatParticipant = (id, handler) => {
+    if (participants.has(id)) throw new Error('Duplicate chat participant: ' + id);
+    const owner = host._activationContext?.getStore()?.id;
+    const feedback = new api.EventEmitter();
+    const sessions = new Map();
+    const close = key => {
+      const state = sessions.get(key);
+      sessions.delete(key);
+      state?.active?.cancel();
+    };
+    const participant = {
+      id, requestHandler: handler, onDidReceiveFeedback: feedback.event,
+      dispose() { reg.dispose(); }
+    };
+    const ops = {
+      forgetWindow(windowId) {
+        for (const [key, state] of sessions) if (state.windowId === windowId) close(key);
+      },
+      async request(p) {
+        const windowId = host._contextStorage?.windowId ?? host._activeWindowId;
+        const key = JSON.stringify([windowId, p.session]);
+        if (p.op === 'chatClose') return close(key);
+        const state = sessions.get(key) ?? { windowId, history: [], buttons: new Map() };
+        if (state.active) throw new Error('Chat request in progress');
+        if (p.op === 'chatFeedback') {
+          if (!state.result) throw new Error('No chat result');
+          const kind = p.helpful ? api.ChatResultFeedbackKind.Helpful : api.ChatResultFeedbackKind.Unhelpful;
+          feedback.fire({ result: state.result, kind });
+          return;
+        }
+        if (p.op === 'chatAction') {
+          const command = state.buttons.get(p.handle);
+          if (!command) throw new Error('Chat action expired');
+          await api.commands.executeCommand(command.command, ...(command.arguments ?? []));
+          return;
+        }
+        if (!p.prompt?.trim() || !p.model) throw new Error('A prompt and selected model are required');
+        const source = new api.CancellationTokenSource();
+        const token = source.token;
+        const cancelled = new Promise((_, reject) => token.onCancellationRequested(() => reject(new Error('Cancelled'))));
+        state.active = source;
+        state.buttons.clear();
+        sessions.set(key, state);
+        const parts = [];
+        let open = true;
+        function push(part) {
+          if (!open || token.isCancellationRequested) throw new Error('Chat response stream closed');
+          if (part instanceof api.ChatResponseProgressPart) {
+            send({ kind: 'chatProgress', windowId, session: p.session, message: part.value });
+          } else parts.push(part);
+        }
+        const stream = {
+          push,
+          markdown: value => push(new api.ChatResponseMarkdownPart(value)),
+          anchor: (value, title) => push(new api.ChatResponseAnchorPart(value, title)),
+          reference: (value, icon) => push(new api.ChatResponseReferencePart(value, icon)),
+          filetree: (value, base) => push(new api.ChatResponseFileTreePart(value, base)),
+          button: command => push(new api.ChatResponseCommandButtonPart(command)),
+          progress: value => push(new api.ChatResponseProgressPart(value))
+        };
+        try {
+          const [model] = await Promise.race([api.lm.selectChatModels({ id: p.model }), cancelled]);
+          if (!model) throw api.LanguageModelError.NotFound(p.model);
+          const request = { model, prompt: p.prompt, command: p.command, references: [], toolReferences: [], toolInvocationToken: {} };
+          const context = { history: state.history.slice() };
+          const result = (await Promise.race([participant.requestHandler(request, context, stream, token), cancelled])) ?? {};
+          open = false;
+          if (token.isCancellationRequested) throw new Error('Cancelled');
+          const followups = await Promise.race([
+            participant.followupProvider?.provideFollowups(result, context, token), cancelled
+          ]);
+          if (token.isCancellationRequested) throw new Error('Cancelled');
+          const visible = result.errorDetails?.responseIsFiltered ? [] : parts;
+          state.result = result;
+          state.history.push(
+            new api.ChatRequestTurn(p.prompt, p.command, [], id, []),
+            new api.ChatResponseTurn(visible.filter(part => !(part instanceof api.ChatResponseReferencePart)), result, id, p.command)
+          );
+          const actions = [];
+          const tree = items => items.map(item => item.name + (item.children ? '/\n' + tree(item.children) : '')).join('\n');
+          const text = visible.map(part => {
+            if (part instanceof api.ChatResponseCommandButtonPart) {
+              state.buttons.set(++handle, part.value);
+              actions.push({ handle, title: part.value.title });
+              return '';
+            }
+            if (part instanceof api.ChatResponseMarkdownPart) return part.value.value;
+            if (part instanceof api.ChatResponseFileTreePart) return '\n' + tree(part.value) + '\n';
+            const uri = part.value.uri ?? part.value;
+            return '\n' + (part.title ? part.title + ' ' : '') + uri.toString() + '\n';
+          }).join('');
+          return {
+            text: text + (result.errorDetails ? '\n' + result.errorDetails.message : ''), actions,
+            followups: (followups ?? []).filter(f => !f.participant || f.participant === id)
+              .map(({ prompt, label, command }) => ({ prompt, label, command }))
+          };
+        } finally {
+          state.active = undefined;
+          open = false;
+          source.dispose();
+        }
+      }
+    };
+    const reg = track('participant', id, () => ({ owner }), ops, () => {
+      participants.delete(id);
+      for (const key of sessions.keys()) close(key);
+      feedback.dispose();
+    });
+    participants.set(id, ops);
+    return participant;
+  };
+  return { forgetWindow(windowId) { for (const ops of participants.values()) ops.forgetWindow(windowId); } };
+}
+
 function installKernels(api, host, track) {
   const running = new Map();
   const selected = new Map();
+  const controllers = new Set();
   const jobs = new Map();
   function cancelCells(ctrl, uri) {
     for (const [cell, op] of running) {
@@ -374,8 +757,13 @@ function installKernels(api, host, track) {
     }
   }
   api.notebooks.createNotebookController = (id, notebookType, label, handler) => {
+    const identity = JSON.stringify([host._activationContext?.getStore()?.id, id]);
+    if (controllers.has(identity)) throw new Error('Duplicate notebook controller: ' + id);
+    controllers.add(identity);
+    const preferred = new Set();
     const changed = new api.EventEmitter();
     const ops = {
+      preferred: uri => preferred.has(uri),
       async run(params) {
         const { uri } = params;
         if (jobs.has(uri)) throw new Error('Notebook already executing');
@@ -428,6 +816,7 @@ function installKernels(api, host, track) {
         if (selected.get(uri)?.ctrl === ctrl) await ctrl.interruptHandler?.(selected.get(uri).doc);
       },
       close(uri) {
+        preferred.delete(uri);
         if (selected.get(uri)?.ctrl !== ctrl) return;
         if (jobs.get(uri)?.ctrl === ctrl) jobs.get(uri).cancel();
         cancelCells(ctrl, uri);
@@ -443,6 +832,8 @@ function installKernels(api, host, track) {
       () => ({ label: ctrl.label, notebookType }),
       ops,
       () => {
+        controllers.delete(identity);
+        preferred.clear();
         for (const op of running.values())
           if (op.ctrl === ctrl) {
             op.source.cancel();
@@ -461,6 +852,13 @@ function installKernels(api, host, track) {
       supportsExecutionOrder: false,
       onDidChangeSelectedNotebooks: changed.event,
       dispose: reg.dispose,
+      updateNotebookAffinity(notebook, affinity) {
+        if (notebook.notebookType !== notebookType) return;
+        const uri = notebook.uri.toString();
+        if (affinity === api.NotebookControllerAffinity.Preferred) preferred.add(uri);
+        else preferred.delete(uri);
+        reg.change();
+      },
       createNotebookCellExecution(cell) {
         if (running.has(cell)) throw new Error('Cell already executing');
         const source = new api.CancellationTokenSource();
@@ -475,6 +873,7 @@ function installKernels(api, host, track) {
         };
         const list = value => (Array.isArray(value) ? value : [value]);
         const replaceItems = (items, output) => {
+          if (running.get(cell)?.source !== source) throw new Error('Cell execution has ended');
           if (!cell.outputs.includes(output)) throw new Error('Output no longer exists');
           output.items = items;
           update(cell, [...cell.outputs]);
@@ -484,6 +883,7 @@ function installKernels(api, host, track) {
           token: source.token,
           start(startTime) {
             cell.executionSummary = { timing: { startTime } };
+            host._notebookExecutionChanged?.(cell);
           },
           end(success, endTime) {
             if (running.get(cell)?.source !== source) return;
@@ -492,6 +892,7 @@ function installKernels(api, host, track) {
               executionOrder: execution.executionOrder,
               timing: { ...cell.executionSummary?.timing, endTime }
             };
+            host._notebookExecutionChanged?.(cell);
             running.delete(cell);
             source.dispose();
             complete();
@@ -506,10 +907,10 @@ function installKernels(api, host, track) {
             update(target, [...target.outputs, ...list(output)]);
           },
           async replaceOutputItems(items, output) {
-            replaceItems(items, [...items], output);
+            replaceItems([...list(items)], output);
           },
           async appendOutputItems(items, output) {
-            replaceItems([...output.items, ...items], output);
+            replaceItems([...output.items, ...list(items)], output);
           }
         };
         running.set(cell, { ctrl, source, end: execution.end, done });
@@ -575,13 +976,15 @@ function installKernels(api, host, track) {
       release(uri);
       if (!selected.has(uri) && !jobs.has(uri)) host._closeWorkbenchNotebook?.(uri);
     },
-    async list(providers) {
+    async list(providers, uri) {
       const event = 'onNotebook:jupyter-notebook';
       const owners = host._activationOwners().events.get(event) ?? [];
       await Promise.allSettled([...owners].map(id => host._activateExtension(id)));
       return [...providers.values()]
-        .map(p => p.snapshot())
-        .filter(p => p.kind === 'kernel' && p.notebookType === 'jupyter-notebook');
+        .filter(p => p.kind === 'kernel')
+        .map(p => p.object.preferred(uri) ? { ...p.snapshot(), preferred: true } : p.snapshot())
+        .filter(p => p.notebookType === 'jupyter-notebook')
+        .sort((a, b) => Number(!!b.preferred) - Number(!!a.preferred));
     }
   };
 }
@@ -623,7 +1026,7 @@ function installDiscovery(api, host, track, providers) {
           page = await provider.provideTimeline(uri, options, token);
         } else page = await provider.provideWorkspaceTimeline(options, token);
         return {
-          cursor: page?.cursor,
+          cursor: page?.cursor ?? page?.paging?.cursor,
           items: (page?.items ?? []).map(item => ({
             label: item.label, resourceUri: item.resourceUri?.toString(), timestamp: item.timestamp,
             description: item.description, handle: item.command && remember(item.command)
@@ -661,8 +1064,12 @@ function installDiscovery(api, host, track, providers) {
   }
 
   api.workspace ??= {};
-  api.workspace.registerTimelineProvider = (id, label, scheme, provider) =>
-    register('timeline', id, label, [scheme].flat(), provider, provider.onDidChangeTimeline);
+  api.workspace.registerTimelineProvider = (id, label, scheme, provider) => {
+    if (scheme === undefined && label && typeof label === 'object') {
+      return register('timeline', label.id, label.label, [id].flat(), label, label.onDidChange);
+    }
+    return register('timeline', id, label, [scheme].flat(), provider, provider.onDidChangeTimeline);
+  };
   api.workspace.registerWorkspaceTimelineProvider = (id, label, provider) =>
     register('timeline', id, label, undefined, provider, provider.onDidChangeWorkspaceTimeline);
   api.lm.registerMcpServerDefinitionProvider = (id, provider) =>
@@ -730,6 +1137,7 @@ function chatResponse(api, invoke, token) {
 }
 
 function installLanguageModels(api, host, owner, modelRequest, changed) {
+  const identities = new WeakMap();
   const tools = new Map();
   const providers = new Map();
   const noCancel = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
@@ -793,7 +1201,7 @@ function installLanguageModels(api, host, owner, modelRequest, changed) {
       check(token);
       if (providers.get(vendor) !== entry) throw api.LanguageModelError.NotFound(id);
     }
-    return {
+    const model = {
       id, name, vendor, family, version, maxInputTokens, capabilities,
       async countTokens(text, token = noCancel) {
         await authorize(token);
@@ -806,8 +1214,15 @@ function installLanguageModels(api, host, owner, modelRequest, changed) {
           () => entry.provider.provideLanguageModelChatResponse(info, messages, opts, progress, token)), token);
       }
     };
+    identities.set(model, entry);
+    return model;
   }
   return {
+    hasAccess(extensionId, model) {
+      // SideX asks for one-shot consent, so cross-extension access is never persisted.
+      const entry = identities.get(model);
+      return entry && entry === providers.get(model.vendor) && entry.owner === extensionId ? true : undefined;
+    },
     async select(vendor) {
       await activateContributions(host, 'onLanguageModelChatProvider:' + (vendor ?? ''), vendor !== undefined);
       const entries = [...providers].filter(([name]) => !vendor || vendor === name);

@@ -124,6 +124,7 @@ function createContextStorage(host) {
     get workspaceChecks() { return context()?.workspaceChecks; },
     clearWorkspaceChecks() { for (const scope of windows.values()) scope.workspaceChecks.clear(); },
     get folders() { return context()?.folders ?? (windowId() ? [] : undefined); },
+    get workspaceInfo() { return context()?.workspaceInfo; },
     initialize(params) {
       const windowId = params.windowId ?? host._activeWindowId ?? '';
       initialWindow ??= windowId;
@@ -131,6 +132,12 @@ function createContextStorage(host) {
       const next = {
         workspaceChecks: previous?.workspaceChecks ?? new Map(),
         folders: params.workspaceFolders ?? previous?.folders ?? [],
+        workspaceInfo: params.workspaceFolders ? {
+          names: params.workspaceFolderNames,
+          name: params.workspaceName,
+          file: params.workspaceFile,
+          editable: params.workspaceFoldersEditable !== false
+        } : previous?.workspaceInfo,
         workspaceId: params.workspaceFolders?.length ? params.workspaceId : undefined,
         isTrusted: params.isTrusted === true,
         isDefaultProfile: params.isDefaultProfile,

@@ -6,7 +6,7 @@ import { raceCancellation } from '../../../../base/common/async.js';
 import type { CancellationToken } from '../../../../base/common/cancellation.js';
 import { WorkspaceSymbolProviderRegistry, type IWorkspaceSymbol } from '../../search/common/search.js';
 import { registerTransferProvider } from './desktopTransferProviders.js';
-import type { DocumentHighlight, InlineValue, SemanticTokensLegend, SignatureHelp } from '../../../../editor/common/languages.js';
+import type { DocumentHighlight, IColor, InlineValue, SemanticTokensLegend, SignatureHelp } from '../../../../editor/common/languages.js';
 import type { IDisposable } from '../../../../base/common/lifecycle.js';
 import { URI } from '../../../../base/common/uri.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
@@ -19,7 +19,7 @@ import type { ILanguageFeaturesService } from '../../../../editor/common/service
 import { CallHierarchyProviderRegistry, type CallHierarchyItem } from '../../callHierarchy/common/callHierarchy.js';
 import { TypeHierarchyProviderRegistry } from '../../typeHierarchy/common/typeHierarchy.js';
 
-type ProviderKind = 'inlineCompletion' | 'callHierarchy' | 'typeHierarchy' | 'linkedEditing' | 'workspaceSymbol' | 'inlineValues'
+type ProviderKind = 'color' | 'inlineCompletion' | 'callHierarchy' | 'typeHierarchy' | 'linkedEditing' | 'workspaceSymbol' | 'inlineValues'
 	| 'signatureHelp' | 'semanticTokens' | 'semanticTokensRange' | 'onTypeFormatting' | 'evaluatableExpression' | 'multiDocumentHighlight' | 'documentPaste' | 'documentDrop';
 type Request = <T>(type: string, params: Record<string, unknown>) => Promise<T>;
 type WirePosition = { line: number; character: number };
@@ -82,6 +82,24 @@ export function registerDesktopLanguageProvider(kind: ProviderKind, provider: Pr
 		return registerTransferProvider(kind, selector, {
 			...provider.metadata, id: provider.extensionId, supportsPrepare: provider.supportsPrepare, supportsResolve: provider.supportsResolve
 		}, features, invoke);
+	}
+	if (kind === 'color') {
+		type Edit = { range: WireRange; newText: string };
+		type Presentation = { label: string; textEdit?: Edit; additionalTextEdits?: Edit[] };
+		const toEdit = (edit: Edit) => ({ range: reviveRange(edit.range), text: edit.newText });
+		return features.colorProvider.register(selector, {
+			async provideDocumentColors(model, token) {
+				const colors = await invoke<{ range: WireRange; color: IColor }[]>('provide', documentParams(model), token);
+				return colors?.map(item => ({ range: reviveRange(item.range), color: item.color }));
+			},
+			async provideColorPresentations(model, { color, range }, token) {
+				const choices = await invoke<Presentation[]>('present', { ...documentParams(model), color, range: toRange(range) }, token);
+				return choices?.map(item => ({
+					label: item.label, textEdit: item.textEdit && toEdit(item.textEdit),
+					additionalTextEdits: item.additionalTextEdits?.map(toEdit)
+				}));
+			},
+		});
 	}
 	if (kind === 'workspaceSymbol') {
 		type SymbolDto = Omit<IWorkspaceSymbol, 'location'> & {
@@ -147,15 +165,26 @@ export function registerDesktopLanguageProvider(kind: ProviderKind, provider: Pr
 			tokenTypes: Array.isArray(provider.metadata?.tokenTypes) ? provider.metadata.tokenTypes : [],
 			tokenModifiers: Array.isArray(provider.metadata?.tokenModifiers) ? provider.metadata.tokenModifiers : []
 		});
-		const tokens = async (model: ITextModel, token: CancellationToken, range?: IRange) => {
-			const result = await provide<{ data: number[]; resultId?: string }>(model, undefined, token, { range: range && toRange(range) });
-			return result && { data: new Uint32Array(result.data), resultId: result.resultId };
-		};
+		type Full = { data: number[]; resultId?: string };
+		type Delta = { edits: { start: number; deleteCount: number; data?: number[] }[]; resultId?: string };
+		const full = (result: Full) => ({ data: new Uint32Array(result.data), resultId: result.resultId });
 		return kind === 'semanticTokensRange' ? features.documentRangeSemanticTokensProvider.register(selector, {
-			getLegend, provideDocumentRangeSemanticTokens: (model, range, token) => tokens(model, token, range)
+			getLegend,
+			async provideDocumentRangeSemanticTokens(model, range, token) {
+				const result = await provide<Full>(model, undefined, token, { range: toRange(range) });
+				return result && full(result);
+			}
 		}) : features.documentSemanticTokensProvider.register(selector, {
-			getLegend, provideDocumentSemanticTokens: (model, _id, token) => tokens(model, token),
-			releaseDocumentSemanticTokens() { /* Full token arrays are returned by value. */ }
+			getLegend,
+			async provideDocumentSemanticTokens(model, lastResultId, token) {
+				const result = await provide<Full | Delta>(model, undefined, token, { lastResultId });
+				if (!result) { return undefined; }
+				return 'edits' in result ? {
+					resultId: result.resultId,
+					edits: result.edits.map(edit => ({ ...edit, data: edit.data && new Uint32Array(edit.data) }))
+				} : full(result);
+			},
+			releaseDocumentSemanticTokens() { /* The worker keeps no token arrays. */ }
 		});
 	}
 	if (kind === 'evaluatableExpression') {

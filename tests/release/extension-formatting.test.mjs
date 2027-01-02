@@ -1,3 +1,4 @@
+import { apiCase } from '../vscode-api/case.mjs';
 import { expect, test } from 'bun:test';
 import { prepareBunVscodeShim, cleanupBunVscodeShim } from '../../src-tauri/extension-host/bun-vscode-shim.cjs';
 
@@ -71,12 +72,17 @@ function exerciseHost() {
 
 const wire = exerciseHost();
 
-test('only the selected formatter sees the current buffer and formatting options', () => {
+apiCase([
+  'DocumentFormattingEditProvider.provideDocumentFormattingEdits', 'FormattingOptions.tabSize', 'TextEdit.newText'
+], 'only the selected formatter sees the current buffer and formatting options', () => {
   expect(wire.document.calls).toEqual([['oxc', 'let x=1', 0, 2]]);
   expect(wire.document.result.map(edit => edit.newText)).toEqual(['oxc']);
 });
 
-test('range formatting routes to one registration and preserves the selected span', () => {
+apiCase([
+  'DocumentRangeFormattingEditProvider.provideDocumentRangeFormattingEdits', 'FormattingOptions.tabSize',
+  'TextEdit.range'
+], 'range formatting routes to one registration and preserves the selected span', () => {
   expect(wire.range.calls).toEqual([['oxc', 'let x=1', 4, 2]]);
   expect(wire.range.result).toEqual([{ newText: 'oxc', range: {
     start: { line: 0, character: 4 }, end: { line: 0, character: 7 }

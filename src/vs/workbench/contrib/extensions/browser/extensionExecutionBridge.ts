@@ -3,25 +3,30 @@
  * workbench's normal main-thread services own tasks, DAP sessions and test runs.
  *--------------------------------------------------------------------------------------------*/
 import { CancellationToken } from '../../../../base/common/cancellation.js';
-import { Disposable, DisposableMap, toDisposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableMap, type IDisposable, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { URI } from '../../../../base/common/uri.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
 import { MainThreadTask } from '../../../api/browser/mainThreadTask.js';
 import { MainThreadDebugService } from '../../../api/browser/mainThreadDebugService.js';
+import { MainThreadDecorations } from '../../../api/browser/mainThreadDecorations.js';
 import type { IDebugSessionFullDto } from '../../../api/common/extHost.protocol.js';
 import type { IExtHostContext } from '../../../services/extensions/common/extHostCustomers.js';
 import { IDebugService } from '../../debug/common/debug.js';
 import { convertToDAPaths, convertToVSCPaths } from '../../debug/common/debugUtils.js';
 import { TauriExecutableDebugAdapter } from '../../debug/tauri/tauriDebugAdapter.js';
 import { ITerminalService } from '../../terminal/browser/terminal.js';
+import { ITerminalProfileService } from '../../terminal/common/terminal.js';
+import { ITerminalLinkProviderService } from '../../terminalContrib/links/browser/links.js';
+import { DesktopTerminalBridge } from './desktopTerminalBridge.js';
 import { ExtensionTestBridge } from './extensionTestBridge.js';
 
 // The request/response transport is bound to one worker socket. Old replies must
 // never reach a replacement worker, even if it reuses the same numeric handle.
 export interface ExecutionTransport {
 	windowId?: string;
+	registerUriHandler?(owner: string, displayName: string): IDisposable;
 	send(params: Record<string, unknown>): void;
 	request(params: Record<string, unknown>, timeoutMs?: number): Promise<unknown>;
 	reply(id: number, value: unknown): void;
@@ -37,8 +42,11 @@ export class ExtensionExecutionBridge extends Disposable {
 	private readonly registrations = this._register(new DisposableMap<number>());
 	private readonly factories = new Map<string, number>();
 	private readonly owners = new Map<number, string>();
+	private readonly linkProviders = new Set<number>();
+	private readonly terminalLinks = this._register(new MutableDisposable());
 	private readonly nativeAdapters = this._register(new DisposableMap<number, TauriExecutableDebugAdapter>());
 	private readonly debug: MainThreadDebugService;
+	private decorations?: MainThreadDecorations;
 	private tasks?: MainThreadTask;
 	private tests?: ExtensionTestBridge;
 	private operationId = 0;
@@ -85,9 +93,43 @@ export class ExtensionExecutionBridge extends Disposable {
 
 	private async dispatch(msg: ExecutionMessage): Promise<unknown> {
 		const { action, handle } = msg;
+		if (action === 'fileDecorationsChanged') {
+			return this.decorations?.$onDidChange(handle, msg.resources);
+		}
 		if (this.registrations.has(handle) && action !== 'testController' && action !== 'unregister') { return; }
 		switch (action) {
 			case 'unregister': this.registrations.deleteAndDispose(handle); break;
+			case 'uriHandler': {
+				const handler = this.rpc.registerUriHandler?.(msg.owner, msg.displayName);
+				if (handler) { this.registrations.set(handle, handler); }
+				break;
+			}
+			case 'fileDecorations': {
+				// Reuse the workbench's per-frame queue instead of issuing one
+				// round trip for every visible row in the Explorer.
+				const service = this.decorations ??= this._register(this.instantiation.createInstance(MainThreadDecorations, proxyContext({
+					$provideDecorations: (handle: number, requests: object[], token: CancellationToken) => {
+						if (!requests.length) { return Promise.resolve({}); }
+						return this.call({ action: 'provideDecorations', handle, requests }, token, 5000).catch(error => {
+							if (this.registrations.has(handle)) { this.log.warn('[ExtHost] File decoration request failed', error); }
+							return {};
+						});
+					}
+				})));
+				this.registrations.set(handle, toDisposable(() => service.$unregisterDecorationProvider(handle)));
+				service.$registerDecorationProvider(handle, msg.owner ?? 'sidex.extension');
+				break;
+			}
+			case 'terminalProfile': {
+				const profiles = this.instantiation.invokeFunction(accessor => accessor.get(ITerminalProfileService));
+				this.registrations.set(handle, profiles.registerTerminalProfileProvider(msg.owner, msg.profileId, {
+					createContributedTerminalProfile: async options => {
+						await this.call({ action: 'createTerminalProfile', handle, options });
+					}
+				}));
+				break;
+			}
+			case 'terminalLinks': this.registerTerminalLinks(handle); break;
 			case 'taskProvider': {
 				this.owners.set(handle, msg.owner ?? 'sidex.extension');
 				const tasks = this.taskService();
@@ -150,6 +192,45 @@ export class ExtensionExecutionBridge extends Disposable {
 				return this.testService().event(msg);
 		}
 		return undefined;
+	}
+
+	private registerTerminalLinks(handle: number): void {
+		// The terminal accepts a single external detector. Merge results from
+		// the active extension providers, isolating failures per registration.
+		if (!this.terminalLinks.value) {
+			const { links, terminals } = this.instantiation.invokeFunction(accessor => ({
+				links: accessor.get(ITerminalLinkProviderService), terminals: accessor.get(ITerminalService)
+			}));
+			this.terminalLinks.value = links.registerLinkProvider({
+				provideLinks: async (instance, line) => {
+					const terminalId = DesktopTerminalBridge.terminalId(terminals, instance);
+					if (!terminalId) { return []; }
+					const groups = await Promise.all(Array.from(this.linkProviders, async handle => {
+						try {
+							const results = await this.call({ action: 'provideTerminalLinks', handle, terminalId, line }, undefined, 5000) as
+								{ id: number; startIndex: number; length: number; label?: string }[];
+							if (!this.linkProviders.has(handle)) { return []; }
+							return results.map(({ id, startIndex, length, label }) => ({
+								startIndex, length, label, activate: () => {
+									if (this.linkProviders.has(handle)) {
+										this.rpc.send({ action: 'activateTerminalLink', handle, terminalId, linkId: id });
+									}
+								}
+							}));
+						} catch (error) {
+							this.log.warn('[ExtHost] Terminal link provider failed', error);
+							return [];
+						}
+					}));
+					return groups.flat();
+				}
+			});
+		}
+		this.linkProviders.add(handle);
+		this.registrations.set(handle, toDisposable(() => {
+			this.linkProviders.delete(handle);
+			if (!this.linkProviders.size) { this.terminalLinks.clear(); }
+		}));
 	}
 
 	private testService(): ExtensionTestBridge {

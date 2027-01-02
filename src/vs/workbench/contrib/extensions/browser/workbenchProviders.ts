@@ -1,7 +1,9 @@
 import { Emitter, Event } from '../../../../base/common/event.js';
-import { Disposable, DisposableStore, IDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore, IDisposable, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { observableValue } from '../../../../base/common/observable.js';
 import { ResourceTree } from '../../../../base/common/resourceTree.js';
+import { generateUuid } from '../../../../base/common/uuid.js';
+import { IProgressService, ProgressLocation } from '../../../../platform/progress/common/progress.js';
 import { URI } from '../../../../base/common/uri.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { MarkdownString } from '../../../../base/common/htmlContent.js';
@@ -18,24 +20,27 @@ import { IConfigurationService } from '../../../../platform/configuration/common
 import { localize2 } from '../../../../nls.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { AuthenticationSession, AuthenticationSessionsChangeEvent, IAuthenticationService } from '../../../services/authentication/common/authentication.js';
+import { IQuickDiffService } from '../../scm/common/quickDiff.js';
 import { ISCMProvider, ISCMResource, ISCMResourceGroup, ISCMService } from '../../scm/common/scm.js';
+import type { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
+import { IWebviewWorkbenchService } from '../../webviewPanel/browser/webviewWorkbenchService.js';
 import { ISidexChatService } from '../../sidexChat/browser/sidexChatService.js';
 import { cellStatus } from '../../notebook/common/cellStatus.js';
 import { serverHttpUrl } from '../../sidexChat/browser/localServer.js';
 
 interface Changes {
-	kind: 'scm'; key: string; id: string; label: string; root?: string; count?: number; accept?: string;
+	kind: 'scm'; key: string; id: string; label: string; root?: string; count?: number; accept?: string; quickDiff?: boolean;
 	input: { placeholder: string; value: string; visible: boolean; enabled: boolean };
 	groups: { id: string; label: string; hideWhenEmpty: boolean; items: {
 		uri: string; context?: string; tooltip?: string; strikeThrough?: boolean; faded?: boolean; hasCommand: boolean;
 	}[] }[];
 }
 interface Review {
-	kind: 'comments'; key: string; label: string;
+	kind: 'comments'; key: string; label: string; canComment?: boolean;
 	threads: { uri: string; range?: { start: { line: number } }; comments: { text: string; author: string }[] }[];
 }
 interface ModelRequest {
-	kind: 'modelRequest' | 'authRequest' | 'toolRequest'; name?: string; detail?: string; provider?: string; scopes?: string[]; id: number; caller?: string; model?: string; messages?: { role: string; content: string }[];
+	kind: 'modelRequest' | 'authRequest' | 'toolRequest'; name?: string; detail?: string; provider?: string; scopes?: string[]; account?: { id: string; label: string }; id: number; caller?: string; model?: string; messages?: { role: string; content: string }[];
 }
 interface DiscoveryProvider {
 	kind: 'timeline' | 'mcp'; key: string; label: string; schemes?: string[];
@@ -47,6 +52,9 @@ interface ServerInfo {
 	label: string; transport: string; version?: string; handle: number;
 }
 export type ProviderEvent = Changes | Review | ModelRequest | DiscoveryProvider |
+	{ kind: 'customEditor' | 'serializer'; key: string; id: string; owner?: string } |
+	{ kind: 'participant'; key: string; id: string; owner?: string } |
+	{ kind: 'chatProgress'; session: string; message: string } |
 	{ kind: 'cellStatus'; key: string; notebookType: string } |
 	{ kind: 'auth'; key: string; id: string; label: string; multiple: boolean } |
 	{ kind: 'remove' | 'sessionsChanged' | 'kernel'; key: string } | { kind: 'modelCancel'; id: number };
@@ -58,11 +66,13 @@ export class WorkbenchProviders extends Disposable {
 	private readonly repositories = new Map<string, (data: Changes) => void>();
 	private readonly reviews = new Map<string, Review>();
 	private readonly sessions = new Map<string, Emitter<AuthenticationSessionsChangeEvent>>();
+	private readonly chatProgress = new Map<string, (message: string) => void>();
 	private readonly models = new Map<number, AbortController>();
 	private readonly marks = this._register(new DisposableStore());
 
 	constructor(
 		private readonly request: Request,
+		private readonly bindPanel: (panelId: string, input: WebviewInput) => void,
 		@IInstantiationService private readonly instantiation: IInstantiationService,
 		@IModelService private readonly modelService: IModelService,
 		@IEditorService private readonly editorService: IEditorService
@@ -70,7 +80,7 @@ export class WorkbenchProviders extends Disposable {
 		super();
 		this._register(CommandsRegistry.registerCommand('_sidex.kernel', (_, args) => {
 			const { op, key, uri, cells, index, metadata } = args as Record<string, unknown>;
-			if (op === 'kernels') { return request({ op }); }
+			if (op === 'kernels') { return request({ op, uri }); }
 			if ((op !== 'run' && op !== 'interrupt' && op !== 'close') || typeof key !== 'string' || !key.startsWith('kernel:') || typeof uri !== 'string') {
 				throw new Error('Invalid notebook request');
 			}
@@ -80,6 +90,26 @@ export class WorkbenchProviders extends Disposable {
 			if (this.reviews.size) { this.updateComments(model.uri.toString()); }
 		}));
 		const bridge = this;
+		this._register(registerAction2(class extends Action2 {
+			constructor() {
+				super({ id: 'sidex.editor.openCustom', title: localize2('openCustomEditor', 'Open Active File with Extension Editor'), f1: true });
+			}
+			async run() {
+				const resource = bridge.editorService.activeEditor?.resource;
+				if (!resource) { throw new Error('请先打开需要查看的文件。'); }
+				const choices = await request({ op: 'customEditors' }) as { key: string; id: string; owner?: string }[];
+				if (!choices.length) { throw new Error('未找到可用的扩展编辑器。'); }
+				const quick = bridge.instantiation.invokeFunction(a => a.get(IQuickInputService));
+				const choice = await quick.pick(choices.map(p => ({ label: p.id, description: p.owner, key: p.key })), { placeHolder: '选择扩展编辑器' });
+				if (choice) { await request({ op: 'openCustomEditor', key: choice.key, uri: resource.toString() }); }
+			}
+		}));
+		this._register(registerAction2(class extends Action2 {
+			constructor() {
+				super({ id: 'sidex.chat.askParticipant', title: localize2('askParticipant', 'Chat: Ask Extension Participant'), f1: true });
+			}
+			run() { return bridge.askParticipant(); }
+		}));
 		this._register(registerAction2(class extends Action2 {
 			constructor() {
 				super({ id: 'sidex.timeline.show', title: localize2('extensionTimeline', 'Timeline: Show Extension History'), f1: true });
@@ -121,6 +151,28 @@ export class WorkbenchProviders extends Disposable {
 				this.records.get(event.key)?.dispose();
 				this.records.delete(event.key);
 				break;
+			case 'serializer': {
+				if (this.records.has(event.key)) { break; }
+				const service = this.instantiation.invokeFunction(a => a.get(IWebviewWorkbenchService));
+				this.records.set(event.key, service.registerResolver({
+					canResolve: panel => panel.viewType === event.id,
+					resolveWebview: async (panel, token) => {
+						if (token.isCancellationRequested) { return; }
+						const panelId = 'revived.' + generateUuid();
+						let state: unknown;
+						if (panel.webview.state) {
+							try { state = JSON.parse(panel.webview.state); } catch { /* Ignore invalid persisted state. */ }
+						}
+						this.bindPanel(panelId, panel);
+						await this.request({ op: 'deserialize', key: event.key, panelId, state, title: panel.getName(),
+							options: { enableScripts: panel.webview.contentOptions.allowScripts } });
+					}
+				}));
+				break;
+			}
+			case 'chatProgress':
+				this.chatProgress.get(event.session)?.(event.message);
+				break;
 			case 'cellStatus':
 				if (event.notebookType === 'jupyter-notebook') {
 					this.records.get(event.key)?.dispose();
@@ -153,6 +205,51 @@ export class WorkbenchProviders extends Disposable {
 		}
 	}
 
+	private async askParticipant(): Promise<void> {
+		const { quick, chat, dialog, progress } = this.instantiation.invokeFunction(a => ({
+			quick: a.get(IQuickInputService), chat: a.get(ISidexChatService), dialog: a.get(IDialogService), progress: a.get(IProgressService)
+		}));
+		const participants = await this.request({ op: 'chatParticipants' }) as { key: string; id: string; owner?: string }[];
+		if (!participants.length) { await dialog.info('未找到已启用的扩展聊天参与者。'); return; }
+		const participant = await quick.pick(participants.map(p => ({ label: p.id, description: p.owner, key: p.key })), { placeHolder: '选择接收问题的扩展' });
+		if (!participant) { return; }
+		if (!chat.availableModels.length) { await dialog.info('请先在 SideX 设置中启用可用的模型。'); return; }
+		const model = await quick.pick(chat.availableModels.map(m => ({ label: m.name, description: m.provider, id: m.id })), { placeHolder: '选择提供给扩展的模型' });
+		if (!model) { return; }
+		const session = generateUuid();
+		const send = (op: string, values?: Record<string, unknown>) => this.request({ key: participant.key, session, op, ...values });
+		const close = () => send('chatClose').catch(() => undefined);
+		const input = () => quick.input({ prompt: '问题将发送给扩展 ' + (participant.description || participant.label), placeHolder: '输入问题或 /命令 问题' });
+		let prompt = await input();
+		type Reply = { text: string; actions: { title: string; handle: number }[]; followups: { prompt: string; label?: string; command?: string }[] };
+		try {
+			while (prompt?.trim()) {
+				const match = /^\/(\S+)\s+([\s\S]+)/.exec(prompt);
+				const question = { prompt: match?.[2] ?? prompt, command: match?.[1], model: model.id };
+				let cancelled = false;
+				const result = await progress.withProgress({ location: ProgressLocation.Notification, title: participant.label, cancellable: true }, async reporter => {
+					this.chatProgress.set(session, message => reporter.report({ message }));
+					try { return await send('chatAsk', question) as Reply; }
+					catch (error) { if (!cancelled) { throw error; } return undefined; }
+					finally { this.chatProgress.delete(session); }
+				}, () => { cancelled = true; void close(); });
+				if (cancelled || !result) { return; }
+				const { confirmed } = await dialog.confirm({
+					type: 'info', message: participant.label, detail: result.text || '扩展没有返回文本。', primaryButton: '继续或反馈', cancelButton: '关闭'
+				});
+				if (!confirmed) { return; }
+				const choices = [
+					{ label: '继续提问', run: input },
+					...result.followups.map(f => ({ label: f.label || f.prompt, description: f.prompt, run: async () => (f.command ? '/' + f.command + ' ' : '') + f.prompt })),
+					...result.actions.map(action => ({ label: '执行扩展命令 · ' + action.title, run: async () => { await send('chatAction', { handle: action.handle }); return undefined; } })),
+					...[true, false].map(helpful => ({ label: helpful ? '有帮助' : '没有帮助', run: async () => { await send('chatFeedback', { helpful }); return undefined; } }))
+				];
+				const choice = await quick.pick(choices, { placeHolder: '选择后续操作' });
+				prompt = await choice?.run();
+			}
+		} finally { await close(); }
+	}
+
 	private async modelRequest(event: ModelRequest) {
 		const controller = new AbortController();
 		this.models.set(event.id, controller);
@@ -172,7 +269,7 @@ export class WorkbenchProviders extends Disposable {
 				const { confirmed } = await dialog.confirm({
 					message: '允许扩展访问账户凭据？',
 					detail: (event.caller || '未识别的扩展') + ' 请求访问 ' + event.provider + ' 的会话。权限范围 ' +
-						(event.scopes?.join(', ') || '默认') + '。仅向可信扩展提供访问令牌。',
+						(event.scopes?.join(', ') || '默认') + (event.account ? '。账户 ' + event.account.label + ' (' + event.account.id + ')' : '') + '。仅向可信扩展提供访问令牌。',
 					primaryButton: '仅允许这一次'
 				});
 				reply.value = confirmed;
@@ -243,10 +340,24 @@ export class WorkbenchProviders extends Disposable {
 	}
 
 	private async showComments() {
-		const choice = await this.instantiation.invokeFunction(a => a.get(IQuickInputService)).pick(
-			this.threads().map(t => ({ label: t.body, description: t.uri.path + ' · ' + t.line, t })), { placeHolder: '选择评论以定位代码' });
+		const resource = this.editorService.activeEditor?.resource;
+		const entries = this.threads().map(t => ({ label: t.body, description: t.uri.path + ' · ' + t.line, uri: t.uri, line: t.line }));
+		if (resource && this.modelService.getModel(resource)) {
+			const ranges = await Promise.allSettled([...this.reviews.values()].filter(r => r.canComment).map(async review => {
+				const result = await this.request({ key: review.key, op: 'commentRanges', uri: resource.toString() }) as {
+					ranges: { start: { line: number }; end: { line: number } }[]; enableFileComments: boolean;
+				};
+				const options = result.ranges.map(r => ({
+					label: review.label, description: `可评论行 ${r.start.line + 1}–${r.end.line + 1}`, uri: resource, line: r.start.line + 1
+				}));
+				if (result.enableFileComments) { options.push({ label: review.label, description: '可评论整个文件', uri: resource, line: 1 }); }
+				return options;
+			}));
+			for (const result of ranges) { if (result.status === 'fulfilled') { entries.push(...result.value); } }
+		}
+		const choice = await this.instantiation.invokeFunction(a => a.get(IQuickInputService)).pick(entries, { placeHolder: '选择评论或可评论范围以定位代码' });
 		if (choice) {
-			await this.editorService.openEditor({ resource: choice.t.uri, options: { selection: { startLineNumber: choice.t.line, startColumn: 1 } } });
+			await this.editorService.openEditor({ resource: choice.uri, options: { selection: { startLineNumber: choice.line, startColumn: 1 } } });
 		}
 	}
 
@@ -316,7 +427,12 @@ export class WorkbenchProviders extends Disposable {
 			artifactProvider: observableValue(this, undefined), historyProvider: observableValue(this, undefined),
 			actionButton: observableValue(this, undefined), statusBarCommands: observableValue(this, undefined),
 			get acceptInputCommand() { return data.accept ? { id: commit, title: data.accept } : undefined; },
-			getOriginalResource: async () => null, dispose() { }
+			getOriginalResource: async uri => {
+				if (!data.quickDiff) { return null; }
+				const original = await this.request({ op: 'original', key, uri: uri.toString() }) as string | undefined;
+				return original ? URI.parse(original) : null;
+			},
+			dispose() { }
 		};
 		const repository = scm.registerSCMProvider(provider);
 		store.add(CommandsRegistry.registerCommand(commit, () => this.request({ op: 'accept', key })));
@@ -324,8 +440,16 @@ export class WorkbenchProviders extends Disposable {
 		store.add(repository.input.onDidChange(() => {
 			if (!applying) { void this.request({ op: 'input', key, value: repository.input.value }).catch(() => undefined); }
 		}));
+		const quickDiff = store.add(new MutableDisposable());
 		this.repositories.set(key, next => {
 			data = next;
+			if (data.quickDiff && !quickDiff.value) {
+				const service = this.instantiation.invokeFunction(a => a.get(IQuickDiffService));
+				quickDiff.value = service.addQuickDiffProvider({
+					id: provider.id + '.quickDiff', label: data.label, kind: 'primary', rootUri,
+					getOriginalResource: uri => provider.getOriginalResource(uri)
+				});
+			} else if (!data.quickDiff) { quickDiff.clear(); }
 			applying = true;
 			try {
 				if (repository.input.value !== data.input.value) { repository.input.setValue(data.input.value, false); }

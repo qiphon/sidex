@@ -69,7 +69,7 @@ export class ExtHostTimeline implements IExtHostTimeline {
 
 	registerTimelineProvider(
 		scheme: string | string[],
-		provider: vscode.TimelineProvider,
+		provider: vscode.LegacyTimelineProvider,
 		extensionId: ExtensionIdentifier,
 		commandConverter: CommandsConverter
 	): IDisposable {
@@ -182,6 +182,7 @@ export class ExtHostTimeline implements IExtHostTimeline {
 
 				return {
 					...props,
+					label: props.label ?? props.resourceUri?.path ?? source,
 					id: props.id ?? undefined,
 					handle: handle,
 					source: source,

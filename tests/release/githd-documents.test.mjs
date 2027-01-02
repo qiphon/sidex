@@ -1,3 +1,4 @@
+import { apiCase } from '../vscode-api/case.mjs';
 import { expect, test } from 'bun:test';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -8,7 +9,10 @@ import { prepareBunVscodeShim, cleanupBunVscodeShim } from '../../src-tauri/exte
 import { URI } from '../../src/vs/base/common/uri.ts';
 import { Range } from '../../src/vs/editor/common/core/range.ts';
 
-test('GitHD history document retains its URI, generated text and language', async () => {
+apiCase([
+  'TextDocumentContentProvider.provideTextDocumentContent', 'TextDocument.uri', 'TextDocument.getText',
+  'languages.setTextDocumentLanguage'
+], 'GitHD history document retains its URI, generated text and language', async () => {
   const { root } = prepareBunVscodeShim();
   const result = Bun.spawnSync([process.execPath, '-e', `
     await import('./src-tauri/extension-host/host.cjs');
@@ -173,7 +177,10 @@ test('a GitHD comparison reads both revisions from the containing repository', a
   }
 });
 
-test('GitHD can compare editor document identity and compose trusted line-end hover details', () => {
+apiCase([
+  'HoverProvider.provideHover', 'Hover.contents', 'MarkdownString.isTrusted', 'TextDocument.isDirty',
+  'TextDocument.isClosed'
+], 'GitHD can compare editor document identity and compose trusted line-end hover details', () => {
   const { root } = prepareBunVscodeShim();
   try {
     const result = Bun.spawnSync([process.execPath, '-e', `

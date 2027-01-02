@@ -13,13 +13,12 @@ function install(api, host) {
     return reply;
   };
   const next = () => ++host._reqId;
-  function register(action, provider, properties) {
+  function register(action, provider, properties, owner = host._activationContext.getStore()?.id) {
     const handle = next();
-    const owner = host._activationContext.getStore()?.id;
     const describe = () => ({ action, handle, owner, ...properties() });
     const dispose = new api.Disposable(() => {
       providers.delete(handle);
-      if (action === 'testController') provider.close();
+      if (['testController', 'terminalLinks', 'terminalProfile', 'fileDecorations', 'uriHandler'].includes(action)) provider.close();
       if (action === 'taskProvider') releaseTasks(handle);
       for (const op of operations.values()) if (op.handle === handle) op.source.cancel();
       emit('unregister', { handle });
@@ -32,8 +31,10 @@ function install(api, host) {
   const snapshot = () => [...providers.values()].map(entry => entry.describe());
   const folder = uri => uri && api.workspace.getWorkspaceFolder(api.Uri.from(uri));
   const { releaseTasks, forgetTasks, ...taskHandlers } = installTasks(api, host, { register, next, request, currentWindow, emit, folder });
-  const debugHandlers = installDebug(api, host, { register, request, currentWindow, emit, folder, providers });
+  const { forgetDebug, ...debugHandlers } = installDebug(api, host, { register, request, currentWindow, emit, folder, providers });
   const testHandlers = require('./test-controller.cjs').install(api, { register, emit, next, currentWindow, request });
+  const { registerTerminalProfiles, ...terminalHandlers } = require('./terminal-api.cjs').install(api, host, { register, next });
+  const decorationHandlers = installDecorations(api, register, emit);
 
   async function handle(msg) {
     const { action, handle, operationId } = msg;
@@ -65,7 +66,7 @@ function install(api, host) {
     const source = new api.CancellationTokenSource();
     if (operationId) operations.set(key, { handle, source });
     try {
-      const handlers = { ...taskHandlers, ...debugHandlers, ...testHandlers };
+      const handlers = { ...taskHandlers, ...debugHandlers, ...testHandlers, ...terminalHandlers, ...decorationHandlers };
       if (!Object.hasOwn(handlers, action)) throw new Error('Unknown extension execution request');
       return await handlers[action](msg, entry?.provider, source.token, entry?.owner);
     } finally {
@@ -79,10 +80,60 @@ function install(api, host) {
   function forgetWindow(windowId) {
     for (const [key, op] of operations) if (key.startsWith(windowId + ':')) op.source.cancel();
     forgetTasks(windowId);
+    forgetDebug(windowId);
+    host._forgetTerminals?.(windowId);
     testHandlers.cancelTests({ windowId });
     testHandlers.disposeTestRun({ windowId });
   }
-  return { snapshot, handle, disposeOwner, forgetWindow };
+  return {
+    snapshot, handle, disposeOwner, forgetWindow, registerTerminalProfiles,
+    registerUriHandler: (owner, displayName, slot) => register('uriHandler', slot, () => ({ displayName }), owner)
+  };
+}
+
+function installDecorations(api, register, emit) {
+  api.window.registerFileDecorationProvider = provider => {
+    let listener;
+    const entry = { provider, close() { listener?.dispose(); } };
+    const registration = register('fileDecorations', entry, () => ({}));
+    try {
+      listener = provider.onDidChangeFileDecorations?.(changed => {
+        const resources = Array.isArray(changed) ? changed : changed && [changed];
+        // A full invalidation is cheaper than shipping a large repository over IPC.
+        emit('fileDecorationsChanged', { handle: registration.handle, resources: resources?.length > 250 ? undefined : resources });
+      });
+      return registration;
+    } catch (error) {
+      registration.dispose();
+      throw error;
+    }
+  };
+  let segmenter;
+  function validBadge(badge) {
+    if (badge === undefined) return true;
+    if (typeof badge !== 'string') return false;
+    if (badge.length <= 2) return true;
+    segmenter ??= new Intl.Segmenter();
+    let characters = 0;
+    for (const _ of segmenter.segment(badge)) if (++characters > 2) return false;
+    return true;
+  }
+  return {
+    async provideDecorations({ requests }, { provider }, token) {
+      const result = Object.create(null);
+      // One throwing provider call must not reject the rest of this UI batch.
+      await Promise.allSettled(requests.map(async ({ id, uri }) => {
+        const data = await provider.provideFileDecoration(api.Uri.from(uri), token);
+        if (token.isCancellationRequested || !data) return;
+        const { badge, tooltip, color, propagate } = data;
+        if ((!badge && !tooltip && !color) || !validBadge(badge)) return;
+        if (tooltip !== undefined && typeof tooltip !== 'string') return;
+        if (color !== undefined && typeof color?.id !== 'string') return;
+        result[id] = [!!propagate, tooltip, badge, color && { id: color.id }];
+      }));
+      return result;
+    }
+  };
 }
 
 function installTasks(api, host, { register, next, request, currentWindow, emit, folder }) {
@@ -90,6 +141,9 @@ function installTasks(api, host, { register, next, request, currentWindow, emit,
   const activePtys = new Map();
   const matchStart = new api.EventEmitter(), matchEnd = new api.EventEmitter();
   const executions = new Map();
+  // A short-lived task can start and finish before the workbench returns its
+  // resolved id. Keep completed executions only while a reply is outstanding.
+  const pending = new Map();
   const start = new api.EventEmitter(),
     end = new api.EventEmitter();
   const processStart = new api.EventEmitter(),
@@ -114,7 +168,7 @@ function installTasks(api, host, { register, next, request, currentWindow, emit,
       definition: task.definition,
       execution,
       source: { label: task.source, extensionId, scope },
-      group: group && { _id: group.id, isDefault: !!group.isDefault },
+      group: group && { _id: group.id, isDefault: group.isDefault },
       detail: task.detail,
       presentationOptions: task.presentationOptions,
       runOptions: task.runOptions,
@@ -143,7 +197,14 @@ function installTasks(api, host, { register, next, request, currentWindow, emit,
       execution,
       dto.problemMatchers
     );
-    if (dto.group) task.group = Object.assign(new api.TaskGroup(dto.group._id), { isDefault: dto.group.isDefault });
+    if (dto.group) {
+      const { _id, isDefault } = dto.group;
+      const group = api.TaskGroup.from(_id);
+      // Preserve an absent flag. Explicit defaults belong to this task, never
+      // to the shared Build/Test group, and workbench glob strings are private.
+      task.group = isDefault === undefined && group ? group : new api.TaskGroup(_id, group?.label);
+      if (typeof isDefault === 'boolean') task.group.isDefault = isDefault;
+    }
     return Object.assign(task, {
       isBackground: !!dto.isBackground,
       detail: dto.detail,
@@ -173,13 +234,20 @@ function installTasks(api, host, { register, next, request, currentWindow, emit,
     async executeTask(task) {
       const id = 'sidex-task-' + next();
       const windowId = currentWindow();
+      const batch = pending.get(windowId) ?? { count: 0, ended: new Map() };
+      pending.set(windowId, batch);
+      batch.count++;
       try {
         const dto = serialize(task, host._activationContext.getStore()?.id, undefined, id);
         const reply = await request('executeTask', { id, task: dto }, windowId);
-        return begin(reply?.id ?? id, task, windowId);
+        if (pending.get(windowId) !== batch) throw new Error('Task window was closed');
+        const resolved = reply?.id ?? id;
+        return batch.ended.get(resolved) ?? begin(resolved, task, windowId);
       } catch (error) {
         callbacks.delete(id);
         throw error;
+      } finally {
+        if (--batch.count === 0 && pending.get(windowId) === batch) pending.delete(windowId);
       }
     },
     onDidStartTask: start.event,
@@ -195,6 +263,7 @@ function installTasks(api, host, { register, next, request, currentWindow, emit,
       for (const [id, entry] of callbacks) if (entry.handle === handle) callbacks.delete(id);
     },
     forgetTasks(windowId) {
+      pending.delete(windowId);
       for (const [id, entry] of callbacks) if (entry.windowId === windowId) callbacks.delete(id);
       for (const key of executions.keys()) {
         if (!key.startsWith(windowId + ':')) continue;
@@ -229,6 +298,7 @@ function installTasks(api, host, { register, next, request, currentWindow, emit,
       if (kind === 'matchStart') matchStart.fire({ execution });
       if (kind === 'matchEnd') matchEnd.fire({ execution, hasErrors });
       if (kind === 'end') {
+        pending.get(windowId)?.ended.set(id, execution);
         executions.delete(key);
         if (activePtys.has(key)) {
           host._detachTaskPty(activePtys.get(key));
@@ -245,6 +315,7 @@ function installDebug(api, host, { register, request, currentWindow, emit, folde
   const sessions = new Map(),
     adapters = new Map(),
     breakpoints = [];
+  const sessionWindows = new WeakMap();
   const started = new api.EventEmitter(),
     ended = new api.EventEmitter(),
     active = new api.EventEmitter();
@@ -262,6 +333,7 @@ function installDebug(api, host, { register, request, currentWindow, emit, folde
         getDebugProtocolBreakpoint: b => request('debugBreakpoint', { id: dto.id, breakpointId: b.id }, windowId)
       };
       sessions.set(dto.id, value);
+      sessionWindows.set(value, windowId);
     }
     if (dto.folderUri) value.workspaceFolder = folder(dto.folderUri);
     if (dto.parent) value.parentSession = sessions.get(dto.parent);
@@ -269,9 +341,15 @@ function installDebug(api, host, { register, request, currentWindow, emit, folde
   }
   function focus(value) {
     if (focused !== value) {
+      if (api.debug.activeStackItem && api.debug.activeStackItem.session !== value) host.emit('debugFocus', {});
       focused = value;
       active.fire(value);
     }
+  }
+  function endSession(value) {
+    if (!value || !sessions.delete(value.id)) return;
+    if (focused === value) focus(undefined);
+    ended.fire(value);
   }
   host.on('debugFocus', msg => {
     if (msg?.session) focus(session(msg.session, currentWindow()));
@@ -296,19 +374,35 @@ function installDebug(api, host, { register, request, currentWindow, emit, folde
     onDidReceiveDebugSessionCustomEvent: custom.event,
     onDidChangeBreakpoints: bp.event,
     activeDebugConsole: { append: consoleWrite, appendLine: v => consoleWrite(v + '\n') },
-    asDebugSourceUri: source => api.Uri.file(source.path ?? ''),
+    asDebugSourceUri(source, session) {
+      if (typeof source.sourceReference === 'number' && source.sourceReference > 0) {
+        const prefix = session ? 'session=' + encodeURIComponent(session.id) + '&' : '';
+        return api.Uri.parse('debug:' + encodeURIComponent(source.path || '') + '?' + prefix + 'ref=' + source.sourceReference);
+      }
+      if (source.path) return api.Uri.file(source.path);
+      throw new Error('Cannot create a debug URI without a path or sourceReference');
+    },
     addBreakpoints(items) {
-      breakpoints.push(...items);
-      bp.fire({ added: items, removed: [], changed: [] });
-      emit('debugBreakpoints', { add: items, windowId: currentWindow() });
+      const known = new Set(breakpoints.map(item => item.id));
+      const added = items.filter(item => {
+        if (known.has(item.id)) return false;
+        known.add(item.id);
+        return true;
+      });
+      if (!added.length) return;
+      breakpoints.push(...added);
+      bp.fire({ added, removed: [], changed: [] });
+      emit('debugBreakpoints', { add: added, windowId: currentWindow() });
     },
     removeBreakpoints(items) {
+      const removed = [];
       for (const item of items) {
-        const idx = breakpoints.indexOf(item);
-        if (idx >= 0) breakpoints.splice(idx, 1);
+        const idx = breakpoints.findIndex(existing => existing.id === item.id);
+        if (idx >= 0) removed.push(...breakpoints.splice(idx, 1));
       }
-      bp.fire({ added: [], removed: items, changed: [] });
-      emit('debugBreakpoints', { remove: items, windowId: currentWindow() });
+      if (!removed.length) return;
+      bp.fire({ added: [], removed, changed: [] });
+      emit('debugBreakpoints', { remove: removed, windowId: currentWindow() });
     }
   });
   Object.defineProperties(api.debug, {
@@ -325,6 +419,10 @@ function installDebug(api, host, { register, request, currentWindow, emit, folde
     entry.socket?.destroy();
   }
   return {
+    forgetDebug(windowId) {
+      for (const [key, entry] of adapters) if (entry.windowId === windowId) close(key);
+      for (const value of sessions.values()) if (sessionWindows.get(value) === windowId) endSession(value);
+    },
     async debugConfig(msg, provider, token) {
       const target = folder(msg.folder);
       if (msg.method === 'provide') return provider.provideDebugConfigurations(target, token);
@@ -375,9 +473,7 @@ function installDebug(api, host, { register, request, currentWindow, emit, folde
           focus(s);
           break;
         case 'end':
-          if (s === focused) focus(undefined);
-          sessions.delete(s.id);
-          ended.fire(s);
+          endSession(s);
           break;
         case 'custom':
           custom.fire({ session: s, event: msg.event.event, body: msg.event.body });
@@ -408,7 +504,7 @@ function installDebug(api, host, { register, request, currentWindow, emit, folde
           } catch {}
         }
       };
-      const entry = { notify };
+      const entry = { notify, windowId: msg.windowId };
       adapters.set(key, entry);
       const send = (kind, payload) =>
         emit('debugAdapter', { windowId: msg.windowId, adapterId: msg.adapterId, kind, ...payload });
@@ -429,7 +525,10 @@ function installDebug(api, host, { register, request, currentWindow, emit, folde
             desc.path || { port: desc.port, host: desc.host || '127.0.0.1' }
           ));
           let buffer = Buffer.alloc(0);
-          socket.on('error', err => send('error', { error: err.message }));
+          socket.on('error', err => {
+            notify('onError', err);
+            send('error', { error: err.message });
+          });
           socket.on('close', () => {
             if (adapters.has(key)) {
               send('exit', { code: 0 });
@@ -471,7 +570,14 @@ function installDebug(api, host, { register, request, currentWindow, emit, folde
       if (!entry) return;
       if (kind === 'input') {
         entry.notify('onWillReceiveMessage', message);
-        if (entry.inline) entry.inline.handleMessage(message);
+        if (entry.inline) {
+          try {
+            entry.inline.handleMessage(message);
+          } catch (error) {
+            entry.notify('onError', error);
+            throw error;
+          }
+        }
         if (entry.socket) {
           const data = Buffer.from(JSON.stringify(message));
           entry.socket.write(Buffer.concat([Buffer.from('Content-Length: ' + data.length + '\r\n\r\n'), data]));

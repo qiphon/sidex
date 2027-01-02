@@ -20,7 +20,12 @@ function message(m) {
     expected: m.expectedOutput,
     actual: m.actualOutput,
     location: location(m.location),
-    contextValue: m.contextValue
+    contextValue: m.contextValue,
+    stackTrace: m.stackTrace?.map(frame => ({
+      label: frame.label,
+      uri: frame.uri,
+      position: frame.position && { lineNumber: frame.position.line + 1, column: frame.position.character + 1 }
+    }))
   };
 }
 
@@ -57,6 +62,9 @@ function install(api, { register, emit, next, currentWindow, request }) {
     if (!id || id.includes('\0') || controllers.has(id)) throw new Error('Invalid or duplicate test controller ' + id);
     const runProfiles = new Map();
     const items = new Map();
+    // A root item has no public parent but still belongs to a collection.
+    // Remember ownership independently so moving it cannot publish two paths.
+    const containers = new WeakMap();
     let disposed = false,
       queued = false;
     let rootResolved = false;
@@ -73,18 +81,30 @@ function install(api, { register, emit, next, currentWindow, request }) {
     }
     function collection(parent) {
       const values = new Map();
+      function validate(item) {
+        if (!containers.has(item)) throw new Error('Test item must belong to this controller');
+        for (let p = parent; p; p = p.parent) if (p === item) throw new Error('Cyclic test tree');
+      }
+      function detach(item) {
+        containers.set(item, undefined);
+        item.parent = undefined;
+      }
       return {
         get size() {
           return values.size;
         },
         [Symbol.iterator]: () => values.entries(),
         get: key => values.get(key),
-        forEach: (fn, thisArg) => values.forEach(item => fn.call(thisArg, item, this)),
+        forEach(fn, thisArg) {
+          values.forEach(item => fn.call(thisArg, item, this));
+        },
         add(item) {
-          for (let p = parent; p; p = p.parent) if (p === item) throw new Error('Cyclic test tree');
+          validate(item);
           if (values.get(item.id) === item) return;
           const old = values.get(item.id);
-          if (old) old.parent = undefined;
+          if (old) detach(old);
+          containers.get(item)?.delete(item.id);
+          containers.set(item, this);
           values.set(item.id, item);
           item.parent = parent;
           changed();
@@ -92,7 +112,8 @@ function install(api, { register, emit, next, currentWindow, request }) {
         replace(list) {
           const ids = new Set(list.map(i => i.id));
           if (ids.size !== list.length) throw new Error('Duplicate test ids');
-          for (const old of values.values()) old.parent = undefined;
+          for (const item of list) validate(item);
+          for (const old of values.values()) detach(old);
           values.clear();
           for (const item of list) this.add(item);
           changed();
@@ -101,7 +122,7 @@ function install(api, { register, emit, next, currentWindow, request }) {
           const item = values.get(key);
           if (item) {
             values.delete(key);
-            item.parent = undefined;
+            detach(item);
             changed();
           }
         }
@@ -109,7 +130,8 @@ function install(api, { register, emit, next, currentWindow, request }) {
     }
     function createItem(key, name, uri) {
       if (!key || key.includes('\0')) throw new Error('Invalid test id');
-      const item = { id: key, uri };
+      const item = { id: key, uri, parent: undefined };
+      containers.set(item, undefined);
       item.children = collection(item);
       for (const [k, initial] of Object.entries({
         label: name,
@@ -238,14 +260,17 @@ function install(api, { register, emit, next, currentWindow, request }) {
         continuous: !!req.continuous,
         preserveFocus: !!req.preserveFocus
       });
+      function itemPath(item) {
+        const testId = paths.get(item);
+        if (!testId || !containers.has(item)) throw new Error('Test item must belong to this controller');
+        return testId;
+      }
       function report(item, result, duration, messages) {
         if (!sessions.has(state)) return;
         flush();
-        const testId = paths.get(item);
-        if (!testId) throw new Error('Test item must belong to a controller');
         emit('testState', {
           ...common,
-          testId,
+          testId: itemPath(item),
           state: result,
           duration,
           messages: messages && [].concat(messages).map(message)
@@ -290,7 +315,7 @@ function install(api, { register, emit, next, currentWindow, request }) {
         appendOutput(output, loc, item) {
           if (!sessions.has(state)) return;
           flush();
-          emit('testOutput', { ...common, output, location: location(loc), testId: item && paths.get(item) });
+          emit('testOutput', { ...common, output, location: location(loc), testId: item && itemPath(item) });
         }
       };
       retained.set(taskId, {
@@ -320,6 +345,7 @@ function install(api, { register, emit, next, currentWindow, request }) {
         id,
         label,
         items: collection(),
+        refreshHandler: undefined,
         createTestItem: createItem,
         createRunProfile,
         createTestRun,
@@ -409,7 +435,8 @@ function install(api, { register, emit, next, currentWindow, request }) {
         include,
         (msg.exclude ?? []).map(i => ctx.items.get(i)).filter(Boolean),
         profile,
-        !!msg.continuous
+        !!msg.continuous,
+        msg.preserveFocus
       );
       const source = new api.CancellationTokenSource();
       const state = { ...msg, source, controllerId: ctx.controller.id, tasks: new Set() };

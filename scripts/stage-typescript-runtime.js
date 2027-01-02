@@ -130,6 +130,14 @@ export async function stageDesktopLanguageResources({ root = process.cwd(), plat
   // the installed app selects the right executable, not the CI host's arch.
   for (const arch of ['x64', 'arm64']) {
     const target = path.join(host, 'runtime', `${platform}-${arch}`);
+    // The macOS packager selects runtime folders per architecture. Include
+    // the same pure JS codecs as the workbench in each selected folder.
+    const iconv = require.resolve('@vscode/iconv-lite-umd');
+    const codecs = path.join(target, 'iconv');
+    fs.mkdirSync(codecs, { recursive: true });
+    fs.copyFileSync(iconv, path.join(codecs, 'iconv-lite-umd.cjs'));
+    fs.copyFileSync(iconv + '.LICENSE.txt', path.join(codecs, 'iconv-lite-umd.js.LICENSE.txt'));
+    fs.copyFileSync(path.resolve(path.dirname(iconv), '../LICENSE'), path.join(codecs, 'LICENSE'));
     const tsrsPackage = `@tsrs/${platform}-${arch}${platform === 'linux' ? '-gnu' : ''}`;
     const tsrsBinary = path.join(target, 'tsrs', tsrsExecutable);
     const marker = path.join(target, 'versions.json');

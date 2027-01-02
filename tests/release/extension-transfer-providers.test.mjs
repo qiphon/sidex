@@ -1,3 +1,4 @@
+import { apiCase } from '../vscode-api/case.mjs';
 import { test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { prepareBunVscodeShim, cleanupBunVscodeShim } from '../../src-tauri/extension-host/bun-vscode-shim.cjs';
@@ -23,7 +24,17 @@ function isolated(run) {
   }
 }
 
-test('copy, paste and drop providers round-trip real VS Code values, file data, additional edits and resolution', () => isolated(async () => {
+apiCase([
+  'DocumentPasteEditProvider.prepareDocumentPaste', 'DocumentPasteEditProvider.provideDocumentPasteEdits',
+  'DocumentPasteEditProvider.resolveDocumentPasteEdit', 'DocumentPasteEditContext.only',
+  'DocumentPasteEditContext.triggerKind', 'DocumentPasteTriggerKind.PasteAs', 'DocumentPasteEdit.kind',
+  'DocumentPasteEdit.yieldTo', 'DocumentPasteEdit.insertText', 'DocumentPasteEdit.additionalEdit',
+  'DocumentDropOrPasteEditKind.contains', 'DocumentDropEditProvider.provideDocumentDropEdits',
+  'DocumentDropEditProvider.resolveDocumentDropEdit', 'DocumentDropEdit.title', 'DocumentDropEdit.insertText',
+  'DocumentDropEdit.additionalEdit', 'DataTransfer.get', 'DataTransfer.set', 'DataTransferItem.asString',
+  'DataTransferItem.value', 'DataTransferItem.asFile', 'DataTransferFile.name', 'DataTransferFile.uri',
+  'DataTransferFile.data'
+], 'copy, paste and drop providers round-trip real VS Code values, file data, additional edits and resolution', () => isolated(async () => {
   const host = require('./src-tauri/extension-host/host.cjs');
   process.removeAllListeners('uncaughtException');
   const vs = require('vscode');

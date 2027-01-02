@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { stageDesktopLanguageResources } from '../../scripts/stage-typescript-runtime.js';
 import { installedOxc } from '../bun-migration/helpers.mjs';
 
@@ -39,6 +40,11 @@ test(`desktop packaging stages a self-contained TS component and both ${platform
     const host = path.join(root, 'src-tauri/extension-host');
     for (const arch of ['x64', 'arm64']) {
       assert.ok(fs.existsSync(path.join(host, 'runtime', platform + '-' + arch, 'oxfmt/dist/cli.js')));
+      const codec = path.join(host, 'runtime', platform + '-' + arch, 'iconv');
+      assert.ok(fs.existsSync(path.join(codec, 'LICENSE')));
+      assert.ok(fs.existsSync(path.join(codec, 'iconv-lite-umd.js.LICENSE.txt')));
+      const { default: iconv } = await import(pathToFileURL(path.join(codec, 'iconv-lite-umd.cjs')).href);
+      assert.equal(iconv.decode(Uint8Array.of(0xd6, 0xd0, 0xce, 0xc4), 'gbk'), '中文');
     }
     const wasm = path.join(host, 'wasm-extensions/typescript-language-extension');
     assert.match(fs.readFileSync(path.join(wasm, 'sidex.toml'), 'utf8'), /wasm = "\.\/typescript_language_extension\.wasm"/);

@@ -1,3 +1,4 @@
+import { apiCase } from '../vscode-api/case.mjs';
 import { test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { prepareBunVscodeShim, cleanupBunVscodeShim } from '../../src-tauri/extension-host/bun-vscode-shim.cjs';
@@ -46,7 +47,20 @@ test('language registrations preserve method, metadata, identity and disposal ac
   }
 }));
 
-test('language providers handle live Monaco requests across the serialized worker boundary', () => isolated(async () => {
+apiCase([
+  'SignatureHelpProvider.provideSignatureHelp', 'SignatureHelpProviderMetadata.triggerCharacters',
+  'SignatureHelpProviderMetadata.retriggerCharacters', 'SignatureHelpContext.triggerCharacter',
+  'SignatureHelpContext.isRetrigger', 'SignatureHelpContext.activeSignatureHelp',
+  'SignatureHelpTriggerKind.TriggerCharacter', 'ParameterInformation.label',
+  'LinkedEditingRangeProvider.provideLinkedEditingRanges', 'LinkedEditingRanges.ranges',
+  'LinkedEditingRanges.wordPattern', 'OnTypeFormattingEditProvider.provideOnTypeFormattingEdits',
+  'FormattingOptions.tabSize', 'DocumentRangeSemanticTokensProvider.provideDocumentRangeSemanticTokens',
+  'SemanticTokens.data', 'SemanticTokensLegend.tokenTypes',
+  'EvaluatableExpressionProvider.provideEvaluatableExpression', 'EvaluatableExpression.expression',
+  'InlineValuesProvider.provideInlineValues', 'InlineValueContext.stoppedLocation',
+  'WorkspaceSymbolProvider.provideWorkspaceSymbols', 'WorkspaceSymbolProvider.resolveWorkspaceSymbol',
+  'SymbolInformation.containerName', 'SymbolInformation.location', 'SymbolInformation.name'
+], 'language providers handle live Monaco requests across the serialized worker boundary', () => isolated(async () => {
   const host = require('./src-tauri/extension-host/host.cjs');
   const vs = require('vscode');
   const { LanguageFeatureRegistry } = await import('./src/vs/editor/common/languageFeatureRegistry.ts');

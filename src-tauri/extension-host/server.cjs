@@ -439,7 +439,11 @@ class ClientConnection {
       // Async providers also return replies through host-event. Typed events
       // can have their own IDs (e.g. status bar items) unrelated to requests.
       if (msg?.type === 'sidex:host-event' && msg.event?.type) {
-        if (msg.event.type === 'terminalEnvironment' && msg.event.windowId !== this._windowId) return;
+        if ((msg.event.type === 'terminalEnvironment' || msg.event.type === 'extensionClipboard') &&
+            msg.event.windowId !== this._windowId) return;
+        // Panel contents and dirty state belong to the creating window, even
+        // when an extension updates the panel from another window's callback.
+        if (msg.event.panelId && msg.event.windowId && msg.event.windowId !== this._windowId) return;
         this._sendJson(msg.event);
         return;
       }
@@ -529,6 +533,11 @@ class ClientConnection {
         isTrusted: params?.isTrusted === true,
         environmentVariableCollections: Array.isArray(params?.environmentVariableCollections) ? params.environmentVariableCollections : [],
         workspaceFolders: Array.isArray(params?.workspaceFolders) ? params.workspaceFolders : [],
+        workspaceFolderNames: Array.isArray(params?.workspaceFolderNames)
+          ? params.workspaceFolderNames.map(name => typeof name === 'string' ? name : undefined) : undefined,
+        workspaceName: typeof params?.workspaceName === 'string' ? params.workspaceName : undefined,
+        workspaceFile: typeof params?.workspaceFile === 'string' ? params.workspaceFile : undefined,
+        workspaceFoldersEditable: params?.workspaceFoldersEditable !== false,
       },
     });
 

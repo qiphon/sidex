@@ -7,76 +7,6 @@ declare module 'vscode' {
 
 	// https://github.com/microsoft/vscode/issues/84297
 
-	export class TimelineItem {
-		/**
-		 * A timestamp (in milliseconds since 1 January 1970 00:00:00) for when the timeline item occurred.
-		 */
-		timestamp: number;
-
-		/**
-		 * A human-readable string describing the timeline item.
-		 */
-		label: string;
-
-		/**
-		 * Optional id for the timeline item. It must be unique across all the timeline items provided by this source.
-		 *
-		 * If not provided, an id is generated using the timeline item's timestamp.
-		 */
-		id?: string;
-
-		/**
-		 * The icon path or {@link ThemeIcon} for the timeline item.
-		 */
-		iconPath?: Uri | { light: Uri; dark: Uri } | ThemeIcon;
-
-		/**
-		 * A human readable string describing less prominent details of the timeline item.
-		 */
-		description?: string;
-
-		/**
-		 * The tooltip text when you hover over the timeline item.
-		 */
-		tooltip?: string | MarkdownString | undefined;
-
-		/**
-		 * The {@link Command} that should be executed when the timeline item is selected.
-		 */
-		command?: Command;
-
-		/**
-		 * Context value of the timeline item. This can be used to contribute specific actions to the item.
-		 * For example, a timeline item is given a context value as `commit`. When contributing actions to `timeline/item/context`
-		 * using `menus` extension point, you can specify context value for key `timelineItem` in `when` expression like `timelineItem == commit`.
-		 * ```
-		 *	"contributes": {
-		 *		"menus": {
-		 *			"timeline/item/context": [
-		 *				{
-		 *					"command": "extension.copyCommitId",
-		 *					"when": "timelineItem == commit"
-		 *				}
-		 *			]
-		 *		}
-		 *	}
-		 * ```
-		 * This will show the `extension.copyCommitId` action only for items where `contextValue` is `commit`.
-		 */
-		contextValue?: string;
-
-		/**
-		 * Accessibility information used when screen reader interacts with this timeline item.
-		 */
-		accessibilityInformation?: AccessibilityInformation;
-
-		/**
-		 * @param label A human-readable string describing the timeline item
-		 * @param timestamp A timestamp (in milliseconds since 1 January 1970 00:00:00) for when the timeline item occurred
-		 */
-		constructor(label: string, timestamp: number);
-	}
-
 	export interface TimelineChangeEvent {
 		/**
 		 * The {@link Uri} of the resource for which the timeline changed.
@@ -104,20 +34,12 @@ declare module 'vscode' {
 		readonly items: readonly TimelineItem[];
 	}
 
-	export interface TimelineOptions {
-		/**
-		 * A provider-defined cursor specifying the starting point of the timeline items that should be returned.
-		 */
-		cursor?: string;
-
-		/**
-		 * An optional maximum number timeline items or the all timeline items newer (inclusive) than the timestamp or id that should be returned.
-		 * If `undefined` all timeline items should be returned.
-		 */
-		limit?: number | { timestamp: number; id?: string };
+	export interface LegacyTimelineOptions {
+		readonly cursor?: string;
+		readonly limit?: number | { timestamp: number; id?: string };
 	}
 
-	export interface TimelineProvider {
+	export interface LegacyTimelineProvider {
 		/**
 		 * An optional event to signal that the timeline for a source has changed.
 		 * To signal that the timeline for all resources (uris) has changed, do not pass any argument or pass `undefined`.
@@ -143,7 +65,7 @@ declare module 'vscode' {
 		 * @return The {@link TimelineResult timeline result} or a thenable that resolves to such. The lack of a result
 		 * can be signaled by returning `undefined`, `null`, or an empty array.
 		 */
-		provideTimeline(uri: Uri, options: TimelineOptions, token: CancellationToken): ProviderResult<Timeline>;
+		provideTimeline(uri: Uri, options: LegacyTimelineOptions, token: CancellationToken): ProviderResult<Timeline>;
 	}
 
 	export namespace workspace {
@@ -158,6 +80,6 @@ declare module 'vscode' {
 		 * @param provider A timeline provider.
 		 * @return A {@link Disposable} that unregisters this provider when being disposed.
 		*/
-		export function registerTimelineProvider(scheme: string | string[], provider: TimelineProvider): Disposable;
+		export function registerTimelineProvider(scheme: string | string[], provider: LegacyTimelineProvider): Disposable;
 	}
 }

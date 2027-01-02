@@ -18,6 +18,15 @@ async function withWorker(run) {
     f.write('plugin/main.cjs', `
       const { window, workspace, languages, commands } = require('vscode');
       exports.activate = context => {
+        commands.registerCommand('fixture.workspace', async checkReadOnly => {
+          await Promise.resolve();
+          return {
+            name: workspace.name,
+            file: workspace.workspaceFile?.toString(),
+            folders: workspace.workspaceFolders?.map(folder => folder.name),
+            edit: checkReadOnly ? workspace.updateWorkspaceFolders(0, 1) : undefined
+          };
+        });
         commands.registerCommand('fixture.profile', async value => {
           if (value) await context.globalState.update('profile', value);
           await new Promise(resolve => setTimeout(resolve, 10));
@@ -147,6 +156,21 @@ test('shared workers route async mementos and trust by the requesting window', (
     const expected = [{trusted:true, value:'first'}, {trusted:false, value:'second'}];
     expect(await Promise.all([state(first, 'first'), state(second, 'second')])).toEqual(expected);
     expect(await Promise.all([state(first), state(second)])).toEqual(expected);
+  }), 20000);
+
+test('the socket server forwards named workspaces, configuration URIs and mixed-root edit guards per window', () =>
+  withWorker(async (first, second, root, closeFirst) => {
+    await first('initialize', { windowId: 'one', workspaceFolders: [root], workspaceFolderNames: ['Local'],
+      workspaceName: 'Docs', workspaceFile: 'file:///docs.code-workspace' });
+    await second('initialize', { windowId: 'two', workspaceFolders: [root], workspaceFolderNames: ['Shared'],
+      workspaceName: 'Mixed', workspaceFile: 'file:///mixed.code-workspace', workspaceFoldersEditable: false });
+    const snapshot = (socket, args) => socket('executeCommand', { command: 'fixture.workspace', args });
+    const mixed = { name: 'Mixed', folders: ['Shared'], file: 'file:///mixed.code-workspace', edit: false };
+    expect(await Promise.all([snapshot(first, []), snapshot(second, [true])])).toEqual([
+      { name: 'Docs', folders: ['Local'], file: 'file:///docs.code-workspace' }, mixed
+    ]);
+    await closeFirst();
+    expect(await snapshot(second, [true])).toEqual(mixed);
   }), 20000);
 
 test('one worker keeps settings and global state separate for concurrent profiles', () =>

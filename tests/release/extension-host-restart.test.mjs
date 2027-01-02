@@ -205,6 +205,7 @@ test('extension server advertises its bound loopback port without releasing it f
 test('worker exit drops stale registrations, reconnects on the same port and bounds crash loops', async () => {
   const source = read('src/vs/workbench/contrib/extensions/browser/tauriExtensionHost.contribution.ts');
   const methods = source.slice(source.indexOf('private _replaceHostConnection('), source.indexOf('override dispose(): void'))
+    + source.slice(source.indexOf('private _onUnregisterTreeDataProvider('), source.indexOf('private _onTreeViewUpdate('))
     + source.slice(source.indexOf('private _onHandshake('), source.indexOf('private _queryAndRegisterProviders('));
   const timers = new Map();
   const sockets = [];
@@ -218,7 +219,7 @@ test('worker exit drops stale registrations, reconnects on the same port and bou
   });
   const host = new Fixture();
   for (const key of ['_extensionMessageRequests', '_registeredCommands', '_decorationTypes', '_statusBarItems',
-    '_langConfigDisposables', '_webviewPanels', '_webviewViewDisposables', '_activeProgressResolvers',
+    '_langConfigDisposables', '_treeDataProviders', '_webviewPanels', '_webviewViewDisposables', '_activeProgressResolvers',
     '_activeWatches', '_hostDocumentVersions', '_modelContentListeners', '_trackedEditors', '_pendingInstalledExtensions']) {
     host[key] = new Map();
   }
@@ -259,7 +260,13 @@ test('worker exit drops stale registrations, reconnects on the same port and bou
     if (sockets.length === 2) host._workerReadySince = Date.now() - 60000;
     host._hostDocumentVersions.set(uri, 1);
     host._modelContentListeners.set(uri, { dispose() { calls.push('untrack'); } });
+    const tree = { dataProvider: {}, badge: { value: 1 } };
+    host._treeDataProviders.set('history', { tree, listeners: [{ dispose() { calls.push('tree'); } }] });
     socket.onclose({ code: 4001 });
+    expect(calls).toContain('tree');
+    expect(tree.dataProvider).toBeUndefined();
+    expect(tree.badge).toBeUndefined();
+    expect(host._treeDataProviders.size).toBe(0);
     expect(host._workerReady).toBe(false);
     expect(host._registeredCommands.has(id)).toBe(false);
     expect(calls).toContain('reject');

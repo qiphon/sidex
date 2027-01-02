@@ -106,7 +106,19 @@ Linux 和 Android 系统上的递归监听需要遍历目录，每个窗口最�
 
 #### 扩展 API 兼容性检查
 
-运行 `bun scripts/check-vscode-api.mjs` 检查仓库内的稳定版声明，也可以用 `bun scripts/check-vscode-api.mjs /path/to/vscode.d.ts` 指定另一版 VS Code。脚本对照运行时导出、命名空间成员、类方法和枚举值。要检查调用、取消、资源释放和窗口隔离，请运行 `bun test tests/release/extension-*.test.mjs`。声明检查通过仍需验证具体插件的运行行为。
+运行 `bun run test:vscode-api` 后打开 `target/vscode-api/index.html`，可按 API 名称、参数、测试名称和已知限制筛选。机器可读的逐项结果写入同目录的 `cases.json`。指定其他输出目录可用 `bun run test:vscode-api --out /tmp/sidex-api`。测试使用隔离的 Bun 扩展宿主、受控工作台服务和临时工作区，无需登录在线服务。
+
+参照 [VS Code 源码 23887b79](https://github.com/microsoft/vscode/blob/23887b79a94234b2e7f0f37c477e07a75edb62f5/src/vscode-dts/vscode.d.ts) 的公开声明，按命名空间、类、接口、类型别名、枚举及其成员生成 2,757 条用例。重载分别编号，例如 `Range.constructor#2`。排除私有成员和提案 API。这个开发快照用于检查兼容性，SideX 向扩展报告的版本仍为 `1.110.0`。
+
+| 检查 | 通过表示 |
+| --- | --- |
+| 声明 | SideX 声明具有匹配的公开签名。只有类型的项目无需宿主导出。 |
+| 宿主 | 读取实际导出、构造实例、核对枚举值、订阅与释放事件，或检查语言提供器注册和释放，具体见每行标记。 |
+| 专项行为 | 本次测试运行通过了对应的具名断言。报告中的建议验证步骤还需要逐项验证，尤其是完整桌面交互与真实扩展组合。 |
+
+新增行为测试时在 `tests/release/*.test.mjs` 中从 `../vscode-api/case.mjs` 导入 `apiCase`，为每条断言登记精确的声明编号。生成报告时会检查编号是否有效，并要求 156 个命名空间函数、98 个公开类方法和 297 个接口方法都有对应的行为断言。数量包含重载。更新参考版本时同步替换 [独立声明与上游许可](tests/vscode-api/reference/) 并更新 [源码提交号](tests/vscode-api/inventory.mjs)，然后复查 [已知限制](tests/vscode-api/limitations.mjs)。仅快速对照运行时结构可执行 `bun scripts/check-vscode-api.mjs /path/to/vscode.d.ts`。
+
+可用命令面板的 `Chat: Ask Extension Participant` 选择聊天扩展和模型，或用 `Open Active File with Extension Editor` 打开扩展编辑器。模型请求仍需授权。自定义文档支持保存、另存为、还原和撤销重做。有工作区存储时，修改后静置一秒会请求扩展备份。已知限制包括第三方 Notebook 渲染器、重启后自动恢复自定义文档和部分跨文件系统操作。SideX 保持遥测关闭。
 
 扩展读取的配置按窗口、工作区文件夹和语言选择。扩展的 `workspaceState` 和 `globalState` 按扩展与配置档案分开保存，前者还区分工作区。Bun 宿主的 `ExtensionContext.secrets` 仅保存在内存中，重启后需要重新提供对应凭据。可从命令面板运行 `Timeline: Show Extension History` 查看扩展提供的历史记录，或运行 `MCP: Inspect Extension Servers` 查看扩展声明，选择后再解析服务器定义。查看定义不会启动服务。
 

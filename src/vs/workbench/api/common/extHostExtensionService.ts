@@ -678,6 +678,9 @@ export abstract class AbstractExtHostExtensionService extends Disposable impleme
 				globalState,
 				workspaceState,
 				secrets,
+				// The legacy browser host does not expose a model provider. Only the
+				// desktop extension host can grant model access.
+				languageModelAccessInformation: { onDidChange: Event.None, canSendRequest: () => undefined },
 				subscriptions: [],
 				get extensionUri() {
 					return extensionDescription.extensionLocation;

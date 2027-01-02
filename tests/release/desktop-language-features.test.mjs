@@ -1,3 +1,4 @@
+import { apiCase } from '../vscode-api/case.mjs';
 import { test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { prepareBunVscodeShim, cleanupBunVscodeShim } from '../../src-tauri/extension-host/bun-vscode-shim.cjs';
@@ -23,7 +24,18 @@ function isolated(run) {
   }
 }
 
-test('desktop extensions provide inline snippets and traversable call and type trees through Monaco', () => isolated(async () => {
+apiCase([
+  'CallHierarchyProvider.prepareCallHierarchy', 'CallHierarchyProvider.provideCallHierarchyIncomingCalls',
+  'CallHierarchyProvider.provideCallHierarchyOutgoingCalls', 'CallHierarchyIncomingCall.from',
+  'CallHierarchyOutgoingCall.to', 'CallHierarchyOutgoingCall.fromRanges', 'CallHierarchyItem.name',
+  'CallHierarchyItem.uri', 'TypeHierarchyProvider.prepareTypeHierarchy',
+  'TypeHierarchyProvider.provideTypeHierarchySupertypes', 'TypeHierarchyProvider.provideTypeHierarchySubtypes',
+  'TypeHierarchyItem.name', 'InlineCompletionItemProvider.provideInlineCompletionItems',
+  'InlineCompletionContext.triggerKind', 'InlineCompletionContext.selectedCompletionInfo',
+  'InlineCompletionTriggerKind.Automatic', 'SelectedCompletionInfo.text', 'SelectedCompletionInfo.range',
+  'InlineCompletionItem.insertText', 'InlineCompletionItem.range', 'InlineCompletionItem.command',
+  'InlineCompletionList.items', 'CancellationToken.onCancellationRequested'
+], 'desktop extensions provide inline snippets and traversable call and type trees through Monaco', () => isolated(async () => {
   const host = require('./src-tauri/extension-host/host.cjs');
   process.removeAllListeners('uncaughtException');
   const vs = require('vscode');

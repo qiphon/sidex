@@ -1,5 +1,91 @@
 'use strict';
 
+class FileSystemError extends Error {
+  constructor(messageOrUri, code = 'Unknown') {
+    super(typeof messageOrUri === 'object' && messageOrUri?.scheme ? messageOrUri.toString(true) : messageOrUri);
+    this.code = code;
+    // The workbench uses the provider code on the error name for IPC.
+    this.name = code.replace(/^File/, 'Entry') + ' (FileSystemError)';
+  }
+  static FileExists(message) { return new FileSystemError(message, 'FileExists'); }
+  static FileNotFound(message) { return new FileSystemError(message, 'FileNotFound'); }
+  static FileNotADirectory(message) { return new FileSystemError(message, 'FileNotADirectory'); }
+  static FileIsADirectory(message) { return new FileSystemError(message, 'FileIsADirectory'); }
+  static NoPermissions(message) { return new FileSystemError(message, 'NoPermissions'); }
+  static Unavailable(message) { return new FileSystemError(message, 'Unavailable'); }
+}
+
+function createNotebookTypes() {
+  class NotebookRange {
+    constructor(start, end) {
+      if (start < 0) throw new Error('Illegal argument: start must be positive');
+      if (end < 0) throw new Error('Illegal argument: end must be positive');
+      this.start = Math.min(start, end);
+      this.end = Math.max(start, end);
+    }
+    get isEmpty() { return this.start === this.end; }
+    with({ start = this.start, end = this.end }) {
+      return start === this.start && end === this.end ? this : new NotebookRange(start, end);
+    }
+  }
+
+  const stdout = 'application/vnd.code.notebook.stdout';
+  const stderr = 'application/vnd.code.notebook.stderr';
+  const encoder = new TextEncoder();
+  function normalizeMime(mime) {
+    const match = /^(.+)\/(.+?)(;.+)?$/.exec(mime);
+    if (!match) throw new Error('Invalid mime type: ' + mime);
+    return match[1].toLowerCase() + '/' + match[2].toLowerCase() + (match[3] || '');
+  }
+  class NotebookCellOutputItem {
+    constructor(data, mime) {
+      this.data = data;
+      this.mime = normalizeMime(mime);
+    }
+    static text(value, mime = 'text/plain') {
+      return new NotebookCellOutputItem(encoder.encode(String(value)), mime);
+    }
+    static json(value, mime = 'text/x-json') {
+      return NotebookCellOutputItem.text(JSON.stringify(value, undefined, '\t'), mime);
+    }
+    static stdout(value) { return NotebookCellOutputItem.text(value, stdout); }
+    static stderr(value) { return NotebookCellOutputItem.text(value, stderr); }
+    static error({ name, message, stack }) {
+      return NotebookCellOutputItem.json({ name, message, stack }, 'application/vnd.code.notebook.error');
+    }
+  }
+  class NotebookCellOutput {
+    constructor(items, metadata) {
+      const seen = new Set();
+      const unique = items.filter(item => {
+        const mime = normalizeMime(item.mime);
+        if (mime === stdout || mime === stderr) return true;
+        if (seen.has(mime)) return false;
+        seen.add(mime);
+        return true;
+      });
+      this.items = unique.length === items.length ? items : unique;
+      this.id = require('node:crypto').randomUUID();
+      this.metadata = metadata;
+    }
+  }
+  class NotebookCellData {
+    constructor(kind, value, languageId) {
+      if (typeof kind !== 'number') throw new Error('Invalid NotebookCellData kind');
+      if (typeof value !== 'string') throw new Error('Invalid NotebookCellData value');
+      if (typeof languageId !== 'string') throw new Error('Invalid NotebookCellData languageId');
+      Object.assign(this, { kind, value, languageId, outputs: [] });
+    }
+  }
+  class NotebookData {
+    constructor(cells) { this.cells = cells; }
+  }
+  class NotebookCellStatusBarItem {
+    constructor(text, alignment) { Object.assign(this, { text, alignment }); }
+  }
+  return { NotebookRange, NotebookCellOutputItem, NotebookCellOutput, NotebookCellData, NotebookData, NotebookCellStatusBarItem };
+}
+
 class DocumentDropOrPasteEditKind {
   constructor(value) {
     this.value = value;
@@ -8,10 +94,10 @@ class DocumentDropOrPasteEditKind {
   static Text = new this('text');
   static TextUpdateImports = new this('text.updateImports');
   append(...parts) {
-    return new DocumentDropOrPasteEditKind([this.value, ...parts].filter(Boolean).join('.'));
+    return new DocumentDropOrPasteEditKind((this.value ? [this.value, ...parts] : parts).join('.'));
   }
   contains(other) {
-    return !this.value || this.value === other.value || other.value.startsWith(this.value + '.');
+    return this.value === other.value || other.value.startsWith(this.value + '.');
   }
   intersects(other) {
     return this.contains(other) || other.contains(this);
@@ -19,13 +105,47 @@ class DocumentDropOrPasteEditKind {
 }
 
 class TaskGroup {
-  constructor(id) {
+  constructor(id, label) {
+    if (typeof id !== 'string') throw new Error('Illegal argument: name');
     this.id = id;
+    this.label = label ?? id.charAt(0).toUpperCase() + id.slice(1);
+    this.isDefault = undefined;
+  }
+  static from(id) {
+    return [this.Build, this.Test, this.Clean, this.Rebuild].find(group => group.id === id);
   }
   static Build = new this('build');
   static Test = new this('test');
   static Clean = new this('clean');
   static Rebuild = new this('rebuild');
+}
+
+// Match the text file service's BOM and alternating-zero UTF-16 detection.
+// A non-alternating NUL in the sample marks binary, not a lossy text file.
+function detectEncoding(bytes) {
+  const bom = bytes[0] * 256 + bytes[1];
+  if (bom === 0xfffe) return 'utf16le';
+  if (bom === 0xfeff) return 'utf16be';
+  const sample = bytes.subarray(0, 512);
+  const zero = sample.indexOf(0);
+  if (zero < 0) return bom === 0xefbb && bytes[2] === 0xbf ? 'utf8bom' : undefined;
+  const bigEndian = zero === 0;
+  for (let i = 0; i < sample.length; i++) {
+    if ((sample[i] === 0) !== (bigEndian ? i % 2 === 0 : i % 2 === 1)) {
+      throw new Error('Cannot decode binary content');
+    }
+  }
+  return bigEndian ? 'utf16be' : 'utf16le';
+}
+
+// Avoid loading legacy tables on startup or for ordinary UTF-8 documents.
+let iconv;
+function codecs() {
+  if (!iconv) {
+    const pkg = require('node:path').join(__dirname, 'runtime', process.platform + '-' + process.arch, 'iconv/iconv-lite-umd.cjs');
+    iconv = require('node:fs').existsSync(pkg) ? require(pkg) : require('@vscode/iconv-lite-umd');
+  }
+  return iconv;
 }
 
 function install(api, host) {
@@ -69,7 +189,9 @@ function install(api, host) {
       static text(value, mimeType = 'text/plain') {
         return new LanguageModelDataPart(new TextEncoder().encode(value), mimeType);
       }
-      static json(value) { return LanguageModelDataPart.text(JSON.stringify(value), 'text/x-json'); }
+      static json(value, mime = 'text/x-json') {
+        return LanguageModelDataPart.text(JSON.stringify(value, undefined, '\t'), mime);
+      }
       static image(data, mimeType) { return new LanguageModelDataPart(data, mimeType); }
     },
     DocumentDropOrPasteEditKind,
@@ -144,11 +266,15 @@ function install(api, host) {
     },
     TerminalLink: class {
       constructor(startIndex, length, tooltip) {
+        if (typeof startIndex !== 'number' || startIndex < 0) throw new Error('Illegal argument: startIndex');
+        if (typeof length !== 'number' || length < 1) throw new Error('Illegal argument: length');
+        if (tooltip !== undefined && typeof tooltip !== 'string') throw new Error('Illegal argument: tooltip');
         Object.assign(this, { startIndex, length, tooltip });
       }
     },
     TerminalProfile: class {
       constructor(options) {
+        if (typeof options !== 'object') throw new Error('Illegal argument: options');
         this.options = options;
       }
     },
@@ -170,6 +296,7 @@ function install(api, host) {
     TelemetryTrustedValue: class {
       constructor(value) {
         this.value = value;
+        this.isTrustedTelemetryValue = true;
       }
     }
   });
@@ -190,7 +317,7 @@ function install(api, host) {
 
   window.withScmProgress = task => window.withProgress({ location: api.ProgressLocation.SourceControl }, task);
   window.showWorkspaceFolderPick = async (options = {}) => {
-    const items = workspace.workspaceFolders.map(folder => ({
+    const items = (workspace.workspaceFolders ?? []).map(folder => ({
       label: folder.name,
       description: folder.uri.fsPath,
       folder
@@ -198,46 +325,37 @@ function install(api, host) {
     return (await window.showQuickPick(items, { ...options, canPickMany: false }))?.folder;
   };
 
-  const encoding = options =>
-    (options?.encoding || workspace.getConfiguration('files', options?.uri).get('encoding', 'utf8'))
-      .toLowerCase()
-      .replace(/-/g, '');
+  function supportedEncoding(value) {
+    if (typeof value !== 'string' || !value) return;
+    const name = value.toLowerCase().replace(/[-_]/g, '');
+    if (['utf8', 'utf8bom', 'utf16le', 'utf16be'].includes(name)) return name;
+    if (!['hex', 'base64'].includes(name) && codecs().encodingExists(name)) return name;
+  }
+  const encoding = options => supportedEncoding(options?.encoding)
+    ?? supportedEncoding(workspace.getConfiguration('files', options?.uri).get('encoding', 'utf8')) ?? 'utf8';
   workspace.encode = async (text, options) => {
-    switch (encoding(options)) {
+    const name = encoding(options);
+    switch (name) {
       case 'utf8bom':
         return new TextEncoder().encode('\ufeff' + text);
       case 'utf16be':
         return new Uint8Array(Buffer.from('\ufeff' + text, 'utf16le').swap16());
       case 'utf16le':
         return new Uint8Array(Buffer.from('\ufeff' + text, 'utf16le'));
-      case 'latin1':
-      case 'iso88591':
-        return new Uint8Array(Buffer.from(text, 'latin1'));
-      default:
+      case 'utf8':
         return new TextEncoder().encode(text);
+      default:
+        return Uint8Array.from(codecs().encode(text, name));
     }
   };
   workspace.decode = async (bytes, options) => {
-    const bom = bytes[0] * 256 + bytes[1];
-    const name =
-      bom === 0xfffe
-        ? 'utf16le'
-        : bom === 0xfeff
-          ? 'utf16be'
-          : bom === 0xefbb && bytes[2] === 191
-            ? 'utf8'
-            : encoding(options);
+    const name = detectEncoding(bytes) ?? encoding(options);
     if (name === 'utf16be' || name === 'utf16le') {
       const buf = Buffer.from(bytes.subarray(0, bytes.length - (bytes.length % 2)));
       return (name === 'utf16be' ? buf.swap16() : buf).toString('utf16le').replace(/^\ufeff/, '');
     }
-    let decoder;
-    try {
-      decoder = new TextDecoder(name);
-    } catch {
-      decoder = new TextDecoder();
-    }
-    return decoder.decode(bytes);
+    if (name === 'utf8' || name === 'utf8bom') return new TextDecoder().decode(bytes);
+    return codecs().decode(bytes, name);
   };
 
   function save(uri, saveAs) {
@@ -252,16 +370,104 @@ function install(api, host) {
         if (reply?.error) reject(new Error(reply.error));
         else resolve(reply?.uri ? Uri.parse(reply.uri) : undefined);
       });
-      host.emit('event', { type: 'saveResource', requestId, windowId: host._activeWindowId, uri: uri.toString(), saveAs });
+      host.emit('event', { type: 'saveResource', requestId, windowId: host._contextStorage.windowId ?? host._activeWindowId, uri: uri.toString(), saveAs });
     });
   }
   workspace.save = uri => save(uri, false);
   workspace.saveAs = uri => save(uri, true);
-  installFileSystems(api);
+  // TypeScript numeric enums support Enum[Enum.Member]. Keep reverse keys
+  // out of Object.entries, which the completion kind bridge enumerates.
+  for (const [name, value] of Object.entries(api)) {
+    if (!/^[A-Z]/.test(name) || !value || typeof value !== 'object') continue;
+    const members = Object.entries(value);
+    if (!members.length || !members.every(([, item]) => typeof item === 'number')) continue;
+    for (const [member, id] of members) {
+      Object.defineProperty(value, id, { value: member, configurable: true, writable: true });
+    }
+  }
+  installFileSystems(api, host);
   installNotebooks(api, host);
 }
 
-module.exports = { install };
+module.exports = { install, FileSystemError, createNotebookTypes, createLocalFileSystem, detectEncoding };
+function asFileSystemError(error) {
+  if (error instanceof FileSystemError) return error;
+  const code = {
+    ENOENT: 'FileNotFound', EEXIST: 'FileExists', ENOTDIR: 'FileNotADirectory',
+    EISDIR: 'FileIsADirectory', EACCES: 'NoPermissions', EPERM: 'NoPermissions', EROFS: 'NoPermissions',
+    EBUSY: 'Unavailable', ENOPRO: 'Unavailable'
+  }[error?.code];
+  return new FileSystemError(error?.message ?? String(error), code);
+}
+
+function createLocalFileSystem() {
+  const fs = require('node:fs/promises');
+  const path = require('node:path');
+  const fileType = stat => stat.isDirectory() ? 2 : stat.isFile() ? 1 : 0;
+  async function stat(file) {
+    let info = await fs.lstat(file);
+    const link = info.isSymbolicLink();
+    if (link) {
+      try { info = await fs.stat(file); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+    return {
+      type: fileType(info) | (link ? 64 : 0),
+      ctime: info.ctimeMs,
+      mtime: info.mtimeMs,
+      size: info.size,
+      permissions: (info.mode & 0o222) === 0 ? 1 : undefined
+    };
+  }
+  async function transfer(source, target, options, copy) {
+    const from = source.fsPath;
+    const to = target.fsPath;
+    await fs.lstat(from);
+    if (from === to) return;
+    if (!options?.overwrite) {
+      try {
+        await fs.lstat(to);
+        throw FileSystemError.FileExists(target);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+    }
+    await fs.mkdir(path.dirname(to), { recursive: true });
+    if (copy) {
+      await fs.cp(from, to, { recursive: true, force: !!options?.overwrite, errorOnExist: !options?.overwrite });
+    } else {
+      await fs.rename(from, to);
+    }
+  }
+  return {
+    stat: uri => stat(uri.fsPath),
+    async readDirectory(uri) {
+      const entries = await fs.readdir(uri.fsPath, { withFileTypes: true });
+      return Promise.all(entries.map(async entry => {
+        const type = entry.isSymbolicLink() ? (await stat(path.join(uri.fsPath, entry.name))).type : fileType(entry);
+        return [entry.name, type];
+      }));
+    },
+    async createDirectory(uri) { await fs.mkdir(uri.fsPath, { recursive: true }); },
+    readFile: uri => fs.readFile(uri.fsPath),
+    async writeFile(uri, bytes) {
+      await fs.mkdir(path.dirname(uri.fsPath), { recursive: true });
+      await fs.writeFile(uri.fsPath, bytes);
+    },
+    async delete(uri, options) {
+      // No native trash bridge yet. Never silently turn a trash request into a permanent delete.
+      if (options?.useTrash) throw FileSystemError.Unavailable('Trash is unavailable');
+      const file = uri.fsPath;
+      const info = await fs.lstat(file);
+      if (!info.isDirectory()) await fs.unlink(file);
+      else if (options?.recursive) await fs.rm(file, { recursive: true });
+      else await fs.rmdir(file);
+    },
+    copy: (src, dest, options) => transfer(src, dest, options, true),
+    rename: (src, dest, options) => transfer(src, dest, options, false)
+  };
+}
+
 
 function installNotebooks(api, host) {
   const { workspace, window, EventEmitter, NotebookRange, Uri } = api;
@@ -312,14 +518,20 @@ function installNotebooks(api, host) {
     host._onDocumentCloseEvent.fire(cell.document);
   }
 
+  function persistentMetadata(metadata, transient) {
+    return Object.fromEntries(Object.entries(metadata).filter(([key]) => !transient?.[key]));
+  }
+
   async function load(uri, type, data) {
     const key = uri.toString();
     const token = new api.CancellationTokenSource();
     let original;
     if (!data) {
-      if (!serializers.has(type)) throw new Error('Missing notebook serializer: ' + type);
+      const entry = serializers.get(type);
+      if (!entry) throw new Error('Missing notebook serializer: ' + type);
       original = await workspace.fs.readFile(uri);
-      data = await serializers.get(type).serializer.deserializeNotebook(Uint8Array.from(original), token.token);
+      data = await entry.serializer.deserializeNotebook(Uint8Array.from(original), token.token);
+      if (serializers.get(type) !== entry) throw new Error('Notebook serializer was disposed');
     }
     const cells = [];
     const doc = {
@@ -335,30 +547,45 @@ function installNotebooks(api, host) {
       },
       cellAt(index) {
         if (!cells.length) throw new RangeError('Empty notebook');
-        return cells[Math.max(0, Math.min(index, cells.length - 1))];
+        return cells[Math.max(0, Math.min(index | 0, cells.length - 1))];
       },
       getCells(range) {
         return cells.slice(range?.start, range?.end);
       },
       async save() {
+        if (doc.isClosed) throw new Error('Notebook has been closed');
         const entry = serializers.get(type);
-        if (!entry || doc.isUntitled) return false;
+        if (!entry || doc.isUntitled || !original) return false;
         const waits = [];
-        willSave({ notebook: doc, reason: api.TextDocumentSaveReason.Manual, waitUntil: task => waits.push(task) });
-        for (const edit of await Promise.all(waits)) if (edit) await workspace.applyEdit(edit);
+        const beforeSave = doc.version;
+        willSave({
+          notebook: doc, token: token.token, reason: api.TextDocumentSaveReason.Manual,
+          waitUntil(task) {
+            if (Object.isFrozen(waits)) throw new Error('waitUntil must be called during save event dispatch');
+            waits.push(task);
+          }
+        });
+        Object.freeze(waits);
+        const edits = await Promise.all(waits);
+        if (doc.isClosed) return false;
+        if (doc.version === beforeSave) {
+          for (const edit of edits) {
+            if (edit instanceof api.WorkspaceEdit && !await workspace.applyEdit(edit)) return false;
+          }
+        }
         const version = doc.version;
         const snapshot = new api.NotebookData(
           cells.map(cell => {
             const item = new api.NotebookCellData(cell.kind, cell.document.getText(), cell.document.languageId);
-            item.metadata = cell.metadata;
-            item.outputs = entry.options?.transientOutputs ? [] : cell.outputs;
+            item.metadata = persistentMetadata(cell.metadata, entry.options?.transientCellMetadata);
+            item.outputs = entry.options?.transientOutputs ? [] : cell.outputs.slice();
             item.executionSummary = cell.executionSummary;
             return item;
           })
         );
-        snapshot.metadata = doc.metadata;
+        snapshot.metadata = persistentMetadata(doc.metadata, entry.options?.transientDocumentMetadata);
         const bytes = await entry.serializer.serializeNotebook(snapshot, token.token);
-        if (!Buffer.from(original).equals(await workspace.fs.readFile(uri))) return false;
+        if (!Buffer.from(original).equals(await workspace.fs.readFile(uri)) || doc.isClosed) return false;
         await workspace.fs.writeFile(uri, bytes);
         original = Uint8Array.from(bytes);
         doc.isDirty = version !== doc.version;
@@ -386,15 +613,17 @@ function installNotebooks(api, host) {
       };
     }
     cells.push(...data.cells.map(makeCell));
-    documents.set(key, { doc, cells, makeCell });
+    documents.set(key, { doc, cells, makeCell, token });
     opened(doc);
     return doc;
   }
 
   function closeNotebook(key) {
-    const { doc, cells } = documents.get(key);
+    const { doc, cells, token } = documents.get(key);
     documents.delete(key);
     doc.isClosed = true;
+    token.cancel();
+    token.dispose();
     for (const cell of cells) closeCell(cell);
     if (editors.delete(doc)) visible(window.visibleNotebookEditors);
     if (window.activeNotebookEditor?.document === doc) {
@@ -423,12 +652,24 @@ function installNotebooks(api, host) {
     await window.showNotebookDocument(doc);
     return doc;
   };
-  host._notebookOutputsChanged = cell => {
+  function cellChanged(cell, data, dirty = true) {
     const notebook = cell.notebook;
-    notebook.isDirty = true;
+    if (notebook.isClosed || cell.index < 0) return;
+    if (dirty) notebook.isDirty = true;
     notebook.version++;
-    changed({ notebook, contentChanges: [], cellChanges: [{ cell, outputs: cell.outputs }] });
+    changed({ notebook, contentChanges: [], cellChanges: [{ cell, ...data }] });
+  }
+  host._notebookOutputsChanged = cell => {
+    const options = serializers.get(cell.notebook.notebookType)?.options;
+    cellChanged(cell, { outputs: cell.outputs }, !options?.transientOutputs);
   };
+  host._notebookExecutionChanged = cell => cellChanged(cell, { executionSummary: cell.executionSummary }, false);
+  workspace.onDidChangeTextDocument(({ document, contentChanges }) => {
+    if (!document.notebook || !contentChanges.length) return;
+    const entry = documents.get(document.notebook.uri.toString());
+    const cell = entry?.cells.find(item => item.document === document);
+    if (cell) cellChanged(cell, { document });
+  });
 
   workspace.openNotebookDocument = async (arg, content) => {
     if (typeof arg === 'string')
@@ -460,10 +701,11 @@ function installNotebooks(api, host) {
   };
 
   window.showNotebookDocument = async (doc, options = {}) => {
-    if (!documents.has(doc.uri.toString())) throw new Error('Unknown notebook');
+    if (documents.get(doc.uri.toString())?.doc !== doc) throw new Error('Unknown notebook');
     if (!editors.has(doc)) {
       let selections = [new NotebookRange(0, 0)];
       const editor = {
+        notebook: doc,
         document: doc,
         viewColumn: options.viewColumn,
         visibleRanges: [new NotebookRange(0, doc.cellCount)],
@@ -477,7 +719,10 @@ function installNotebooks(api, host) {
           return selections.slice();
         },
         set selections(value) {
-          selections = value.slice();
+          if (!Array.isArray(value) || !value.every(r => typeof r?.start === 'number' && typeof r.end === 'number')) {
+            throw new Error('Illegal argument: selections');
+          }
+          selections = value.length ? value.slice() : [new NotebookRange(0, 0)];
           selection({ notebookEditor: this, selections: this.selections });
         },
         revealRange(range) {
@@ -545,8 +790,31 @@ function installNotebooks(api, host) {
   };
 }
 
-function installFileSystems({ workspace, FileSystemError }) {
+function installFileSystems({ workspace, FileSystemError, EventEmitter, FileChangeType }, host) {
   const providers = new Map();
+  const writes = new Map();
+  const watches = new Set();
+  async function activate(scheme) {
+    const event = 'onFileSystem:' + scheme;
+    const owners = host._activationOwners().events.get(event) ?? [];
+    const active = host._activationContext.getStore()?.id;
+    await Promise.allSettled(owners.filter(id => id !== active).map(id => host._activateExtension(id)));
+  }
+  const dirname = uri => uri.with({ path: require('node:path').posix.dirname(uri.path) });
+  async function mkdirp(provider, uri) {
+    const missing = [];
+    for (let dir = uri; dir.path && dir.path !== '/' && dir.path !== '.'; dir = dirname(dir)) {
+      try {
+        const info = await provider.stat(dir);
+        if (!(info.type & 2)) throw FileSystemError.FileExists(dir);
+        break;
+      } catch (error) {
+        if (asFileSystemError(error).code !== 'FileNotFound') throw error;
+        missing.push(dir);
+      }
+    }
+    for (const dir of missing.reverse()) await provider.createDirectory(dir);
+  }
   const local = workspace.fs;
   const writable = scheme =>
     scheme === 'file' ? true : providers.has(scheme) ? !providers.get(scheme).options.isReadonly : undefined;
@@ -554,9 +822,63 @@ function installFileSystems({ workspace, FileSystemError }) {
     if (scheme === 'file' || providers.has(scheme)) throw new Error('File system already registered: ' + scheme);
     const entry = { provider, options };
     providers.set(scheme, entry);
+    for (const watch of watches) if (watch.scheme === scheme) watch.attach(entry);
     return {
       dispose() {
-        if (providers.get(scheme) === entry) providers.delete(scheme);
+        if (providers.get(scheme) !== entry) return;
+        providers.delete(scheme);
+        for (const watch of watches) if (watch.scheme === scheme) watch.detach();
+      }
+    };
+  };
+  const watchFiles = workspace.createFileSystemWatcher;
+  workspace.createFileSystemWatcher = (pattern, ignoreCreateEvents = false, ignoreChangeEvents = false, ignoreDeleteEvents = false) => {
+    const flags = { ignoreCreateEvents, ignoreChangeEvents, ignoreDeleteEvents };
+    const base = pattern.baseUri;
+    if (!base || base.scheme === 'file') {
+      return Object.assign(watchFiles(pattern, ignoreCreateEvents, ignoreChangeEvents, ignoreDeleteEvents), flags);
+    }
+    // Never map a virtual URI to an OS watch of a coincidentally named path.
+    const create = new EventEmitter(), change = new EventEmitter(), remove = new EventEmitter();
+    const recursive = pattern.pattern.includes('**') || pattern.pattern.includes('/');
+    const excludes = workspace.getConfiguration('files', base).get('watcherExclude', {});
+    let subscription, handle;
+    const watch = {
+      scheme: base.scheme,
+      attach({ provider, options }) {
+        if (!provider.watch || !provider.onDidChangeFile) return;
+        const normalize = path => options.isCaseSensitive ? path : path.toLowerCase();
+        const prefix = normalize(base.path.replace(/\/?$/, '/'));
+        const glob = new Bun.Glob(normalize(pattern.pattern));
+        subscription = provider.onDidChangeFile(events => {
+          for (const { type, uri } of events) {
+            if (uri.scheme !== base.scheme || uri.authority !== base.authority) continue;
+            const path = normalize(uri.path);
+            if (!path.startsWith(prefix) || !glob.match(path.slice(prefix.length))) continue;
+            if (type === FileChangeType.Created && !ignoreCreateEvents) create.fire(uri);
+            if (type === FileChangeType.Changed && !ignoreChangeEvents) change.fire(uri);
+            if (type === FileChangeType.Deleted && !ignoreDeleteEvents) remove.fire(uri);
+          }
+        });
+        handle = provider.watch(base, { recursive, excludes: Object.keys(excludes).filter(k => excludes[k]) });
+      },
+      detach() {
+        subscription?.dispose();
+        handle?.dispose();
+        subscription = handle = undefined;
+      }
+    };
+    watches.add(watch);
+    if (providers.has(base.scheme)) watch.attach(providers.get(base.scheme));
+    else void activate(base.scheme);
+    return {
+      ...flags, onDidCreate: create.event, onDidChange: change.event, onDidDelete: remove.event,
+      dispose() {
+        if (!watches.delete(watch)) return;
+        watch.detach();
+        create.dispose();
+        change.dispose();
+        remove.dispose();
       }
     };
   };
@@ -571,19 +893,44 @@ function installFileSystems({ workspace, FileSystemError }) {
     'copy',
     'delete'
   ]) {
-    workspace.fs[method] = async (uri, ...args) => {
+    async function run(uri, args) {
       if ((method === 'rename' || method === 'copy') && args[0].scheme !== uri.scheme) {
         throw FileSystemError.Unavailable('Cross-provider operation: ' + method);
       }
       if (uri.scheme === 'file') return local[method](uri, ...args);
+      if (!providers.has(uri.scheme)) await activate(uri.scheme);
       const provider = providers.get(uri.scheme)?.provider;
       if (!provider?.[method]) throw FileSystemError.Unavailable(uri.scheme + ': ' + method);
       if (!writable(uri.scheme) && !['readDirectory', 'readFile', 'stat'].includes(method))
         throw FileSystemError.NoPermissions(uri.scheme);
-      if (method === 'writeFile') args[1] = { create: true, overwrite: true };
+      if (method === 'createDirectory' && provider.stat) return mkdirp(provider, uri);
+      if (method === 'writeFile') {
+        if (provider.stat && provider.createDirectory) await mkdirp(provider, dirname(uri));
+        args[1] = { create: true, overwrite: true };
+      }
       if (method === 'delete') args[0] = { recursive: false, ...args[0] };
       if (method === 'rename' || method === 'copy') args[1] = { overwrite: false, ...args[1] };
-      return provider[method](uri, ...args);
+      const result = await provider[method](uri, ...args);
+      if (method === 'readFile') return Uint8Array.from(result);
+      if (method === 'readDirectory') return result.slice();
+      if (method === 'stat') return { ...result, permissions: writable(uri.scheme) ? result.permissions : 1 };
+      return result;
+    }
+    workspace.fs[method] = async (uri, ...args) => {
+      try {
+        const target = method === 'writeFile' ? uri : method === 'copy' || method === 'rename' ? args[0] : undefined;
+        if (!target) return await run(uri, args);
+        // A second write to the same resource must not overtake a pending
+        // provider call or inherit a previous request's error.
+        const key = target.toString();
+        const previous = writes.get(key);
+        const next = previous ? previous.catch(() => {}).then(() => run(uri, args)) : run(uri, args);
+        writes.set(key, next);
+        try { return await next; }
+        finally { if (writes.get(key) === next) writes.delete(key); }
+      } catch (error) {
+        throw asFileSystemError(error);
+      }
     };
   }
 }

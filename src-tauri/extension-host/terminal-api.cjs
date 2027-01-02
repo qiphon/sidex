@@ -104,9 +104,21 @@ function environmentCollections(api, host) {
 
 // The workbench owns local shells. An extension PTY stays entirely in this worker;
 // only its dimensions, input and output cross the desktop bridge.
-function install(api, host) {
+function install(api, host, { register, next }) {
   host._terminalEnvironments = environmentCollections(api, host);
   const terminals = new Map();
+  const profiles = new Map();
+
+  // Publish declared profiles without activating every terminal extension at
+  // startup. Both the manifest and the eventual callback use the same handle.
+  function profileSlot(owner, profileId) {
+    const key = JSON.stringify([owner, profileId]);
+    if (profiles.has(key)) return profiles.get(key);
+    const slot = { owner, profileId, close() { profiles.delete(key); } };
+    profiles.set(key, slot);
+    slot.registration = register('terminalProfile', slot, () => ({ profileId }), owner);
+    return slot;
+  }
   const opened = new api.EventEmitter();
   const closed = new api.EventEmitter();
   const focused = new api.EventEmitter();
@@ -183,6 +195,14 @@ function install(api, host) {
   }
   host._attachTaskPty = (windowId, id, factory) => taskProcess(windowId, id).attach(factory);
   host._detachTaskPty = id => taskPtys.get(id)?.accept({ action: 'closed' });
+  host._forgetTerminals = windowId => {
+    for (const process of taskPtys.values()) {
+      if (process.windowId === windowId) process.accept({ action: 'closed' });
+    }
+    for (const entry of terminals.values()) {
+      if (entry.windowId === windowId) entry.accept({ action: 'closed', reason: api.TerminalExitReason.Shutdown });
+    }
+  };
 
   function create(opts, terminalId, windowId) {
     const emit = (type, fields = {}) => host.emit('event', { type, terminalId, windowId, ...fields });
@@ -192,6 +212,10 @@ function install(api, host) {
     const queued = [];
     let execution;
     let ptyClosed = false;
+
+    function checkOpen() {
+      if (terminals.get(terminalId)?.terminal !== terminal) throw new Error('Terminal has already been disposed');
+    }
 
     function newExecution(command, cwd, isTrusted, confidence) {
       const streams = new Set();
@@ -237,6 +261,9 @@ function install(api, host) {
     }
 
     function close(code, reason) {
+      const entry = terminals.get(terminalId);
+      if (entry?.terminal !== terminal) return;
+      for (const lookup of entry.links.values()) lookup.cancel();
       if (!terminals.delete(terminalId)) return;
       end(undefined);
       for (const pending of queued) pending.finish();
@@ -253,6 +280,7 @@ function install(api, host) {
       if (previous && (!cwd || previous.cwd?.fsPath === cwd)) return;
       const shellIntegration = previous ?? {
         executeCommand(command, args) {
+          checkOpen();
           // Quote each argument for a POSIX shell. The single-string overload is a shell command.
           const line = args ? [command, ...args].map(value => "'" + value.replaceAll("'", "'\\''") + "'").join(' ') : command;
           const pending = newExecution(line, shellIntegration.cwd?.fsPath, true, 2);
@@ -273,13 +301,19 @@ function install(api, host) {
       exitStatus: undefined,
       state: {isInteractedWith: false},
       shellIntegration: undefined,
-      sendText(text, addNewLine = true) { emit('terminalSendText', {text, addNewLine}); },
+      sendText(text, addNewLine = true) {
+        checkOpen();
+        emit('terminalSendText', {text, addNewLine});
+      },
       show(preserveFocus) {
-        if (!terminals.has(terminalId)) return;
+        checkOpen();
         focus(terminal);
         emit('terminalShow', {preserveFocus});
       },
-      hide() { emit('terminalHide'); },
+      hide() {
+        checkOpen();
+        emit('terminalHide');
+      },
       dispose() {
         if (!terminals.has(terminalId)) return;
         close(undefined, api.TerminalExitReason.Extension);
@@ -337,10 +371,11 @@ function install(api, host) {
       subscriptions.push(pty.onDidWrite(data => emit('terminalPtyData', {data})));
       if (pty.onDidClose) subscriptions.push(pty.onDidClose(code => {
         ptyClosed = true;
+        for (const d of subscriptions.splice(0)) d.dispose();
         emit('terminalPtyExit', {code});
       }));
     }
-    terminals.set(terminalId, {terminal, accept, windowId});
+    terminals.set(terminalId, { terminal, accept, windowId, links: new Map() });
     opened.fire(terminal);
     return terminal;
   }
@@ -349,19 +384,48 @@ function install(api, host) {
     activeTerminal: {get: () => active},
     terminals: {get: () => Array.from(terminals.values(), entry => entry.terminal)}
   });
+  function launch(opts, windowId, awaitCreation = false) {
+    const terminalId = 'sidex-term-' + next();
+    const terminal = create(opts, terminalId, windowId);
+    const payload = {
+      terminalId, windowId, customPty: !!opts.pty, name: opts.name ?? '',
+      shellPath: opts.shellPath, shellArgs: opts.shellArgs, cwd: opts.cwd?.fsPath ?? opts.cwd,
+      env: opts.env, strictEnv: opts.strictEnv, hideFromUser: opts.hideFromUser,
+      isTransient: opts.isTransient, location: opts.location, message: opts.message,
+    };
+    if (!awaitCreation) {
+      host.emit('event', { type: 'createTerminal', ...payload });
+      return terminal;
+    }
+    return host._requestWorkbench('createTerminal', payload, 30000).then(reply => {
+      if (reply?.error) throw new Error(reply.error);
+    }).catch(error => {
+      terminal.dispose();
+      throw error;
+    });
+  }
   Object.assign(api.window, {
     createTerminal(nameOrOptions, shellPath, shellArgs) {
-      const opts = nameOrOptions && typeof nameOrOptions === 'object' ? nameOrOptions : {name:nameOrOptions, shellPath, shellArgs};
-      const terminalId = 'sidex-term-' + ++host._reqId;
-      const windowId = host._contextStorage.windowId;
-      const terminal = create(opts, terminalId, windowId);
-      host.emit('event', {
-        type:'createTerminal', terminalId, windowId, customPty: !!opts.pty, name:opts.name ?? '',
-        shellPath:opts.shellPath, shellArgs:opts.shellArgs, cwd:opts.cwd?.fsPath ?? opts.cwd,
-        env:opts.env, strictEnv:opts.strictEnv, hideFromUser:opts.hideFromUser,
-        isTransient:opts.isTransient, location:opts.location, message:opts.message,
-      });
-      return terminal;
+      const opts = nameOrOptions && typeof nameOrOptions === 'object' ? nameOrOptions : { name: nameOrOptions, shellPath, shellArgs };
+      return launch(opts, host._contextStorage.windowId);
+    },
+    registerTerminalProfileProvider(id, provider) {
+      const slot = profileSlot(host._activationContext.getStore()?.id, id);
+      if (slot.provider) throw new Error('Terminal profile provider already registered: ' + id);
+      slot.provider = provider;
+      return slot.registration;
+    },
+    registerTerminalLinkProvider(provider) {
+      const entry = {
+        provider,
+        close() {
+          for (const { links } of terminals.values()) {
+            links.get(entry)?.cancel();
+            links.delete(entry);
+          }
+        }
+      };
+      return register('terminalLinks', entry, () => ({}));
     },
     onDidOpenTerminal: opened.event,
     onDidCloseTerminal: closed.event,
@@ -373,7 +437,7 @@ function install(api, host) {
     onDidEndTerminalShellExecution: ended.event,
   });
 
-  return msg => {
+  host._acceptTerminalEvent = msg => {
     if (msg.terminalId?.startsWith('task-')) {
       if (!msg.terminalId.startsWith('task-' + msg.windowId + '-')) return;
       const process = msg.action === 'open' ? taskProcess(msg.windowId, msg.terminalId) : taskPtys.get(msg.terminalId);
@@ -386,6 +450,62 @@ function install(api, host) {
     const entry = terminals.get(msg.terminalId);
     if (!entry || (entry.windowId && msg.windowId !== entry.windowId)) return;
     entry.accept(msg);
+  };
+
+  return {
+    registerTerminalProfiles(owner, manifest) {
+      const declared = manifest.main && manifest.contributes?.terminal?.profiles;
+      const ids = new Set(Array.isArray(declared) ? declared.map(p => p?.id).filter(id => typeof id === 'string' && id) : []);
+      for (const slot of profiles.values()) {
+        if (slot.owner === owner && !ids.has(slot.profileId)) slot.registration.dispose();
+      }
+      for (const id of ids) profileSlot(owner, id);
+    },
+    async createTerminalProfile({ windowId, options = {} }, slot, token) {
+      if (!slot.provider && slot.owner) await host._activateExtension(slot.owner);
+      if (token.isCancellationRequested) return;
+      const result = await slot.provider?.provideTerminalProfile(token);
+      if (token.isCancellationRequested) return;
+      const opts = result?.options ?? result;
+      if (!opts) throw new Error('No terminal profile options provided for ' + slot.profileId);
+      const cwd = typeof options.cwd === 'object' && options.cwd ? api.Uri.from(options.cwd) : options.cwd;
+      await launch({ ...opts, cwd: opts.cwd ?? cwd, location: options.location ?? opts.location }, windowId, true);
+    },
+    async provideTerminalLinks({ terminalId, windowId, line }, entry, token) {
+      const target = terminals.get(terminalId);
+      if (!target || target.windowId !== windowId) return [];
+      // Link objects may contain arbitrary extension state. Keep them local
+      // and only expose handles for the most recent request on each terminal.
+      target.links.get(entry)?.cancel();
+      const source = new api.CancellationTokenSource();
+      const cancelled = Promise.withResolvers();
+      const lookup = { items: new Map(), cancel() { source.cancel(); cancelled.resolve([]); } };
+      target.links.set(entry, lookup);
+      const listener = token.onCancellationRequested(lookup.cancel);
+      try {
+        const context = { line, terminal: target.terminal };
+        const links = await Promise.race([entry.provider.provideTerminalLinks(context, source.token), cancelled.promise]);
+        if (source.token.isCancellationRequested || !Array.isArray(links)) return [];
+        const result = [];
+        for (const link of links) {
+          const { startIndex, length, tooltip } = link;
+          if (!Number.isInteger(startIndex) || !Number.isInteger(length) || startIndex < 0 || length <= 0 || startIndex + length > line.length) continue;
+          const id = next();
+          lookup.items.set(id, link);
+          result.push({ id, startIndex, length, label: tooltip });
+        }
+        return result;
+      } finally {
+        listener.dispose();
+        source.dispose();
+      }
+    },
+    async activateTerminalLink({ terminalId, windowId, linkId }, entry) {
+      const target = terminals.get(terminalId);
+      if (target?.windowId !== windowId) return;
+      const link = target?.links.get(entry)?.items.get(linkId);
+      if (link) await entry.provider.handleTerminalLink(link);
+    }
   };
 }
 

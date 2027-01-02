@@ -16,6 +16,10 @@ type PtyMessage = { type: string; terminalId: string; code?: number; data?: stri
 export class DesktopTerminalBridge extends Disposable {
 	private static readonly bridges = new WeakMap<ITerminalService, DesktopTerminalBridge>();
 
+	static terminalId(service: ITerminalService, instance: ITerminalInstance): string | undefined {
+		return this.bridges.get(service)?._ids.get(instance);
+	}
+
 	static environmentSnapshot(service: IEnvironmentVariableService): ISerializableEnvironmentVariableCollections {
 		const persisted = new Map([...service.collections].filter(([, c]) => (c as IEnvironmentVariableCollectionWithPersistence).persistent));
 		return serializeEnvironmentVariableCollections(persisted);

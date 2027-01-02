@@ -34,7 +34,7 @@ type Text = string | string[];
 type Output = { output_type: string; data?: Record<string, Text>; text?: Text; traceback?: Text; name?: string; metadata?: object };
 type Cell = { cell_type: string; source: Text; metadata: object; outputs?: Output[]; execution_count?: number | null };
 type Notebook = { cells: Cell[]; metadata?: { language_info?: { name: string } } };
-type Kernel = { key: string; label: string };
+type Kernel = { key: string; label: string; preferred?: boolean };
 type Execution = { outputs: { mime: string; value: string }[][]; order?: number; success?: boolean };
 const flatten = (text: Text = '') => Array.isArray(text) ? text.join('') : text;
 
@@ -152,11 +152,12 @@ class NotebookPane extends EditorPane {
 	}
 	private async chooseKernel(force = false) {
 		const input = this.input;
-		const list = await this.commands.executeCommand<Kernel[]>('_sidex.kernel', { op: 'kernels' });
+		const list = await this.commands.executeCommand<Kernel[]>('_sidex.kernel', { op: 'kernels', uri: input?.resource?.toString() });
 		if (this.input !== input) { return; }
 		if (!list.length) { throw new Error('未发现可用内核，请先启用提供 Jupyter 控制器的扩展。'); }
 		if (!force && this.kernel && list.some(k => k.key === this.kernel?.key)) { return this.kernel; }
-		const choice = list.length === 1 ? list[0] : await this.quick.pick(list, { placeHolder: '选择 Notebook 内核' });
+		const preferred = list.filter(k => k.preferred);
+		const choice = list.length === 1 ? list[0] : !force && preferred.length === 1 ? preferred[0] : await this.quick.pick(list, { placeHolder: '选择 Notebook 内核' });
 		if (this.input !== input) { return; }
 		if (choice) { this.kernel = choice; }
 		return choice;

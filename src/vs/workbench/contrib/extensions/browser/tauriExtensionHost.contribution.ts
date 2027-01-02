@@ -36,10 +36,13 @@ import { IQuickInputService } from '../../../../platform/quickinput/common/quick
 import { ILanguageConfigurationService } from '../../../../editor/common/languages/languageConfigurationRegistry.js';
 import type { LanguageConfiguration } from '../../../../editor/common/languages/languageConfiguration.js';
 import { IWorkspaceContextService, WorkbenchState } from '../../../../platform/workspace/common/workspace.js';
+import { ILabelService } from '../../../../platform/label/common/label.js';
+import { IWorkspaceEditingService } from '../../../services/workspaces/common/workspaceEditing.js';
 import { IStatusbarService, StatusbarAlignment } from '../../../services/statusbar/browser/statusbar.js';
 import type { IStatusbarEntryAccessor } from '../../../services/statusbar/browser/statusbar.js';
 import { EndOfLineSequence, type ITextModel } from '../../../../editor/common/model.js';
-import { EditorOption } from '../../../../editor/common/config/editorOptions.js';
+import { EditorOption, cursorStyleToString } from '../../../../editor/common/config/editorOptions.js';
+import { ILanguageStatus, ILanguageStatusService } from '../../../services/languageStatus/common/languageStatusService.js';
 import { reportFormatDetails } from '../../../../editor/contrib/format/browser/formatLog.js';
 import { SnippetController2 } from '../../../../editor/contrib/snippet/browser/snippetController2.js';
 import type { Position } from '../../../../editor/common/core/position.js';
@@ -115,18 +118,23 @@ import { ITextFileService } from '../../../services/textfile/common/textfiles.js
 import { IWebviewWorkbenchService } from '../../webviewPanel/browser/webviewWorkbenchService.js';
 import type { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+import { IClipboardService } from '../../../../platform/clipboard/common/clipboardService.js';
 import { Registry } from '../../../../platform/registry/common/platform.js';
-import { Extensions as ViewExtensions, type IViewsRegistry, type ITreeViewDescriptor, type ITreeViewDataProvider as _ITreeViewDataProvider, type ITreeItem as _ITreeItem } from '../../../common/views.js';
+import { VSDataTransfer, createStringDataTransferItem } from '../../../../base/common/dataTransfer.js';
+import { ResolvableTreeItem, Extensions as ViewExtensions, type IViewsRegistry, type ITreeViewDescriptor, type IRevealOptions, type ITreeItem as _ITreeItem } from '../../../common/views.js';
 import { TreeView, TreeViewPane } from '../../../browser/parts/views/treeView.js';
 import { SyncDescriptor } from '../../../../platform/instantiation/common/descriptors.js';
 import { IWorkbenchExtensionEnablementService, IWorkbenchExtensionManagementService } from '../../../services/extensionManagement/common/extensionManagement.js';
 import type { DidUninstallExtensionEvent, InstallExtensionResult, IGalleryExtension } from '../../../../platform/extensionManagement/common/extensionManagement.js';
 import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
-import { IWebviewViewService } from '../../webviewView/browser/webviewViewService.js';
+import { IWebviewViewService, type WebviewView } from '../../webviewView/browser/webviewViewService.js';
 import { ExtensionIdentifier } from '../../../../platform/extensions/common/extensions.js';
+import { IURLService } from '../../../../platform/url/common/url.js';
+import { IExtensionUrlHandler } from '../../../services/extensions/browser/extensionUrlHandler.js';
 import { IWebviewService } from '../../webview/browser/webview.js';
 import { ICodeEditorService } from '../../../../editor/browser/services/codeEditorService.js';
+import { RedoCommand, UndoCommand } from '../../../../editor/browser/editorExtensions.js';
 import { getCodeEditor, type ICodeEditor } from '../../../../editor/browser/editorBrowser.js';
 import { registerTypescriptCallHierarchy } from './typescriptCallHierarchy.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
@@ -134,6 +142,9 @@ import { IWorkspaceTrustManagementService } from '../../../../platform/workspace
 import { IUserDataProfileService } from '../../../services/userDataProfile/common/userDataProfile.js';
 import { resolveTransferFile } from './desktopTransferProviders.js';
 import { registerDesktopLanguageProvider } from './desktopLanguageProviders.js';
+import { IOutputService } from '../../../services/output/common/output.js';
+import { IViewsService } from '../../../services/views/common/viewsService.js';
+import { DesktopExtensionOutput } from './tauriExtensionOutput.js';
 
 
 
@@ -191,10 +202,12 @@ interface HandshakeMessage {
 
 interface ProviderRegistration {
 	selector: unknown;
+	metadata?: Record<string, unknown>;
 	extensionId?: string;
 	displayName?: string;
 	providerId?: number;
 	documentWide?: boolean;
+	supportsRanges?: boolean;
 }
 
 type ProviderCapabilities = Record<string, Array<unknown[] | ProviderRegistration>>;
@@ -205,6 +218,8 @@ interface WindowRegistrations {
 	statusBarItems?: { id: string; text: string; alignment: number; priority: number }[];
 	fileWatches?: { watcherId: number; paths: string[]; pattern: string; recursive: boolean }[];
 	languageConfigurations?: { language: string; configuration: unknown }[];
+	languageStatusItems?: ILanguageStatus[];
+	outputChannels?: Parameters<DesktopExtensionOutput['restore']>[0];
 	decorationTypes?: { key: string; options: unknown }[];
 }
 
@@ -252,6 +267,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _activeEditorSyncInitialized = false;
 	private _tabGroups: ExtensionEditorTabs | undefined;
 	private _quickInputs: ExtensionQuickInputs | undefined;
+	private _extensionOutput?: DesktopExtensionOutput;
 	private _updateTrackedEditors: (() => void) | undefined;
 	private _initialEditorsDeltaSent = false;
 	private _trackedEditors = new Map<string, { editor: ICodeEditor; uri: string; listeners: IDisposable[] }>();
@@ -265,9 +281,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 	private _bootstrapExtensions: IExtensionManifestSummary[] = [];
 	private _statusBarItems = new Map<string, IStatusbarEntryAccessor>();
+	private readonly _languageStatusItems = this._register(new DisposableMap<string, IDisposable>());
 	private _webviewPanels = new Map<string, WebviewInput>();
+	private _customDocumentCommands = false;
 	private _treeViews = new Map<string, TreeView>();
-	private readonly _treeDataProviders = new Map<string, TreeView>();
+	private readonly _treeDataProviders = new Map<string, { tree: TreeView; socket?: WebSocket; listeners: IDisposable[]; items: Map<string, _ITreeItem> }>();
 	private _registeredCommands = new Map<string, IDisposable>();
 	private _webviewViewDisposables = new Map<string, IDisposable>();
 	private readonly _webviewViewsToRestore = new Set<string>();
@@ -276,6 +294,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		@IFileService private readonly fileService: IFileService,
 		@ILogService private readonly logService: ILogService,
 		@ILanguageService private readonly languageService: ILanguageService,
+		@ILanguageStatusService private readonly languageStatusService: ILanguageStatusService,
 		@ILanguageFeaturesService private readonly languageFeatures: ILanguageFeaturesService,
 		@ITextModelService private readonly textModelResolver: ITextModelService,
 		@IModelService private readonly modelService: IModelService,
@@ -1200,12 +1219,15 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		this._providerRegistrations = new Map();
 		this._providerSnapshot = undefined;
 		this._virtualDocuments.clearAndDisposeAll();
+		for (const viewId of this._treeDataProviders.keys()) { this._onUnregisterTreeDataProvider(viewId); }
 		this._decorationTypes.forEach(registration => registration.dispose());
 		this._decorationTypes.clear();
 		this._statusBarItems.forEach(item => item.dispose());
 		this._statusBarItems.clear();
 		this._langConfigDisposables.forEach(registration => registration.dispose());
 		this._langConfigDisposables.clear();
+		this._languageStatusItems?.clearAndDisposeAll();
+		this._extensionOutput?.restore([]);
 		this._webviewPanels.forEach(panel => panel.dispose());
 		this._webviewPanels.clear();
 		for (const viewId of this._webviewViewDisposables.keys()) {
@@ -1508,19 +1530,28 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
 				this._onExecuteWorkbenchCommand(msg.reqId, msg.command, msg.args);
 				break;
+			case 'extensionOutput':
+				if (!msg.windowId || msg.windowId === this._tabGroups?.windowId) {
+					this._getExtensionOutput().handle(msg);
+				}
+				break;
 			case 'diagnosticsChanged':
 				this._onDiagnosticsChanged(msg.uri, msg.diagnostics);
 				break;
+			case 'updateWorkspaceFolders':
 			case 'saveAll':
 			case 'applyEdit': {
 				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
+				if (msg.type === 'updateWorkspaceFolders' && !msg.windowId) { break; }
 				const token = msg.saveId && this._saveParticipants.get(msg.saveId);
 				// Save participants are scoped to the requesting window and save.
 				if (msg.saveId && !token) { break; }
 				const socket = this._ws;
-				const operation = msg.type === 'saveAll'
-					? this.editorService.saveAll({ includeUntitled: msg.includeUntitled }).then(result => result.success)
-					: this._onApplyEdit(msg.edits, token);
+				const operation = msg.type === 'updateWorkspaceFolders'
+					? this._updateWorkspaceFolders(msg)
+					: msg.type === 'saveAll'
+						? this.editorService.saveAll({ includeUntitled: msg.includeUntitled }).then(result => result.success)
+						: this._onApplyEdit(msg.edits, token);
 				void operation.catch(error => {
 					this.logService.warn('[ExtHost] Workspace operation failed', error);
 					return false;
@@ -1548,6 +1579,13 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			case 'setDocumentLanguage':
 				this.modelService.getModel(URI.parse(msg.uri))?.setLanguage(msg.languageId);
 				break;
+			case 'hideTextEditor': {
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
+				const editor = this._trackedEditors.get(msg.editorId)?.editor;
+				const pane = editor && this.editorService.visibleEditorPanes.find(p => getCodeEditor(p.getControl()) === editor);
+				if (pane?.input) { void pane.group.closeEditor(pane.input); }
+				break;
+			}
 			case 'showTextDocument': {
 				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
 				const socket = this._ws;
@@ -1566,13 +1604,18 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._quickInputs.handle(msg);
 				break;
 			case 'showQuickPick':
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
 				this._onShowQuickPick(msg.id, msg.items, msg.options);
 				break;
-			case 'showInputBox':
-				this._onShowInputBox(msg.id, msg.options);
-				break;
 			case 'showMessageRequest':
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
 				void this._onShowMessageRequest(msg.id, msg.severity, msg.message, msg.items, msg.modal, msg.detail, msg.closeIndex);
+				break;
+			case 'languageStatusChanged':
+				this._setLanguageStatus(msg.status);
+				break;
+			case 'languageStatusRemoved':
+				this._languageStatusItems.deleteAndDispose(msg.id);
 				break;
 			case 'languageConfigurationChanged':
 				this._onLanguageConfigurationChanged(msg.language, msg.configuration);
@@ -1596,7 +1639,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._onStatusBarItemRemove(msg.id);
 				break;
 			case 'showOpenDialog':
-				this._onShowOpenDialog(msg.id, msg.options);
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
+				this._onShowOpenDialog(msg.requestId, msg.options);
 				break;
 			case 'saveResource': {
 				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
@@ -1609,16 +1653,18 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				break;
 			}
 			case 'showSaveDialog':
-				this._onShowSaveDialog(msg.id, msg.options);
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
+				this._onShowSaveDialog(msg.requestId, msg.options);
 				break;
 			case 'progressStart':
-				this._onProgressStart(msg.location, msg.title);
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
+				this._onProgressStart(msg);
 				break;
 			case 'progressEnd':
-				this._onProgressEnd(msg.location, msg.title);
+				this._activeProgressResolvers.get(msg.id)?.();
 				break;
 			case 'progress':
-				this._onProgress(msg);
+				this._activeProgressReports.get(msg.id)?.({ message: msg.message, increment: msg.increment });
 				break;
 			case 'terminalEnvironment':
 				if (msg.windowId && msg.windowId === this._tabGroups?.windowId) {
@@ -1634,14 +1680,27 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			case 'createTerminal':
 			case 'terminalSendText':
 			case 'terminalShow':
-			case 'terminalDispose':
+			case 'terminalDispose': {
 				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
+				const socket = this._ws;
+				const reply = (value: unknown) => {
+					if (msg.requestId != null && socket === this._ws) {
+						this._send({ type: 'messageResponse', params: { requestId: msg.requestId, value } });
+					}
+				};
 				// Extensions can send activation and run commands before createTerminal resolves.
 				void this._terminalOperations.queue(msg.terminalId, () => this._onTerminalMessage(msg))
-					.catch(error => this.logService.warn(`[ExtHost] ${msg.type} failed:`, error));
+					.then(() => reply(true), error => {
+						this.logService.warn(`[ExtHost] ${msg.type} failed:`, error);
+						reply({ error: String(error) });
+					});
+				break;
+			}
+			case 'customDocument':
+				this._onCustomDocument(msg);
 				break;
 			case 'createWebviewPanel':
-				this._onCreateWebviewPanel(msg);
+				if (!msg.windowId || msg.windowId === this._tabGroups?.windowId) { this._onCreateWebviewPanel(msg); }
 				break;
 			case 'webviewHtmlUpdate':
 				this._onWebviewHtmlUpdate(msg.panelId, msg.html);
@@ -1659,8 +1718,17 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this._onWebviewViewPostMessage(msg.webviewHandle, msg.message);
 				break;
 			case 'webviewViewShow':
-				this.logService.trace(`[ExtHost] webviewViewShow: ${msg.webviewHandle}`);
+				this._findWebviewHandles(msg.webviewHandle)?.view.show(!!msg.preserveFocus);
 				break;
+			case 'webviewViewUpdate': {
+				const view = this._findWebviewHandles(msg.webviewHandle)?.view;
+				if (view) {
+					view.title = msg.title;
+					view.description = msg.description;
+					view.badge = msg.badge;
+				}
+				break;
+			}
 			case 'webviewPanelReveal':
 				this._onWebviewPanelReveal(msg.panelId, msg.viewColumn, msg.preserveFocus);
 				break;
@@ -1672,20 +1740,26 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				break;
 			case 'registerTreeDataProvider':
 			case 'createTreeView':
-				this._onRegisterTreeDataProvider(msg.viewId, msg.canSelectMany);
+				this._onRegisterTreeDataProvider(msg.viewId, msg.canSelectMany, msg);
 				break;
 			case 'unregisterTreeDataProvider':
 				this._onUnregisterTreeDataProvider(msg.viewId);
 				break;
 			case 'treeViewRefresh':
-				void this._getOrCreateTreeView(msg.viewId)?.refresh();
+				this._treeDataProviders.get(msg.viewId)?.items.clear();
+				void this._treeDataProviders.get(msg.viewId)?.tree.refresh();
 				break;
 			case 'treeViewUpdate':
 				this._onTreeViewUpdate(msg.viewId, msg);
 				break;
-			case 'treeViewReveal':
-				this.logService.trace(`[ExtHost] treeViewReveal: ${msg.viewId}`);
+			case 'treeViewReveal': {
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
+				const socket = this._ws;
+				void this._revealTreeElement(msg).catch(error => ({ error: String(error) })).then(value => {
+					if (socket === this._ws) { this._send({ type: 'messageResponse', params: { requestId: msg.requestId, value } }); }
+				});
 				break;
+			}
 			case 'startDebugging':
 				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
 				void this._onStartDebugging(msg);
@@ -1699,20 +1773,36 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			case 'extensionExecution':
 				if (!msg.windowId || msg.windowId === this._tabGroups?.windowId) { this._getExecutionBridge().accept(msg); }
 				break;
-			case 'openExternal':
-				this._onOpenExternal(msg.url);
+			case 'extensionClipboard': {
+				if (!msg.windowId || msg.windowId !== this._tabGroups?.windowId) { break; }
+				const socket = this._ws;
+				const clipboard = this.instantiationService.invokeFunction(accessor => accessor.get(IClipboardService));
+				const reply = (value: { ok: boolean; text?: string }) => {
+					if (socket === this._ws) {
+						this._send({ type: 'messageResponse', params: { requestId: msg.requestId, value } });
+					}
+				};
+				if (msg.operation === 'readText') {
+					void clipboard.readText().then(text => reply({ ok: true, text }), () => reply({ ok: false }));
+				} else if (msg.operation === 'writeText' && typeof msg.text === 'string') {
+					void clipboard.writeText(msg.text).then(() => reply({ ok: true }), () => reply({ ok: false }));
+				} else {
+					reply({ ok: false });
+				}
 				break;
-			case 'registerUriHandler':
-				this.logService.info('[ExtHost] registerUriHandler');
+			}
+			case 'openExternal': {
+				if (msg.windowId && msg.windowId !== this._tabGroups?.windowId) { break; }
+				const socket = this._ws;
+				void this._onOpenExternal(msg.url).then(value => {
+					if (msg.requestId != null && socket === this._ws) {
+						this._send({ id: this._nextId(), type: 'messageResponse', params: { requestId: msg.requestId, value } });
+					}
+				});
 				break;
+			}
 			case 'registerWebviewViewProvider':
 				this._onRegisterWebviewViewProvider(msg.viewId);
-				break;
-			case 'registerCustomEditorProvider':
-				this.logService.info(`[ExtHost] registerCustomEditorProvider: ${msg.viewType}`);
-				break;
-			case 'registerChatParticipant':
-				this.logService.info(`[ExtHost] registerChatParticipant: ${msg.id}`);
 				break;
 			case 'registerLanguageModelTool':
 				this.logService.info(`[ExtHost] registerLanguageModelTool: ${msg.name}`);
@@ -1912,14 +2002,20 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		const editor = this._findTrackedEditor(editorId);
 		if (!editor || !options) {return;}
 		const opts: Record<string, unknown> = {};
-		if (options.cursorStyle !== undefined) {opts.cursorStyle = options.cursorStyle;}
+		if (options.cursorStyle !== undefined) { opts.cursorStyle = cursorStyleToString(options.cursorStyle); }
 		if (options.lineNumbers !== undefined) {
-			opts.lineNumbers = options.lineNumbers === 2 ? 'relative' : options.lineNumbers === 1 ? 'on' : 'off';
+			opts.lineNumbers = ['off', 'on', 'relative', 'interval'][options.lineNumbers] ?? 'off';
 		}
-		if (Object.keys(opts).length) {(editor as any).updateOptions(opts);}
-		if (options.tabSize !== undefined || options.insertSpaces !== undefined) {
-			const model = editor.getModel();
-			if (model) {model.updateOptions({ tabSize: options.tabSize, insertSpaces: options.insertSpaces });}
+		if (Object.keys(opts).length) { editor.updateOptions(opts); }
+		const model = editor.getModel();
+		if (!model) { return; }
+		const { tabSize, insertSpaces, indentSize } = options;
+		if (tabSize === 'auto' || insertSpaces === 'auto') {
+			const current = model.getOptions();
+			model.detectIndentation(typeof insertSpaces === 'boolean' ? insertSpaces : current.insertSpaces,
+				typeof tabSize === 'number' ? tabSize : current.tabSize);
+		} else if (tabSize !== undefined || insertSpaces !== undefined || indentSize !== undefined) {
+			model.updateOptions({ tabSize, insertSpaces, indentSize });
 		}
 	}
 
@@ -1996,11 +2092,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 		this.logService.info(`[ExtHost] registerWebviewViewProvider: ${viewId}`);
 
-		const webviewHandles = new Map<string, { webview: any; title?: string; listeners: IDisposable[] }>();
+		const webviewHandles = new Map<string, { view: WebviewView; webview: WebviewView['webview']; title?: string; listeners: IDisposable[] }>();
 
 		const registration = this.webviewViewService.register(viewId, {
 			resolve: async (webviewView, _cancellation) => {
-				const webviewHandle = `wvv-${viewId}-${++this._msgId}`;
+				const webviewHandle = generateUuid();
 				const listeners: IDisposable[] = [];
 
 				const rootUri = URI.from({ scheme: 'file', path: '/' });
@@ -2019,17 +2115,25 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					});
 				}));
 
+				listeners.push(webviewView.onDidChangeVisibility(visible => {
+					this._send({ id: this._nextId(), type: 'webviewViewVisible', params: { webviewHandle, visible } });
+				}));
 				listeners.push(webviewView.onDispose(() => {
+					this._send({ id: this._nextId(), type: 'webviewViewDispose', params: { webviewHandle } });
 					webviewHandles.delete(webviewHandle);
 					listeners.forEach(listener => listener.dispose());
 				}));
-				webviewHandles.set(webviewHandle, { webview: webviewView.webview, title: webviewView.title, listeners });
+				webviewHandles.set(webviewHandle, { view: webviewView, webview: webviewView.webview, title: webviewView.title, listeners });
 
+				let state: unknown;
+				if (webviewView.webview.state) {
+					try { state = JSON.parse(webviewView.webview.state); } catch { /* Invalid persisted state. */ }
+				}
 				await this._request('resolveWebviewView', {
 					viewId,
 					webviewHandle,
 					title: webviewView.title,
-					state: undefined,
+					state,
 				}, { timeoutMs: 30000 });
 			},
 		});
@@ -2059,7 +2163,6 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _onWebviewViewPostMessage(webviewHandle: string, message: any): void {
 		const handles = this._findWebviewHandles(webviewHandle);
 		if (handles) {
-			this.logService.info(`[ExtHost] webviewViewPostMessage → ${webviewHandle}: ${JSON.stringify(message).substring(0, 200)}`);
 			handles.webview.postMessage(message);
 		} else {
 			this.logService.warn(`[ExtHost] webviewViewPostMessage: handle ${webviewHandle} not found`);
@@ -2073,19 +2176,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 	}
 
-	private _findWebviewHandles(webviewHandle: string): { webview: any; listeners: IDisposable[] } | undefined {
+	private _findWebviewHandles(webviewHandle: string): { view: WebviewView; webview: WebviewView['webview']; listeners: IDisposable[] } | undefined {
 		for (const [viewId] of this._webviewViewDisposables) {
-			const map = (this as any)[`_wvvHandles_${viewId}`] as Map<string, { webview: any; listeners: IDisposable[] }> | undefined;
+			const map = (this as any)[`_wvvHandles_${viewId}`] as Map<string, { view: WebviewView; webview: WebviewView['webview']; listeners: IDisposable[] }> | undefined;
 			if (map?.has(webviewHandle)) {
 				return map.get(webviewHandle);
-			}
-		}
-		const viewIdMatch = webviewHandle.match(/^wvv-(.+)-\d+$/);
-		if (viewIdMatch) {
-			const viewId = viewIdMatch[1];
-			const map = (this as any)[`_wvvHandles_${viewId}`] as Map<string, { webview: any; listeners: IDisposable[] }> | undefined;
-			if (map && map.size > 0) {
-				return [...map.values()].pop();
 			}
 		}
 		return undefined;
@@ -2160,7 +2255,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			customEditorProviders: string[];
 			providerCapabilities?: ProviderCapabilities;
 			virtualDocumentSchemes?: string[];
-			treeDataProviders?: { viewId: string; canSelectMany: boolean }[];
+			treeDataProviders?: { viewId: string; canSelectMany: boolean; showCollapseAll?: boolean; manageCheckboxStateManually?: boolean; badge?: TreeView['badge']; transfer?: { dragMimeTypes: string[]; dropMimeTypes: string[] } }[];
 		}>('getExtensionState', { workbenchCommands: true }, { timeoutMs: 5000, allowBeforeHandshake: true }).then(
 			(state) => {
 				if (socket !== this._ws) { trace.failed(); return false; }
@@ -2193,8 +2288,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					for (const viewId of this._treeDataProviders.keys()) {
 						if (!views.has(viewId)) { this._onUnregisterTreeDataProvider(viewId); }
 					}
-					for (const { viewId, canSelectMany } of state.treeDataProviders) {
-						this._onRegisterTreeDataProvider(viewId, canSelectMany);
+					for (const options of state.treeDataProviders) {
+						this._onRegisterTreeDataProvider(options.viewId, options.canSelectMany, options);
 					}
 				}
 				if (state.providerCapabilities) {
@@ -2231,7 +2326,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		return this._workbenchProviders ??= this.instantiationService.createInstance(WorkbenchProviders,
 			(params: Record<string, unknown>) => socket === this._ws
 				? this._request('workbenchProvider', params, { timeoutMs: 300000 })
-				: Promise.reject(new Error('Extension host disconnected')));
+				: Promise.reject(new Error('Extension host disconnected')),
+			(panelId: string, input: WebviewInput) => this._bindWebviewPanel(panelId, input));
 	}
 
 	private _getTerminalBridge(): DesktopTerminalBridge {
@@ -2246,6 +2342,28 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		const windowId = this._tabGroups?.windowId;
 		return this._executionBridge ??= this.instantiationService.createInstance(ExtensionExecutionBridge, {
 			windowId,
+			registerUriHandler: (owner, displayName) => this.instantiationService.invokeFunction(accessor => {
+				// Initialize the extension consent handler first, as MainThreadUrls
+				// does. OS callbacks must go through the normal URL service.
+				const extensions = accessor.get(IExtensionUrlHandler);
+				const urls = accessor.get(IURLService);
+				const extensionId = new ExtensionIdentifier(owner);
+				const handler = {
+					extensionId, extensionDisplayName: displayName,
+					handleURL: async (uri: URI) => {
+						if (socket !== this._ws || uri.scheme !== 'sidex' || !ExtensionIdentifier.equals(extensionId, uri.authority)) {
+							return false;
+						}
+						return this._request<boolean>('handleUri', { uri, windowId });
+					}
+				};
+				const registration = urls.registerHandler(handler);
+				extensions.registerExtensionHandler(extensionId, handler);
+				return toDisposable(() => {
+					extensions.unregisterExtensionHandler(extensionId);
+					registration.dispose();
+				});
+			}),
 			send: params => {
 				if (socket === this._ws) { this._send({ type: 'extensionExecution', params: { ...params, windowId } }); }
 			},
@@ -2258,7 +2376,26 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		});
 	}
 
+	private _getExtensionOutput(): DesktopExtensionOutput {
+		return this._extensionOutput ??= this._register(this.instantiationService.invokeFunction(accessor =>
+			new DesktopExtensionOutput(accessor.get(IOutputService), accessor.get(IViewsService))));
+	}
+
+	private _setLanguageStatus(status: ILanguageStatus): void {
+		this._languageStatusItems.set(status.id, this.languageStatusService.addStatus(status));
+	}
+
 	private _restoreWindowRegistrations(state: WindowRegistrations): void {
+		if (state.outputChannels && (state.outputChannels.length || this._extensionOutput)) {
+			this._getExtensionOutput().restore(state.outputChannels);
+		}
+		if (state.languageStatusItems) {
+			const live = new Set(state.languageStatusItems.map(item => item.id));
+			for (const id of this._languageStatusItems.keys()) {
+				if (!live.has(id)) { this._languageStatusItems.deleteAndDispose(id); }
+			}
+			for (const item of state.languageStatusItems) { this._setLanguageStatus(item); }
+		}
 		if (state.workbenchProviders) { this._getWorkbenchProviders().restore(state.workbenchProviders); }
 		if (state.executionRegistrations) { this._getExecutionBridge().restore(state.executionRegistrations); }
 		// An older worker may omit a field. Only an explicit snapshot can
@@ -2433,7 +2570,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 		for (const kind of ['inlineCompletion', 'callHierarchy', 'typeHierarchy', 'onTypeFormatting', 'workspaceSymbol',
 			'signatureHelp', 'linkedEditing', 'semanticTokens', 'semanticTokensRange', 'evaluatableExpression', 'inlineValues',
-			'multiDocumentHighlight', 'documentPaste', 'documentDrop'] as const) {
+			'multiDocumentHighlight', 'documentPaste', 'documentDrop', 'color'] as const) {
 			for (const entry of normalizeProviders(caps[kind])) {
 				if (entry.providerId !== undefined) {
 					registrations.push(registerDesktopLanguageProvider(kind, entry, this.languageFeatures, (type, params) => this._request(type, params)));
@@ -2449,6 +2586,14 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					_debugDisplayName: 'tauriExtHost',
 					provideCompletionItems: (model, position, context, _token) =>
 						this._provideCompletionItems(model, position, context),
+					resolveCompletionItem: async (item, token) => {
+						const dto = await this._resolveLanguageItem(item, token);
+						const detail = dto && this._tryConvertCompletionItem(dto);
+						return detail ? {
+							...item, detail: detail.detail, documentation: detail.documentation,
+							additionalTextEdits: detail.additionalTextEdits, command: detail.command
+						} : item;
+					},
 				})
 			);
 		}
@@ -2507,28 +2652,30 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		if (caps.references) {
 			registrations.push(
 				this.languageFeatures.referenceProvider.register(selectors(caps.references), {
-					provideReferences: (model, position, _context, _token) =>
-						this._provideReferences(model, position),
+					provideReferences: (model, position, context, _token) =>
+						this._provideReferences(model, position, context),
 				})
 			);
 		}
 
-		if (caps.documentSymbol) {
-			registrations.push(
-				this.languageFeatures.documentSymbolProvider.register(selectors(caps.documentSymbol), {
-					provideDocumentSymbols: (model, _token) =>
-						this._provideDocumentSymbols(model),
-				})
-			);
+		for (const entry of normalizeProviders(caps.documentSymbol)) {
+			registrations.push(this.languageFeatures.documentSymbolProvider.register(selectors([entry]), {
+				displayName: typeof entry.metadata?.label === 'string' ? entry.metadata.label : entry.displayName,
+				provideDocumentSymbols: model => this._provideDocumentSymbols(model, entry.providerId),
+			}));
 		}
 
-		if (caps.codeAction) {
-			registrations.push(
-				this.languageFeatures.codeActionProvider.register(selectors(caps.codeAction), {
-					provideCodeActions: (model, rangeOrSelection, context, _token) =>
-						this._provideCodeActions(model, rangeOrSelection, context),
-				})
-			);
+		for (const entry of normalizeProviders(caps.codeAction)) {
+			const kinds = entry.metadata?.providedCodeActionKinds;
+			registrations.push(this.languageFeatures.codeActionProvider.register(selectors([entry]), {
+				displayName: entry.displayName, extensionId: entry.extensionId,
+				providedCodeActionKinds: Array.isArray(kinds) ? kinds.map(kind => kind.value) : undefined,
+				provideCodeActions: (model, range, context) => this._provideCodeActions(model, range, context, entry.providerId),
+				resolveCodeAction: async (item, token) => {
+					const dto = await this._resolveLanguageItem(item, token);
+					return dto ? { ...item, command: dto.command, edit: dto.edit ? this._convertWorkspaceEdit(dto.edit) : item.edit } : item;
+				},
+			}));
 		}
 
 		if (caps.codeLens) {
@@ -2536,6 +2683,10 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this.languageFeatures.codeLensProvider.register(selectors(caps.codeLens), {
 					provideCodeLenses: (model, _token) =>
 						this._provideCodeLenses(model),
+					resolveCodeLens: async (_model, item, token) => {
+						const dto = await this._resolveLanguageItem(item, token);
+						return dto?.command ? { ...item, command: { id: dto.command.command, title: dto.command.title, arguments: dto.command.arguments } } : item;
+					},
 				})
 			);
 		}
@@ -2563,6 +2714,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 						displayName: f.displayName,
 						provideDocumentRangeFormattingEdits: (model, range, options, token) =>
 							this._provideFormatting(f, model, options, token, range),
+						provideDocumentRangesFormattingEdits: f.supportsRanges
+							? (model, ranges, options, token) => this._provideFormatting(f, model, options, token, ranges)
+							: undefined,
 					})
 				);
 			}
@@ -2604,6 +2758,10 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this.languageFeatures.linkProvider.register(selectors(caps.documentLink), {
 					provideLinks: (model, _token) =>
 						this._provideDocumentLinks(model),
+					resolveLink: async (item, token) => {
+						const dto = await this._resolveLanguageItem(item, token);
+						return dto?.target ? { ...item, url: URI.parse(dto.target), tooltip: dto.tooltip } : item;
+					},
 				})
 			);
 		}
@@ -2622,6 +2780,10 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				this.languageFeatures.inlayHintsProvider.register(selectors(caps.inlayHint), {
 					provideInlayHints: (model, range, _token) =>
 						this._provideInlayHints(model, range),
+					resolveInlayHint: async (item, token) => {
+						const dto = await this._resolveLanguageItem(item, token);
+						return dto ? { ...item, ...this._inlayHintDetails(dto) } : item;
+					},
 				})
 			);
 		}
@@ -2646,7 +2808,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			);
 		}
 
-		if (caps.color) {
+		if (caps.color && normalizeProviders(caps.color).every(entry => entry.providerId === undefined)) {
 			registrations.push(
 				this.languageFeatures.colorProvider.register(selectors(caps.color), {
 					provideDocumentColors: (model, _token) =>
@@ -2658,6 +2820,39 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 	}
 
+
+	private _languageListDisposer(items: readonly unknown[]): () => void {
+		const socket = this._ws;
+		const ids = new Set<number>();
+		for (const item of items) {
+			const id = (item as { resolveHandle?: { sessionId: number } }).resolveHandle?.sessionId;
+			if (id !== undefined) { ids.add(id); }
+		}
+		return () => {
+			if (socket === this._ws) {
+				for (const sessionId of ids) {
+					this._send({ type: 'desktopLanguageFeature', params: { action: 'release', sessionId } });
+				}
+			}
+			ids.clear();
+		};
+	}
+
+	private async _resolveLanguageItem(item: unknown, token: _CancellationToken): Promise<any> {
+		const handle = (item as { resolveHandle?: { sessionId: number; index: number } }).resolveHandle;
+		if (!handle || token.isCancellationRequested) { return undefined; }
+		const requestId = generateUuid();
+		const listener = token.onCancellationRequested(() => {
+			this._send({ type: 'desktopLanguageFeature', params: { action: 'cancel', requestId } });
+		});
+		try {
+			return await raceCancellation(this._request('desktopLanguageFeature', {
+				action: 'resolveItem', requestId, sessionId: handle.sessionId, index: handle.index
+			}), token);
+		} finally {
+			listener.dispose();
+		}
+	}
 
 	private async _provideCompletionItems(
 		model: ITextModel,
@@ -2710,6 +2905,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			return {
 				suggestions,
 				incomplete,
+				dispose: this._languageListDisposer(suggestions),
 			};
 		} catch (error) {
 			const latencyMs = Date.now() - startedAt;
@@ -2939,18 +3135,19 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 	}
 
-	private async _provideReferences(model: ITextModel, position: Position): Promise<Location[]> {
+	private async _provideReferences(model: ITextModel, position: Position, context: { includeDeclaration: boolean }): Promise<Location[]> {
 		try {
-			const result = await this._request<any[]>('provideReferences', modelToParams(model, position));
+			const result = await this._request<any[]>('provideReferences', { ...modelToParams(model, position), context });
 			return this._convertLocations(result);
 		} catch {
 			return [];
 		}
 	}
 
-	private async _provideDocumentSymbols(model: ITextModel): Promise<DocumentSymbol[] | null> {
+	private async _provideDocumentSymbols(model: ITextModel, providerId?: number): Promise<DocumentSymbol[] | null> {
 		try {
 			const result = await this._request<any[]>('provideDocumentSymbols', {
+				providerId,
 				uri: model.uri.toString(),
 				languageId: model.getLanguageId(),
 				version: model.getVersionId(),
@@ -2968,6 +3165,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		model: ITextModel,
 		rangeOrSelection: any,
 		context: any,
+		providerId?: number,
 	): Promise<CodeActionList | null> {
 		try {
 			const range = {
@@ -2975,25 +3173,28 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				end: { line: rangeOrSelection.endLineNumber - 1, character: rangeOrSelection.endColumn - 1 },
 			};
 			const result = await this._request<any[]>('provideCodeActions', {
+				providerId,
 				uri: model.uri.toString(),
 				languageId: model.getLanguageId(),
 				version: model.getVersionId(),
 				range,
-				context: { diagnostics: context.markers || [], triggerKind: context.trigger, only: context.only?.value },
+				context: { diagnostics: context.markers, triggerKind: context.trigger, only: typeof context.only === 'string' ? context.only : context.only?.value },
 			});
 			if (!Array.isArray(result) || !result.length) {
 				return null;
 			}
 			return {
 				actions: result.map(a => ({
+					resolveHandle: a.resolveHandle,
 					title: a.title,
 					kind: a.kind,
 					diagnostics: a.diagnostics || [],
 					isPreferred: a.isPreferred || false,
+					disabled: a.disabled,
 					edit: a.edit ? this._convertWorkspaceEdit(a.edit) : undefined,
 					command: a.command,
 				})),
-				dispose: () => {},
+				dispose: this._languageListDisposer(result),
 			} as CodeActionList;
 		} catch {
 			return null;
@@ -3012,10 +3213,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			}
 			return {
 				lenses: result.map(l => ({
+					resolveHandle: l.resolveHandle,
 					range: toVscRange(l.range),
 					command: l.command ? { id: l.command.command || l.command.id, title: l.command.title, arguments: l.command.arguments } : undefined,
 				})),
-				dispose: () => {},
+				dispose: this._languageListDisposer(result),
 			};
 		} catch {
 			return null;
@@ -3023,7 +3225,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	}
 
 	private async _provideFormatting(
-		formatter: ProviderRegistration, model: ITextModel, options: FormattingOptions, token: _CancellationToken, range?: Range
+		formatter: ProviderRegistration, model: ITextModel, options: FormattingOptions, token: _CancellationToken, range?: Range | Range[]
 	): Promise<TextEdit[] | null> {
 		const version = model.getVersionId();
 		const stale = () => token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== version;
@@ -3049,6 +3251,10 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					disableNestedConfig: scopedSettings['oxc.fmt.disableNestedConfig']
 				});
 			}
+			const serializeRange = (r: Range) => ({
+				start: { line: r.startLineNumber - 1, character: r.startColumn - 1 },
+				end: { line: r.endLineNumber - 1, character: r.endColumn - 1 },
+			});
 			const result = await this._request<any[]>(range ? 'provideRangeFormatting' : 'provideFormatting', {
 				requestId, scopedSettings, windowId: this._tabGroups?.windowId, text: model.getValue(),
 				providerId: formatter.providerId,
@@ -3057,10 +3263,8 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				languageId: model.getLanguageId(),
 				version,
 				options,
-				range: range && {
-					start: { line: range.startLineNumber - 1, character: range.startColumn - 1 },
-					end: { line: range.endLineNumber - 1, character: range.endColumn - 1 },
-				},
+				range: range && !Array.isArray(range) ? serializeRange(range) : undefined,
+				ranges: Array.isArray(range) ? range.map(serializeRange) : undefined,
 			});
 			if (stale() || languageId !== model.getLanguageId() || (scopedSettings && JSON.stringify(settings()) !== JSON.stringify(scopedSettings))) {
 				reportFormatDetails(token, { result: 'cancelled', reason: 'stale' });
@@ -3171,7 +3375,10 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				return null;
 			}
 			return {
+				dispose: this._languageListDisposer(result),
 				links: result.map(l => ({
+					resolveHandle: l.resolveHandle,
+					tooltip: l.tooltip,
 					range: toVscRange(l.range),
 					url: l.target ? URI.parse(l.target) : undefined,
 				})),
@@ -3201,6 +3408,13 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 	}
 
+	private _inlayHintDetails(hint: any) {
+		return {
+			tooltip: hint.tooltip,
+			textEdits: hint.textEdits?.map((edit: any) => ({ range: toVscRange(edit.range), text: edit.newText })),
+		};
+	}
+
 	private async _provideInlayHints(model: ITextModel, range: any): Promise<InlayHintList | null> {
 		try {
 			const r = {
@@ -3218,13 +3432,15 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			}
 			return {
 				hints: result.map(h => ({
+					resolveHandle: h.resolveHandle,
+					...this._inlayHintDetails(h),
 					label: typeof h.label === 'string' ? h.label : (Array.isArray(h.label) ? h.label.map((p: any) => ({ label: p.value || '' })) : String(h.label)),
 					position: toVscPosition(h.position),
 					kind: h.kind,
 					paddingLeft: h.paddingLeft,
 					paddingRight: h.paddingRight,
 				})),
-				dispose: () => {},
+				dispose: this._languageListDisposer(result),
 			};
 		} catch {
 			return null;
@@ -3245,6 +3461,14 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					this._trackDocumentChanges(model);
 				}
 			}));
+			if (this.modelService.onModelLanguageChanged) {
+				this._register(this.modelService.onModelLanguageChanged(({ model }) => {
+					const uri = model.uri.toString();
+					if (this._hostDocumentVersions.has(uri)) {
+						this._send({ id: this._nextId(), type: 'documentLanguageChanged', params: { uri, languageId: model.getLanguageId() } });
+					}
+				}));
+			}
 			this._register(this.modelService.onModelRemoved(model => {
 				const uri = model.uri.toString();
 				if (!this._hostDocumentVersions.has(uri)) {
@@ -3287,6 +3511,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				languageId: model.getLanguageId(),
 				version: model.getVersionId(),
 				text,
+				encoding: this.textFileService.getEncoding?.(model.uri),
 				isDirty: this.textFileService.isDirty(model.uri),
 			},
 		});
@@ -3321,6 +3546,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					uri: model.uri.toString(),
 					version,
 					isDirty: this.textFileService.isDirty(model.uri),
+					reason: e.isUndoing ? 1 : e.isRedoing ? 2 : undefined,
 					...(snapshot ? { text: model.getValue() } : { previousVersion }),
 					changes,
 				},
@@ -3358,6 +3584,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			return;
 		}
 		this._activeEditorSyncInitialized = true;
+		if (this.logService?.onDidChangeLogLevel) {
+			this._register(this.logService.onDidChangeLogLevel(level => {
+				if (this._connected) { this._send({ type: 'logLevelChanged', params: { level } }); }
+			}));
+		}
 		if (this.userDataProfileService?.onDidChangeCurrentProfile) {
 			this._register(this.userDataProfileService.onDidChangeCurrentProfile(() => {
 				if (this._connected) { this._sendWorkspaceFolders(); }
@@ -3392,14 +3623,40 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		return type === 'light' ? 1 : type === 'hcDark' ? 3 : type === 'hcLight' ? 4 : 2;
 	}
 
+	private async _updateWorkspaceFolders(msg: {
+		windowId: string; start: number; deleteCount: number; expectedRoots: string[];
+		foldersToAdd: { uri: string; name?: string }[];
+	}): Promise<boolean> {
+		if (!msg.windowId || msg.windowId !== this._tabGroups?.windowId) { return false; }
+		// The indices in an extension request refer to its last local folder
+		// snapshot. Never delete by a stale index or one hiding a remote root.
+		const current = this.workspaceContextService.getWorkspace().folders;
+		if (current.length !== msg.expectedRoots.length || current.some((f, i) =>
+			f.uri.scheme !== 'file' || f.uri.fsPath !== msg.expectedRoots[i])) { return false; }
+		if (![msg.start, msg.deleteCount].every(n => Number.isInteger(n) && n >= 0) ||
+			msg.start + msg.deleteCount > current.length) { return false; }
+		const additions = msg.foldersToAdd.map(f => ({ uri: URI.parse(f.uri, true), name: f.name }));
+		if (additions.some(f => f.uri.scheme !== 'file')) { return false; }
+		await this.instantiationService.invokeFunction(accessor =>
+			accessor.get(IWorkspaceEditingService).updateFolders(msg.start, msg.deleteCount, additions, true));
+		return true;
+	}
+
 	private _sendWorkspaceFolders(): void {
 		// A workspaceContains activation can read settings as soon as initialize arrives.
 		this._sendExtensionSettings();
 		const workspace = this.workspaceContextService.getWorkspace();
-		const workspaceFolders = workspace.folders.filter(folder => folder.uri.scheme === 'file').map(folder => folder.uri.fsPath);
+		const localFolders = workspace.folders.filter(folder => folder.uri.scheme === 'file');
+		const workspaceFolders = localFolders.map(folder => folder.uri.fsPath);
 		const profile = this.userDataProfileService?.currentProfile;
 		this._send({ id: this._nextId(), type: 'initialize', params: {
 			workspaceFolders, windowId: this._tabGroups?.windowId, workspaceId: workspace.id,
+			...(workspace.configuration || workspace.folders.length ? {
+				workspaceFolderNames: localFolders.map(folder => folder.name),
+				workspaceFoldersEditable: localFolders.length === workspace.folders.length,
+				workspaceName: this.instantiationService?.invokeFunction(accessor => accessor.get(ILabelService).getWorkspaceLabel(workspace)),
+				workspaceFile: workspace.configuration?.toString()
+			} : {}),
 			profileId: profile?.id, isDefaultProfile: profile?.isDefault,
 			...(this.environmentVariableService ? { environmentVariableCollections: DesktopTerminalBridge.environmentSnapshot(this.environmentVariableService) } : {}),
 			isTrusted: this.workspaceTrustManagementService?.isWorkspaceTrusted() ?? false
@@ -3452,7 +3709,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			}))])),
 		}));
 		this._send({ type: 'setConfiguration', params: {
-			scopes, defaults, windowId: this._tabGroups?.windowId, colorThemeKind: this._colorThemeKind(this.themeService?.getColorTheme().type),
+			scopes, defaults, logLevel: this.logService?.getLevel?.(), windowId: this._tabGroups?.windowId, colorThemeKind: this._colorThemeKind(this.themeService?.getColorTheme().type),
 			supportsConfigurationUpdate: typeof this.configurationService.updateValue === 'function'
 		} });
 	}
@@ -3493,7 +3750,6 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		const getEditorState = (editor: ICodeEditor) => {
 			const model = editor.getModel()!;
 			const selections = editor.getSelections() || [];
-			const config = editor.getOptions();
 			const pane = this.editorService.visibleEditorPanes.find(p => getCodeEditor(p.getControl()) === editor);
 			const visibleRanges = editor.getVisibleRanges() || [];
 			return {
@@ -3506,8 +3762,9 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				options: {
 					tabSize: model.getOptions().tabSize,
 					insertSpaces: model.getOptions().insertSpaces,
-					cursorStyle: config.get(/* EditorOption.cursorStyle */ 34),
-					lineNumbers: config.get(/* EditorOption.lineNumbers */ 76)?.renderType ?? 1,
+					indentSize: model.getOptions().indentSize,
+					cursorStyle: editor.getOption?.(EditorOption.cursorStyle) ?? 1,
+					lineNumbers: editor.getOption?.(EditorOption.lineNumbers)?.renderType ?? 1,
 				},
 				visibleRanges: visibleRanges.map((r: any) => ({
 					start: { line: r.startLineNumber - 1, character: r.startColumn - 1 },
@@ -3558,11 +3815,10 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				});
 			}));
 
-			listeners.push(editor.onDidChangeConfiguration(() => {
+			const sendOptions = () => {
 				if (!this._connected) {return;}
 				const model = editor.getModel();
 				if (!model) {return;}
-				const config = editor.getOptions();
 				this._send({
 					id: this._nextId(),
 					type: 'editorPropertiesChanged',
@@ -3572,13 +3828,16 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 						options: {
 							tabSize: model.getOptions().tabSize,
 							insertSpaces: model.getOptions().insertSpaces,
-							cursorStyle: config.get(34),
-							lineNumbers: config.get(76)?.renderType ?? 1,
+							indentSize: model.getOptions().indentSize,
+							cursorStyle: editor.getOption?.(EditorOption.cursorStyle) ?? 1,
+							lineNumbers: editor.getOption?.(EditorOption.lineNumbers)?.renderType ?? 1,
 						},
 						visibleRanges: null,
 					},
 				});
-			}));
+			};
+			listeners.push(editor.onDidChangeConfiguration(sendOptions));
+			if (editor.onDidChangeModelOptions) { listeners.push(editor.onDidChangeModelOptions(sendOptions)); }
 
 			listeners.push(editor.onDidScrollChange(() => {
 				if (!this._connected) {return;}
@@ -3745,6 +4004,16 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				message: d.message || '',
 				source: d.source || '',
 				code,
+				tags: d.tags,
+				relatedInformation: d.relatedInformation?.flatMap((info: any) => {
+					const { uri, range } = info.location ?? {};
+					if (!uri?.scheme || !range?.start || !range?.end) { return []; }
+					return [{
+						message: info.message, resource: URI.revive(uri),
+						startLineNumber: range.start.line + 1, startColumn: range.start.character + 1,
+						endLineNumber: range.end.line + 1, endColumn: range.end.character + 1,
+					}];
+				}),
 				startLineNumber: (d.range?.start?.line ?? 0) + 1,
 				startColumn: (d.range?.start?.character ?? 0) + 1,
 				endLineNumber: (d.range?.end?.line ?? 0) + 1,
@@ -3857,30 +4126,24 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 	}
 
-	private async _onShowQuickPick(requestId: number, items: string[], options: any): Promise<void> {
+	private async _onShowQuickPick(requestId: number, items: { label: string; detail?: string; description?: string; picked?: boolean }[], options: any): Promise<void> {
+		const socket = this._ws;
+		let value: number | number[] | undefined;
 		try {
-			const pickItems = items.map((label, index) => ({ label, index }));
-			const placeHolder = options?.placeHolder ?? options?.placeholder;
-			const value = options?.canPickMany
-				? (await this.quickInputService.pick(pickItems, { placeHolder, canPickMany: true }))?.map(item => item.index)
-				: (await this.quickInputService.pick(pickItems, { placeHolder }))?.index;
-			this._send({ id: this._nextId(), type: 'messageResponse', params: { requestId, value } });
-		} catch {
-			this._send({ id: this._nextId(), type: 'messageResponse', params: { requestId, value: undefined } });
-		}
-	}
-
-	private async _onShowInputBox(requestId: number, options: any): Promise<void> {
-		try {
-			const value = await this.quickInputService.input({
-				placeHolder: options?.placeHolder,
-				prompt: options?.prompt,
-				value: options?.value,
-				password: options?.password,
-			});
-			this._send({ id: this._nextId(), type: 'messageResponse', params: { requestId, value } });
-		} catch {
-			this._send({ id: this._nextId(), type: 'messageResponse', params: { requestId, value: undefined } });
+			const pickItems = items.map((item, index) => ({ ...item, index }));
+			const pickOptions = {
+				title: options.title, prompt: options.prompt, placeHolder: options.placeHolder ?? options.placeholder,
+				matchOnDetail: options.matchOnDetail, matchOnDescription: options.matchOnDescription, ignoreFocusLost: options.ignoreFocusOut,
+			};
+			value = options.canPickMany
+				? (await this.quickInputService.pick(pickItems, { ...pickOptions, canPickMany: true }))?.map(item => item.index)
+				: (await this.quickInputService.pick(pickItems, pickOptions))?.index;
+		} catch (error) {
+			this.logService.warn('[ExtHost] Quick pick failed', error);
+		} finally {
+			if (socket === this._ws) {
+				this._send({ id: this._nextId(), type: 'messageResponse', params: { requestId, value } });
+			}
 		}
 	}
 
@@ -3893,7 +4156,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		const socket = this._ws;
 		const key = JSON.stringify([severity, message, items, modal, detail, closeIndex]);
 		let value: number | undefined;
-		if (modal || (message.trim() && items.length)) {
+		if (modal || message.trim()) {
 			let pending = this._extensionMessageRequests.get(key);
 			if (!pending) {
 				const level = severity === 'error' ? _Severity.Error : severity === 'warning' ? _Severity.Warning : _Severity.Info;
@@ -3962,7 +4225,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 			langConfig.surroundingPairs = config.surroundingPairs;
 		}
 		if (config.wordPattern) {
-			try { langConfig.wordPattern = new RegExp(config.wordPattern); } catch { /* ignore invalid regex */ }
+			try { langConfig.wordPattern = new RegExp(config.wordPattern, config.wordPatternFlags); } catch { /* ignore invalid regex */ }
 		}
 		if (config.indentationRules) {
 			try {
@@ -4064,9 +4327,12 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		return {
 			name: msg.name || msg.id,
 			text: msg.text || '',
-			ariaLabel: msg.name || msg.id,
+			ariaLabel: msg.accessibilityInformation?.label || msg.name || msg.id,
+			role: msg.accessibilityInformation?.role,
+			color: msg.color,
+			backgroundColor: msg.backgroundColor,
 			tooltip: msg.tooltip || undefined,
-			command: msg.command || undefined,
+			command: msg.commandArguments ? { id: msg.command, title: msg.name || msg.id, arguments: msg.commandArguments } : msg.command || undefined,
 		};
 	}
 
@@ -4119,71 +4385,81 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 	private _extTerminals = new Map<string, ITerminalInstance>();
 	private readonly _terminalOperations = new SequencerByKey<string>();
 
-	private async _onShowOpenDialog(reqId: number, options: any): Promise<void> {
+	private async _onShowOpenDialog(requestId: number, options: any): Promise<void> {
+		const socket = this._ws;
+		let value: string[] | undefined;
 		try {
 			const result = await this.fileDialogService.showOpenDialog({
-				title: options?.title,
-				canSelectFiles: options?.canSelectFiles !== false,
-				canSelectFolders: options?.canSelectFolders === true,
-				canSelectMany: options?.canSelectMany === true,
-				defaultUri: options?.defaultUri ? URI.parse(options.defaultUri.toString()) : undefined,
+				title: options.title,
+				openLabel: options.openLabel,
+				filters: options.filters,
+				canSelectFiles: options.canSelectFiles !== false,
+				canSelectFolders: options.canSelectFolders === true,
+				canSelectMany: options.canSelectMany === true,
+				defaultUri: options.defaultUri ? URI.parse(options.defaultUri) : undefined,
 			});
-			const uris = result ? result.map((u: URI) => u.toString()) : undefined;
-			this._send({ id: reqId, result: uris });
-		} catch {
-			this._send({ id: reqId, result: undefined });
+			value = result?.map(uri => uri.toString());
+		} catch (error) {
+			this.logService.warn('[ExtHost] Open dialog failed', error);
+		}
+		if (socket === this._ws) {
+			this._send({ id: this._nextId(), type: 'messageResponse', params: { requestId, value } });
 		}
 	}
 
-	private async _onShowSaveDialog(reqId: number, options: any): Promise<void> {
+	private async _onShowSaveDialog(requestId: number, options: any): Promise<void> {
+		const socket = this._ws;
+		let value: string | undefined;
 		try {
 			const result = await this.fileDialogService.showSaveDialog({
-				title: options?.title,
-				defaultUri: options?.defaultUri ? URI.parse(options.defaultUri.toString()) : undefined,
+				title: options.title,
+				saveLabel: options.saveLabel,
+				filters: options.filters,
+				defaultUri: options.defaultUri ? URI.parse(options.defaultUri) : undefined,
 			});
-			this._send({ id: reqId, result: result ? result.toString() : undefined });
-		} catch {
-			this._send({ id: reqId, result: undefined });
+			value = result?.toString();
+		} catch (error) {
+			this.logService.warn('[ExtHost] Save dialog failed', error);
+		}
+		if (socket === this._ws) {
+			this._send({ id: this._nextId(), type: 'messageResponse', params: { requestId, value } });
 		}
 	}
 
-	private _activeProgressResolvers = new Map<string, () => void>();
+	private readonly _activeProgressResolvers = new Map<number, () => void>();
+	private readonly _activeProgressReports = new Map<number, (step: { message?: string; increment?: number }) => void>();
 
-	private _onProgressStart(location: number, title: string): void {
-		const key = `${location}:${title}`;
-		if (this._activeProgressResolvers.has(key)) {
-			return;
-		}
-		const progressLocation = location === 15 ? ProgressLocation.Notification
-			: location === 10 ? ProgressLocation.Window
-			: ProgressLocation.Notification;
-		this.progressService.withProgress(
-			{ location: progressLocation, title },
-			() => new Promise<void>((resolve) => {
-				this._activeProgressResolvers.set(key, resolve);
-			})
-		);
-	}
-
-	private _onProgressEnd(location: number, title: string): void {
-		const key = `${location}:${title}`;
-		const resolve = this._activeProgressResolvers.get(key);
-		if (resolve) {
-			resolve();
-			this._activeProgressResolvers.delete(key);
-		}
-	}
-
-	private _onProgress(_msg: any): void {
+	private _onProgressStart({ id, location, title, cancellable }: { id: number; location: number | { viewId: string }; title?: string; cancellable?: boolean }): void {
+		const progressLocation = typeof location === 'object' ? location.viewId : location === 1 ? ProgressLocation.Scm
+			: location === 10 ? ProgressLocation.Window : ProgressLocation.Notification;
+		const done = new Promise<void>(resolve => {
+			this._activeProgressResolvers.set(id, () => {
+				this._activeProgressResolvers.delete(id);
+				this._activeProgressReports.delete(id);
+				resolve();
+			});
+		});
+		this.progressService.withProgress({ location: progressLocation, title, cancellable }, progress => {
+			if (this._activeProgressResolvers.has(id)) {
+				this._activeProgressReports.set(id, step => progress.report(step));
+			}
+			return done;
+		}, () => {
+			if (cancellable && this._activeProgressResolvers.has(id)) {
+				this._send({ type: 'cancelProgress', params: { progressId: id } });
+			}
+		}).catch(error => {
+			this._activeProgressResolvers.get(id)?.();
+			this.logService.warn('[ExtHost] Progress failed', error);
+		});
 	}
 
 	private async _onTerminalMessage(msg: any): Promise<void> {
 		if (this._store.isDisposed) { return; }
 		const id = msg.terminalId;
 		if (msg.type === 'createTerminal') {
-			const location = msg.location?.viewColumn !== undefined
-				? { splitActiveTerminal: false }
-				: undefined;
+			const location = typeof msg.location === 'number' || msg.location?.viewColumn !== undefined ||
+				typeof msg.location?.splitActiveTerminal === 'boolean' ? msg.location : undefined;
 
 			const instance = await this.terminalService.createTerminal({
 				config: {
@@ -4192,6 +4468,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 					cwd: msg.cwd || undefined,
 					env: msg.env || undefined,
 					name: msg.name || undefined,
+					initialText: msg.message,
 					strictEnv: msg.strictEnv || false,
 					isTransient: msg.isTransient || !!msg.customPty,
 					isExtensionOwnedTerminal: true,
@@ -4277,12 +4554,58 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 	}
 
-	private _onOpenExternal(url: string): void {
+	private async _onOpenExternal(url: string): Promise<boolean> {
 		try {
-			this.openerService.open(URI.parse(url), { allowCommands: false });
+			return await this.openerService.open(URI.parse(url), { allowCommands: false, openExternal: true });
 		} catch (e) {
 			this.logService.warn(`[ExtHost] openExternal failed:`, e);
+			return false;
 		}
+	}
+
+	private _onCustomDocument(msg: {
+		windowId: string; panelId: string; key: string; uri: string; dirty: boolean; canUndo: boolean; canRedo: boolean;
+	}): void {
+		if (!msg.windowId || msg.windowId !== this._tabGroups?.windowId) { return; }
+		const { panelId, key } = msg;
+		const panel = this._webviewPanels.get(panelId);
+		if (!panel || panel.isDisposed()) { return; }
+		if (!this._customDocumentCommands) {
+			this._customDocumentCommands = true;
+			for (const [command, action] of [[UndoCommand, 'undo'], [RedoCommand, 'redo']] as const) {
+				this._register(command.addImplementation(105, 'extensionCustomDocument', () => {
+					const active = this.editorService.activeEditor;
+					for (const input of this._webviewPanels.values()) {
+						if (active === input && !input.isDisposed() && (input.webview.isFocused || this.editorService.activeEditorPane?.hasFocus())) {
+							return input.runCustomDocumentAction(action);
+						}
+					}
+					return false;
+				}));
+			}
+		}
+		const socket = this._ws;
+		const request = async (action: string, destination?: string) => {
+			if (socket !== this._ws || this._webviewPanels.get(panelId) !== panel || panel.isDisposed()) {
+				throw new Error('Custom editor disconnected');
+			}
+			if (await this._request<boolean>('workbenchProvider', { op: 'customAction', key, panelId, action, destination }, { timeoutMs: 300000 }) !== true) {
+				throw new Error('Custom editor action failed: ' + action);
+			}
+		};
+		panel.setCustomDocument({
+			dirty: msg.dirty,
+			save: () => request('save'),
+			saveAs: async () => {
+				const destination = await this.fileDialogService.showSaveDialog({ defaultUri: URI.parse(msg.uri) });
+				if (!destination) { return false; }
+				await request('saveAs', destination.toString());
+				return true;
+			},
+			revert: () => request('revert'),
+			undo: msg.canUndo ? () => request('undo') : undefined,
+			redo: msg.canRedo ? () => request('redo') : undefined
+		});
 	}
 
 	private _onCreateWebviewPanel(msg: any): void {
@@ -4306,25 +4629,29 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 				undefined,
 				{ preserveFocus: false },
 			);
-			this._webviewPanels.set(msg.panelId, webviewInput);
-			webviewInput.webview.onMessage(e => {
-				this._send({
-					id: this._nextId(),
-					type: 'webviewMessage',
-					params: { panelId: msg.panelId, message: e.message },
-				});
-			});
-			webviewInput.onWillDispose(() => {
-				this._webviewPanels.delete(msg.panelId);
-				this._send({
-					id: this._nextId(),
-					type: 'webviewPanelClosed',
-					params: { panelId: msg.panelId },
-				});
-			});
+			this._bindWebviewPanel(msg.panelId, webviewInput);
 		} catch (e) {
 			this.logService.warn(`[ExtHost] createWebviewPanel failed:`, e);
 		}
+	}
+
+	private _bindWebviewPanel(panelId: string, webviewInput: WebviewInput): void {
+		this._webviewPanels.set(panelId, webviewInput);
+		webviewInput.webview.onMessage(e => {
+			this._send({
+				id: this._nextId(),
+				type: 'webviewMessage',
+				params: { panelId: panelId, message: e.message },
+			});
+		});
+		webviewInput.onWillDispose(() => {
+			this._webviewPanels.delete(panelId);
+			this._send({
+				id: this._nextId(),
+				type: 'webviewPanelClosed',
+				params: { panelId: panelId },
+			});
+		});
 	}
 
 	private _onWebviewHtmlUpdate(id: string, html: string): void {
@@ -4341,10 +4668,11 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 	}
 
-	private _onWebviewPanelReveal(id: string, _viewColumn: number, preserveFocus: boolean): void {
+	private _onWebviewPanelReveal(id: string, viewColumn: number, preserveFocus: boolean): void {
 		const panel = this._webviewPanels.get(id);
 		if (panel) {
-			this.editorService.openEditor(panel, { preserveFocus });
+			const group = viewColumn ? columnToEditorGroup(this.editorGroupsService, this.configurationService, viewColumn > 0 ? viewColumn - 1 : viewColumn) : undefined;
+			void this.editorService.openEditor(panel, { preserveFocus }, group);
 		}
 	}
 
@@ -4399,34 +4727,114 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		}
 	}
 
-	private _onRegisterTreeDataProvider(viewId: string, canSelectMany = false): void {
+	private _onRegisterTreeDataProvider(viewId: string, canSelectMany = false, options: { showCollapseAll?: boolean; manageCheckboxStateManually?: boolean; badge?: TreeView['badge']; transfer?: { dragMimeTypes: string[]; dropMimeTypes: string[] } } = {}): void {
 		const tree = this._getOrCreateTreeView(viewId);
 		if (!tree) { return; }
+		// Disconnecting releases this window's extension-side tree handles.
+		const current = this._treeDataProviders.get(viewId);
+		const reuse = current?.tree === tree && current.socket === this._ws && tree.dataProvider;
+		if (!reuse) { this._onUnregisterTreeDataProvider(viewId); }
 		tree.canSelectMany = canSelectMany;
-		if (this._treeDataProviders.get(viewId) === tree && tree.dataProvider) { return; }
+		tree.showCollapseAllAction = !!options.showCollapseAll;
+		tree.manuallyManageCheckboxes = !!options.manageCheckboxStateManually;
+		tree.badge = options.badge;
+		if (reuse) { return; }
+		const transfer = options.transfer;
+		if (transfer) {
+			const request = async (params: Record<string, unknown>, token: _CancellationToken) => {
+				if (token.isCancellationRequested) { return; }
+				const requestId = generateUuid();
+				const cancel = token.onCancellationRequested(() => this._send({ type: 'cancelTreeTransfer', params: { viewId, requestId } }));
+				try {
+					return await this._request<[string, string][] | undefined>('treeTransfer', { viewId, requestId, ...params });
+				} finally { cancel.dispose(); }
+			};
+			tree.dragAndDropController = {
+				...transfer,
+				handleDrag: async (handles, _uuid, token) => {
+					const entries = await request({ handles }, token);
+					if (!entries || token.isCancellationRequested) { return undefined; }
+					const data = new VSDataTransfer();
+					for (const [mime, value] of entries) { data.append(mime, createStringDataTransferItem(value)); }
+					return data;
+				},
+				handleDrop: async (data, target, token) => {
+					const entries: [string, string][] = [];
+					for (const [mime, item] of data) {
+						if (token.isCancellationRequested) { return; }
+						if (transfer.dropMimeTypes.includes(mime) && !item.asFile()) { entries.push([mime, await item.asString()]); }
+					}
+					if (entries.length) { await request({ entries, target: target?.handle }, token); }
+				},
+			};
+		}
+		const send = (event: Record<string, unknown>) => this._send({ type: 'treeViewEvent', params: { viewId, ...event } });
+		const listeners = [
+			tree.onDidChangeVisibility?.(visible => send({ visible })),
+			tree.onDidChangeSelectionAndFocus?.(event => send({ selection: event.selection.map(item => item.handle) })),
+			tree.onDidExpandItem?.(item => send({ handle: item.handle, expanded: true })),
+			tree.onDidCollapseItem?.(item => send({ handle: item.handle, expanded: false })),
+			tree.onDidChangeCheckboxState?.(items => send({ checkboxes: items.map(item => ({ handle: item.handle, checked: !!item.checkbox?.isChecked })) })),
+		].filter(Boolean);
+		const byHandle = new Map<string, _ITreeItem>();
+		this._treeDataProviders.set(viewId, { tree, socket: this._ws, listeners, items: byHandle });
 		tree.dataProvider = {
 			getChildren: async element => {
-				const items = await this._request<Array<Omit<_ITreeItem, 'label'> & { label?: string | _ITreeItem['label'] }>>(
-					'getTreeChildren', { viewId, handle: element?.handle },
-				);
-				return items.map(item => ({
+				type Item = Omit<_ITreeItem, 'label'> & { label?: string | _ITreeItem['label']; resolvable?: boolean };
+				const items = await this._request<Item[]>('getTreeChildren', { viewId, handle: element?.handle });
+				const convert = (item: Item): _ITreeItem => ({
 					...item,
 					label: typeof item.label === 'string' ? { label: item.label } : item.label,
 					command: item.command && {
 						id: '_sidex.extHost.executeTreeItem', title: item.command.title, originalId: item.command.id,
 						arguments: [viewId, item.handle],
 					},
+				});
+				const result = items.map(item => !item.resolvable ? convert(item) : new ResolvableTreeItem(convert(item), async token => {
+					if (token.isCancellationRequested) { return undefined; }
+					const updated = await this._request<Pick<Item, 'command' | 'tooltip'>>('resolveTreeItem', { viewId, handle: item.handle });
+					return !updated || token.isCancellationRequested ? undefined : convert({ ...item, ...updated });
 				}));
+				for (const item of result) { byHandle.set(item.handle, item); }
+				return result;
 			},
 		};
-		this._treeDataProviders.set(viewId, tree);
+		if (tree.visible) { send({ visible: true }); }
 		this._send({ id: this._nextId(), type: 'activateByEvent', params: { event: `onView:${viewId}` } });
 	}
 
+	private async _revealTreeElement({ viewId, path, focus = false, select = true, expand }: IRevealOptions & { viewId: string; path: string[] }): Promise<boolean> {
+		const view = await this.instantiationService.invokeFunction(accessor => accessor.get(IViewsService).openView(viewId, focus));
+		const state = this._treeDataProviders.get(viewId);
+		if (!view || !state) { throw new Error('Tree view unavailable'); }
+		if (!path.length) { return true; }
+		const { tree, items } = state;
+		if (!items.has(path[0])) { await tree.refresh(); }
+		for (const handle of path.slice(0, -1)) {
+			const parent = items.get(handle);
+			if (!parent) { throw new Error('Tree parent not found'); }
+			await tree.expand(parent);
+		}
+		const item = items.get(path[path.length - 1]);
+		if (!item || this._treeDataProviders.get(viewId) !== state) { throw new Error('Tree item not found'); }
+		await tree.reveal(item);
+		if (select) { tree.setSelection([item]); }
+		tree.setFocus(focus ? item : undefined);
+		let level = [item];
+		for (let depth = Math.min(Number(expand ?? 0), 3); depth > 0 && level.length; depth--) {
+			await tree.expand(level);
+			level = level.flatMap(node => node.children ?? []);
+		}
+		return true;
+	}
+
 	private _onUnregisterTreeDataProvider(viewId: string): void {
-		const tree = this._treeDataProviders.get(viewId);
-		if (!tree) { return; }
-		tree.dataProvider = undefined;
+		const state = this._treeDataProviders.get(viewId);
+		if (!state) { return; }
+		for (const listener of state.listeners) { listener.dispose(); }
+		state.tree.badge = undefined;
+		state.tree.dragAndDropController = undefined;
+		state.tree.dataProvider = undefined;
 		this._treeDataProviders.delete(viewId);
 	}
 
@@ -4436,6 +4844,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 		if (msg.message !== undefined) {tv.message = msg.message;}
 		if (msg.title !== undefined) {tv.title = msg.title;}
 		if (msg.description !== undefined) {tv.description = msg.description;}
+		if (msg.badge !== undefined) { tv.badge = msg.badge ?? undefined; }
 	}
 
 	private async _setupTauriWatchListener(): Promise<void> {
@@ -4586,6 +4995,7 @@ class TauriExtensionHostContribution extends Disposable implements IWorkbenchCon
 
 		return {
 			label,
+			resolveHandle: item.resolveHandle,
 			kind: typeof item.kind === 'number' ? item.kind : CompletionItemKind.Text,
 			detail: typeof item.detail === 'string' ? item.detail : undefined,
 			documentation: documentationValue ? { value: documentationValue } : undefined,

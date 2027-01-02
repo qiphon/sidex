@@ -1,3 +1,4 @@
+import { apiCase } from '../vscode-api/case.mjs';
 import { expect, test } from 'bun:test';
 import { prepareBunVscodeShim, cleanupBunVscodeShim } from '../../src-tauri/extension-host/bun-vscode-shim.cjs';
 
@@ -18,7 +19,10 @@ function exerciseHost(main) {
   } finally { cleanupBunVscodeShim(shim.root); }
 }
 
-test('configuration respects resource/language overrides and reports only affected scopes', () => {
+apiCase([
+  'workspace.getConfiguration', 'WorkspaceConfiguration.get', 'WorkspaceConfiguration.inspect',
+  'WorkspaceConfiguration.update', 'workspace.onDidChangeConfiguration', 'ConfigurationChangeEvent.affectsConfiguration'
+], 'configuration respects resource/language overrides and reports only affected scopes', () => {
   exerciseHost(async () => {
     const key = 'oxc.fmt.configPath';
     const config = vs.workspace.getConfiguration('oxc', scope);
@@ -99,7 +103,12 @@ test('formatting receives the request buffer, isolated settings across awaits, a
   });
 });
 
-test('file and workspace timelines retain command arguments locally and clean up on unload', () => {
+apiCase([
+  'workspace.registerWorkspaceTimelineProvider', 'WorkspaceTimelineProvider.provideWorkspaceTimeline', 'workspace.registerTimelineProvider',
+  'TimelineProvider.onDidChangeTimeline', 'TimelineItem.command', 'TimelineItem.resourceUri',
+  'TimelineItem.constructor#2', 'Timeline.items', 'Timeline.cursor',
+  'TimelineOptions.triggerKind'
+], 'file and workspace timelines retain command arguments locally and clean up on unload', () => {
   exerciseHost(async () => {
     const changes = new vs.EventEmitter();
     const item = new vs.TimelineItem('revision', 100);
@@ -133,7 +142,10 @@ test('file and workspace timelines retain command arguments locally and clean up
   });
 });
 
-test('MCP providers expose discovery and explicit resolution without publishing secrets', () => {
+apiCase([
+  'lm.registerMcpServerDefinitionProvider', 'McpServerDefinitionProvider.provideMcpServerDefinitions', 'McpServerDefinitionProvider.resolveMcpServerDefinition',
+  'McpHttpServerDefinition.constructor', 'McpStdioServerDefinition.constructor', 'McpHttpServerDefinition.label'
+], 'MCP providers expose discovery and explicit resolution without publishing secrets', () => {
   exerciseHost(async () => {
     const rpc = host._workbench;
     const server = new vs.McpHttpServerDefinition('demo', vs.Uri.parse('https://example.org/?token=secret'), { Authorization: 'secret' });
@@ -156,7 +168,15 @@ test('MCP providers expose discovery and explicit resolution without publishing 
   });
 });
 
-test('extension models stream results, count tokens and honor tool consent and disposal', () => {
+apiCase([
+  'lm.registerTool', 'lm.tools', 'lm.invokeTool',
+  'lm.selectChatModels', 'lm.registerLanguageModelChatProvider', 'LanguageModelChatProvider.provideLanguageModelChatInformation',
+  'LanguageModelChatProvider.provideTokenCount', 'LanguageModelChatProvider.provideLanguageModelChatResponse', 'LanguageModelChat.countTokens',
+  'LanguageModelChat.sendRequest', 'LanguageModelChatResponse.text', 'LanguageModelChatResponse.stream',
+  'LanguageModelTool.invoke', 'LanguageModelTool.prepareInvocation', 'LanguageModelToolResult.content',
+  'LanguageModelDataPart.json', 'LanguageModelDataPart.text', 'LanguageModelDataPart.data',
+  'LanguageModelChatToolMode.Auto'
+], 'extension models stream results, count tokens and honor tool consent and disposal', () => {
   exerciseHost(async () => {
     let allow = false;
     host.on('event', e => {
@@ -216,7 +236,10 @@ test('base defaults reach all scopes, including null, and never override telemet
   });
 });
 
-test('symbol constructors and drop/paste provider capabilities preserve metadata', () => {
+apiCase([
+  'SymbolInformation.constructor', 'SymbolInformation.constructor#2', 'SymbolInformation.containerName',
+  'SymbolInformation.location', 'languages.registerDocumentPasteEditProvider', 'languages.registerDocumentDropEditProvider'
+], 'symbol constructors and drop/paste provider capabilities preserve metadata', () => {
   exerciseHost(async () => {
     const range = new vs.Range(0, 0, 0, 1);
     const loc = new vs.Location(scope.uri, range);
@@ -256,7 +279,10 @@ test('multiple clipboard files, workspace edit serialization, and semantic token
   });
 });
 
-test('theme and editor movement report real changes with the correct editor instance', () => {
+apiCase([
+  'window.onDidChangeActiveColorTheme', 'window.activeColorTheme', 'ColorTheme.kind',
+  'window.onDidChangeTextEditorViewColumn', 'TextEditorViewColumnChangeEvent.textEditor', 'TextEditorViewColumnChangeEvent.viewColumn'
+], 'theme and editor movement report real changes with the correct editor instance', () => {
   exerciseHost(async () => {
     const themes = [];
     const moves = [];
@@ -276,7 +302,10 @@ test('theme and editor movement report real changes with the correct editor inst
   });
 });
 
-test('notebook status providers receive real visible cells and do not broadcast command arguments', () => {
+apiCase([
+  'notebooks.registerNotebookCellStatusBarItemProvider', 'NotebookCellStatusBarItemProvider.provideCellStatusBarItems', 'NotebookCellStatusBarItem.constructor',
+  'NotebookCellStatusBarItem.text', 'NotebookCellStatusBarItem.command', 'NotebookCellStatusBarAlignment.Left'
+], 'notebook status providers receive real visible cells and do not broadcast command arguments', () => {
   exerciseHost(async () => {
     const rpc = host._workbench;
     const changed = new vs.EventEmitter();
@@ -338,7 +367,13 @@ test('extension models do not shadow configured models and authorization stays i
   });
 });
 
-test('desktop notebook lifecycle drives workspace, focus, visible range, selection and close events', () => {
+apiCase([
+  'window.activeNotebookEditor', 'window.visibleNotebookEditors', 'workspace.notebookDocuments',
+  'NotebookEditor.notebook', 'NotebookEditor.selection', 'NotebookEditor.revealRange',
+  'NotebookEditor.visibleRanges', 'workspace.onDidOpenNotebookDocument', 'workspace.onDidChangeNotebookDocument',
+  'workspace.onDidCloseNotebookDocument', 'window.onDidChangeActiveNotebookEditor', 'window.onDidChangeVisibleNotebookEditors',
+  'window.onDidChangeNotebookEditorSelection', 'window.onDidChangeNotebookEditorVisibleRanges'
+], 'desktop notebook lifecycle drives workspace, focus, visible range, selection and close events', () => {
   exerciseHost(async () => {
     const uri = vs.Uri.file('/a/events.ipynb').toString();
     const cells = ['first', 'second'].map(value => ({ kind: 2, languageId: 'python', value }));
@@ -355,6 +390,7 @@ test('desktop notebook lifecycle drives workspace, focus, visible range, selecti
     const doc = await host._openWorkbenchNotebook(uri, 'jupyter-notebook', { cells });
     const editor = vs.window.activeNotebookEditor;
     assert.equal(editor.document, doc);
+    assert.equal(editor.notebook, doc);
     assert.equal(await host._openWorkbenchNotebook(uri, 'jupyter-notebook', { cells }), doc);
     editor.selection = new vs.NotebookRange(1, 2);
     editor.revealRange(new vs.NotebookRange(0, 1));

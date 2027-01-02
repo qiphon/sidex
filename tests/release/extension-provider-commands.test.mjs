@@ -1,3 +1,4 @@
+import { apiCase } from '../vscode-api/case.mjs';
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { transformSync } from 'esbuild';
@@ -211,7 +212,10 @@ test('real workbench language services answer extension commands without bypassi
   `);
 });
 
-test('extension suggestions survive the trip through the internal Monaco completion model', () => {
+apiCase([
+  'CompletionItemProvider.provideCompletionItems', 'CompletionItem.kind', 'CompletionItemKind.Function',
+  'CompletionItem.insertText', 'SnippetString.value', 'CompletionItem.range'
+], 'extension suggestions survive the trip through the internal Monaco completion model', () => {
   check(`
     vs.languages.registerCompletionItemProvider('typescript', {
       provideCompletionItems() {

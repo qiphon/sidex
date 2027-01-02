@@ -11,7 +11,7 @@ import { generateUuid } from '../../../../base/common/uuid.js';
 import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { isDark } from '../../../../platform/theme/common/theme.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
-import { EditorInputCapabilities, GroupIdentifier, IUntypedEditorInput, Verbosity } from '../../../common/editor.js';
+import { EditorInputCapabilities, GroupIdentifier, IRevertOptions, ISaveOptions, IUntypedEditorInput, Verbosity } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { IOverlayWebview } from '../../webview/browser/webview.js';
 
@@ -20,6 +20,15 @@ export interface WebviewInputInitInfo {
 	readonly providedId: string | undefined;
 	readonly name: string;
 	readonly iconPath: WebviewIconPath | undefined;
+}
+
+interface CustomDocumentDelegate {
+	readonly dirty: boolean;
+	save(): Promise<void>;
+	saveAs(): Promise<boolean>;
+	revert(): Promise<void>;
+	undo?: () => Promise<void>;
+	redo?: () => Promise<void>;
 }
 
 export class WebviewInput extends EditorInput {
@@ -35,8 +44,42 @@ export class WebviewInput extends EditorInput {
 
 	public override get capabilities(): EditorInputCapabilities {
 		return (
-			EditorInputCapabilities.Readonly | EditorInputCapabilities.Singleton | EditorInputCapabilities.CanDropIntoEditor
+			(this._customDocument ? EditorInputCapabilities.None : EditorInputCapabilities.Readonly) |
+			EditorInputCapabilities.Singleton | EditorInputCapabilities.CanDropIntoEditor
 		);
+	}
+
+	private _customDocument?: CustomDocumentDelegate;
+
+	public setCustomDocument(delegate: CustomDocumentDelegate): void {
+		const previous = this._customDocument;
+		this._customDocument = delegate;
+		if (!previous) { this._onDidChangeCapabilities.fire(); }
+		if (!!previous?.dirty !== delegate.dirty) { this._onDidChangeDirty.fire(); }
+	}
+
+	public runCustomDocumentAction(action: 'undo' | 'redo'): Promise<void> | false {
+		return this._customDocument?.[action]?.() ?? false;
+	}
+
+	override isDirty(): boolean {
+		return this._customDocument?.dirty ?? super.isDirty();
+	}
+
+	override async save(group: GroupIdentifier, options?: ISaveOptions): Promise<EditorInput | IUntypedEditorInput | undefined> {
+		if (!this._customDocument) { return super.save(group, options); }
+		await this._customDocument.save();
+		return this;
+	}
+
+	override async saveAs(group: GroupIdentifier, options?: ISaveOptions): Promise<EditorInput | IUntypedEditorInput | undefined> {
+		if (!this._customDocument) { return super.saveAs(group, options); }
+		return await this._customDocument.saveAs() ? this : undefined;
+	}
+
+	override async revert(group: GroupIdentifier, options?: IRevertOptions): Promise<void> {
+		if (!this._customDocument) { return super.revert(group, options); }
+		await this._customDocument.revert();
 	}
 
 	private readonly _resourceId = generateUuid();
